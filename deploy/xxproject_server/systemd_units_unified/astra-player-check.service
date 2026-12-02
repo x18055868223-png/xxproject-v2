@@ -1,0 +1,17 @@
+[Unit]
+Description=xxproject AI Player fixed-grid mechanical condition checks
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bitnami
+Group=research
+UMask=0027
+WorkingDirectory=/opt/xxproject/current/tools
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
+ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_player_tracking_v13.py check-open --root /var/lib/xxproject/workbench/shadow_dossiers --archive /var/lib/xxproject/research_archive
+TimeoutStartSec=240
+Nice=10

@@ -1,0 +1,59 @@
+{
+  "available_at_ms": 1795894669139,
+  "body": {
+    "affected_conditions": [
+      "C1",
+      "S1"
+    ],
+    "ai_management_verdict": "REVOKE",
+    "condition_id_mapping_status": "MAPPED",
+    "discretionary_mapped_condition_ids": [
+      "C1",
+      "S1"
+    ],
+    "discretionary_revoke_attribution": "VERIFIED",
+    "input_sha256": "41f568bb3ef2be0bbd411604be4ff93dfd9103b3f926bebdd1c98e74173d6df5",
+    "mechanical_condition_state": "INTACT",
+    "model": "deepseek-v4-pro",
+    "new_qualified_data_present": true,
+    "protocol_status": "DISCRETIONARY_REVOKE",
+    "public_reply": "新增同源对齐数据已使原 C1/S1 依赖的 4 小时现货主动买盘缓和消失：近 4h 转为中性（CVD -38.16），post-ref 增量净流 -63.65 BTC，近 12h 仍偏卖；短腿余量由 0.78% 收缩至 0.50%（B 风险阶梯样本 0.42%），现价距短腿约 0.32x 预期尺度。M1 虽保持 INTACT，但不能作为继续承担责任的替代依据；Pin 未迁移不构成新的反向保护或路径阻断。本次为独立复核撤销，不改选 Put/Call，不授权自动交易。",
+    "raw_sha256": "35040c1d103bc21e9ba30627478623e0018748fb57a2cd0fbab5beaff0ec3745",
+    "reasoning_effort": "high",
+    "review_channel": "C_REVIEW_ONLY",
+    "review_id": "rev_0a8b4b6f4d67363d2f2315b2",
+    "shadow_action": "REVOKE_DISCRETIONARY",
+    "trigger_categories": [
+      "B",
+      "D"
+    ],
+    "triggers": [
+      {
+        "category": "B",
+        "code": "MARGIN_DETERIORATION",
+        "observed_at_ms": 1795893595246,
+        "summary_cn": "短腿安全余量相对入场实质收缩（由 0.78% 缩至 0.42%，风险阶梯 step_4）。"
+      },
+      {
+        "category": "D",
+        "code": "FLOW_ADVERSE_CONTINUATION",
+        "observed_at_ms": 1795893529356,
+        "summary_cn": "已知不利主动流继续同向兑现（neutral_to_bearish，增量 -63.65 BTC [exact_closed_bars_post_ref]，新流向时钟 2026-11-28 19:18:49 UTC），伴随现价相对锚点继续向短腿实质收缩 0.26 个百分点。"
+      }
+    ],
+    "usage": {
+      "completion_tokens": 17168,
+      "prompt_tokens": 3402,
+      "total_tokens": 20570
+    },
+    "verdict": "REVOKE"
+  },
+  "decided_at_ms": 1795894669139,
+  "episode_id": "episode_0fba355ccc735e40049fcbcf",
+  "event_id": "ai_rev_535d18b5c49463312b393511",
+  "kind": "AI_REVOKE",
+  "mode": "SHADOW_ONLY",
+  "observed_at_ms": 1795894507388,
+  "recorded_at_ms": 1795894669147,
+  "scope": "AFTER_ENTRY_OR_UNCLOCKED"
+}

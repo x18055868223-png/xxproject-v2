@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>中性回路承保决策工作台</title>
+<script>/* relative assets need a trailing slash: /signal-audit/workbench-v3 -> /signal-audit/workbench-v3/ */
+if (!/\/$|\.html$/.test(location.pathname)) location.replace(location.pathname + "/" + location.search + location.hash);</script>
+<script>/* a chosen theme applies before first paint; with none the page follows the system */
+try { const t = localStorage.getItem("astra-theme"); if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; } catch (e) {}</script>
+<link rel="modulepreload" href="api.js">
+<link rel="modulepreload" href="format.js">
+<link rel="modulepreload" href="current-hand.js">
+<link rel="modulepreload" href="execution.js">
+<script type="module" src="current-hand.js"></script>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="strip">
+  <div class="strip-inner">
+    <div class="brand"><b>中性回路承保决策工作台</b><span>BTC 末日轮垂直价差</span></div>
+    <div class="spot"><span class="figure" id="spot">—</span><small id="spot-age"></small></div>
+    <div class="state" id="time-state"><i class="lamp"></i><span>时段</span></div>
+    <div class="state" id="fact-state"><i class="lamp"></i><span>FMZ 事实</span></div>
+    <a class="state" id="sources" href="#src-h"><i class="lamp"></i><span>来源</span></a>
+    <a class="state" id="lock-state" href="#lock-h" hidden><i class="lamp"></i><span>追踪中</span></a>
+    <a class="state" id="exec-state" href="#exec-h" hidden><i class="lamp"></i><span>执行</span></a>
+    <div class="state" id="budget" hidden><span>今日复核 —</span></div>
+    <div class="state" id="refreshed"><span>—</span></div>
+    <div class="strip-actions">
+      <button class="ghost" id="theme-btn" type="button">深色</button>
+      <button class="ghost" id="session-btn" type="button">登录</button>
+    </div>
+  </div>
+</header>
+
+<main class="page">
+  <div id="banners"></div>
+  <div id="current-hand" class="session-wrap" aria-live="polite" hidden></div>
+
+  <!-- Three layers, read top to bottom: where the market is, what to do with one policy, what the data was. -->
+  <div class="layer"><b>背景层</b><span>市场现在在哪里：结构、读数、资金与外部事件</span></div>
+
+  <section class="band" aria-labelledby="map-h">
+    <div class="band-head">
+      <h2 id="map-h">价格地图</h2>
+      <p id="map-sub">现价、两侧责任区与市场结构位放在同一价格轴上</p>
+      <div class="right" id="map-filters"></div>
+    </div>
+    <div class="session-wrap" id="session-strip"></div>
+    <div class="sheet map-sheet">
+      <div class="map-scroll"><svg class="map-svg" id="map" role="img" aria-label="价格地图" viewBox="0 0 1400 260"></svg></div>
+      <div class="map-tip" id="map-tip" hidden></div>
+      <div class="map-legend" id="map-legend"></div>
+      <div class="map-ladder" id="map-ladder"></div>
+    </div>
+  </section>
+
+  <section class="band" aria-labelledby="factor-h">
+    <div class="band-head">
+      <h2 id="factor-h">五要素</h2>
+      <p>空间结构、量价路径、主动成交、宏观环境与空间位置的当前读数</p>
+    </div>
+    <div class="factors" id="factors" aria-label="五要素读数"></div>
+  </section>
+
+  <section class="band" aria-labelledby="ctx-h">
+    <div class="band-head">
+      <h2 id="ctx-h">资金与慢背景</h2>
+      <p>资金费、持仓、ETF、链上成本与期权情绪；只作背景，不单独构成承保理由</p>
+    </div>
+    <div class="ctx-groups" id="context"></div>
+  </section>
+
+  <section class="band" aria-labelledby="event-h">
+    <div class="band-head">
+      <h2 id="event-h">外源性事件</h2>
+      <p>未来一个月已排期的美国宏观发布；落在本期合约有效期内的会标出</p>
+    </div>
+    <div class="sheet pad events" id="events"></div>
+  </section>
+
+  <div class="layer"><b>业务层</b><span>这张保单怎么办：本期双侧候选对照、实盘执行、锁定追踪、每日交割卷宗与 AI 牌手审计</span></div>
+
+  <section class="band" aria-labelledby="deck-h">
+    <div class="band-head">
+      <h2 id="deck-h">本期保单</h2>
+      <p>两侧各一张候选：比较短腿责任边界、距现价缓冲、费后补偿与到期前事件，直接锁定追踪</p>
+    </div>
+    <div class="verdict" id="verdict" role="status"></div>
+    <div class="decks" id="decks">
+      <div class="sheet deck skeleton"></div><div class="sheet deck skeleton"></div>
+    </div>
+  </section>
+
+  <section class="band" aria-labelledby="decision-h" hidden>
+    <div class="band-head">
+      <h2 id="decision-h" title="Decision Path">核验路径</h2>
+      <p>Decision Path：按固定读序核验一张具体保单；锁定是核验的一种结论</p>
+    </div>
+    <div class="sheet pad decision" id="decision"></div>
+  </section>
+
+  <section class="band" id="exec-band" aria-labelledby="exec-h">
+    <div class="band-head">
+      <h2 id="exec-h">实盘执行</h2>
+      <p id="exec-sub">AI 牌手决策、执行器动作、真实仓位与这一局如何结束；只读</p>
+    </div>
+    <div class="sheet exec-sheet" id="exec-live"></div>
+  </section>
+
+  <section class="band" aria-labelledby="lock-h">
+    <div class="band-head">
+      <h2 id="lock-h">锁定追踪</h2>
+      <p id="lock-sum">锁定后按同一合同持续采样，比较锁定时与现在</p>
+    </div>
+    <div class="sheet" id="locks"></div>
+  </section>
+
+  <section class="band" aria-labelledby="audit-h">
+    <div class="band-head">
+      <h2 id="audit-h">每日交割卷宗与 AI 牌手审计</h2>
+      <p id="audit-sub">按期查阅冻结牌面、AI 牌手公开裁决、事中检查与到期判卷</p>
+      <div class="right" id="audit-switch"></div>
+    </div>
+    <div class="sheet audit" id="audit"></div>
+  </section>
+
+  <div class="layer"><b>数据与审计层</b><span>数据从哪里来、是否新鲜，以及每一次动作的记录</span></div>
+
+  <section class="band" aria-labelledby="src-h">
+    <div class="band-head">
+      <h2 id="src-h">数据与审计记录</h2>
+      <p>来源时效、锚点效用变迁、每日快照、通知与版本身份</p>
+    </div>
+    <div class="grid-2" id="records"></div>
+  </section>
+
+  <footer class="foot" id="foot"></footer>
+</main>
+
+<dialog class="login" id="login">
+  <form method="dialog" id="login-form">
+    <h3 style="margin-top:0">登录工作台</h3>
+    <p>令牌只发送给本工作台用于换取会话，不会保存在页面里。</p>
+    <input type="password" id="login-token" autocomplete="new-password" placeholder="工作台令牌" aria-label="工作台令牌">
+    <p id="login-msg" class="muted"></p>
+    <div class="actions">
+      <button class="btn" type="submit" value="login">登录</button>
+      <button class="btn secondary" type="button" id="login-cancel">取消</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

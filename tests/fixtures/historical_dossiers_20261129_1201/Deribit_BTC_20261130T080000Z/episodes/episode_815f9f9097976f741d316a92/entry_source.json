@@ -1,0 +1,51 @@
+{
+  "candidate_id": "7a2e107a43c5fa97d90bb2c4",
+  "economy": {
+    "delivery_fee_usd_at_spot": 0.0,
+    "error_room_btc": null,
+    "long_premium_btc": 0.0007,
+    "long_premium_usd_at_spot": 41.957041,
+    "loss_budget_btc": 0.0015124999999999997,
+    "minimum_reference_credit_btc": null,
+    "mu_ref_btc": null,
+    "net_credit_after_entry_fee_btc": 0.0015124999999999997,
+    "net_credit_after_entry_fee_usd_at_spot": 90.65717787499997,
+    "net_credit_after_fee_btc": 0.0015124999999999997,
+    "net_credit_after_fee_usd_at_spot": 90.65717787499997,
+    "premium_spread_btc": 0.0018999999999999998,
+    "premium_spread_usd_at_spot": 113.88339699999999,
+    "reference_margin_btc": null,
+    "short_premium_btc": 0.0026,
+    "short_premium_usd_at_spot": 155.84043799999998,
+    "theoretical_two_leg_fee_btc": 0.0003875,
+    "theoretical_two_leg_fee_usd_at_spot": 23.226219124999997,
+    "total_hold_fee_usd_at_spot": 23.226219124999997,
+    "valuation_spot_usd": 59938.63,
+    "visible_credit_btc": 0.0018999999999999998
+  },
+  "index_change_usd": 8.412,
+  "index_usd": 59938.63,
+  "locked_at_ms": 1795968484721,
+  "offset_from_decision_ms": 13005,
+  "point_id": "7047df8eef095131593f8af2c0e79163739e4cf194a3ad39e61521cca8ff2394",
+  "quote": {
+    "credit_btc": 0.0018999999999999998,
+    "exchange_times_ms": {
+      "long": 1795968479969,
+      "short": 1795968480096
+    },
+    "kind": "sequential_leg_book_estimate",
+    "leg_received_ts_ms": {
+      "long": 1795968481545,
+      "short": 1795968481463
+    },
+    "received_ts_ms": 1795968481545,
+    "source_book_hash": "a861400fecd26f2504a7fdd249999581dd9b3b22d3f7ffcf3c01d8fd2bc57b9a",
+    "valuation_ts_ms": 1795968481545
+  },
+  "snapshot_id": "09deb8f91f37b918ea46985b70c456bb7285d47fb106039661138c754f02e05f",
+  "source": "native workbench tracker t0",
+  "tracker_episode_id": "lce_a54d0e3d0df494e7e88c504e",
+  "tracking_asof_ms": 1795968481545,
+  "tracking_point_recorded_at_ms": 1795968483869
+}

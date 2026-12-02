@@ -1,0 +1,44 @@
+# PROJECT_BASELINE — First-Principles Mission & Cognitive Baseline
+
+> **The market sets the price, the workbench observes local state, the AI player makes conditional underwriting choices under explicit rules and quantitative guards, the execution coordinator enforces mechanical boundaries, the capital owner bounds exposure, and the venue settles final cashflows.**
+
+## 1. System Identity
+
+`xxproject` is NOT a general BTC price forecaster and NOT an actuarial pricer attempting to out-compute Deribit option implied volatility. It is the integration of:
+
+1. **Local Market Dynamics Observatory**: Synchronously captures structural levels, intraday price paths, spot orderflow, and executable two-leg option books at frozen timestamps without look-ahead.
+2. **Conditional Underwriting Selection System**: Evaluates finite-horizon vertical credit spreads (short 16-hour daily BTC options hedged by a fixed USD-width protective wing) and participates selectively only when structural conditions support holding short-strike risk.
+
+## 2. Paradigm: State-Conditioned Decision Factors (`State → Decision → Path → Outcome`)
+
+- **Rejection of Standalone Alpha Worship**: We do not rank standalone price indicators by IC, Sharpe, or unconditional payout MSE. Features exist only to characterize coupled local boundary risk $P(\text{Path / Breach / Payout} \mid X_t)$ around concrete short and long strikes.
+- **Structural Facts Over Composite Black-Box Scores**: Space, realized 24h boundary crossings/recoveries, active spot flow, and relative anchor dynamics remain explicit first-order facts for contextual synthesis rather than collapsed into `-2..+2` synthetic scores.
+- **Two-Stage Cognitive Distillation (`Stage A → Stage B`)**:
+  - **Stage A (Market Science)**: Research workspaces evaluate full-coverage distributions, counterfactuals, and error decomposition offline.
+  - **Stage B (Decision Science)**: Only hypotheses validated under out-of-sample decision-utility criteria are distilled into minimal, deterministic facts or explicit rules for production. Unvalidated research signals never inject directly into production prompts or modify live capital exposure.
+
+## 3. Three Structural Asymmetries & Objective Criteria
+
+1. **Objective Function Asymmetry**: Market makers supply two-sided liquidity under inventory constraints; underwriters crossing executable spreads pay explicit entry friction (`spread + fees`) up front.
+2. **Participation Optionality (`Reject` as First-Class Action)**: Unlike market makers bound by continuous quoting obligations, the system resets daily, chooses Put vs. Call symmetrically, can abstain (`Reject`), or exit early (`AI_REVOKE` / `M1` / `TP`) when conditions deteriorate. Abstaining (`Reject`) is an active economic choice, not missing data.
+3. **Capacity & Inverse Geometry Asymmetry**: Small-lot vertical spreads avoid market impact, while protective wings cap **USD** loss. Because Deribit settles in **BTC** ($q \times W / S_T$), Put liability grows nonlinearly as $S_T \to 0$ whereas Call BTC liability peaks at the long strike $K_l$.
+
+Empirical evaluation of any decision-layer intervention must satisfy asymmetric economic utility under real friction and capital constraints:
+$$\Delta V_f = E[U(\pi_f)] - E[U(\pi_0)] > 0, \qquad E_P[\Pi_{\text{net}} \mid \text{Accept}] > E_P[\Pi_{\text{net}} \mid \text{Eligible}] > 0$$
+
+## 4. Three Roles & Behavioral Bias Isolation
+
+| Role | Subject | Core Responsibility | Hard Prohibition |
+| :--- | :--- | :--- | :--- |
+| **Game Designer / Capital Owner** | Human Operator | Defines game rules, capital budget (`budget_cap_btc`), lot size (`max_qty_btc`), and live authorization (`entry_armed`) | Must not override individual trades via ad-hoc PnL reactions |
+| **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, `M1` check clock, and `P5` breach exits, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
+| **AI Player** | Frozen Production LLM (`A_BASE` / `daily_r16@5`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically, outputs `Accept / Reject / Unknown`, freezes acceptance conditions, and re-evaluates `Hold / Revoke` using the same standard | Must not predict direction, invent pricing models, emit numeric scores, or abstain defensively out of risk aversion |
+
+Deterministic code—never LLM text—owns lot sizing, budget enforcement, TTL expiry, TP calculation, M1 condition monitoring, and P5 mechanical breach revocation.
+
+## 5. Three-Layer Experience Base
+
+To eliminate survivorship bias:
+1. **Real Market History**: Cross-regime price paths and official Deribit deliveries (`ARCHIVE_ROOT`).
+2. **Controlled Synthetic Stress**: Used strictly for concurrency, recovery, and capacity boundary testing—never claimed as live edge.
+3. **Full Eligible Dossier Record**: Persists frozen inputs, AI responses, execution trades, settled cashflows/revisions, **AI `Reject` hands**, **execution-admission rejects** (`hand_admission_rejects.json` / `tracking/admission_reject.json`), and **unentered official outcomes** (`UNENTERED_EXPIRED_OFFICIAL`).

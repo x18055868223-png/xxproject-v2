@@ -1,0 +1,34 @@
+{
+  "overlap_budget_1440_4way": {
+    "max_samples_budget": 1440,
+    "samples_per_ep": 355,
+    "total_overlapping_episodes": 8,
+    "peak_hot_episodes_pre_compact": 4,
+    "peak_hot_points_pre_compact": 1420,
+    "peak_hot_index_bytes": 978833,
+    "peak_total_disk_bytes": 2202471,
+    "unpatched_append_gt1500_samples_count": 0,
+    "unpatched_append_gt1500_median_ms": null,
+    "unpatched_append_gt1500_p95_ms": null,
+    "unpatched_append_gt1500_max_ms": null,
+    "pause_events": [],
+    "consumer_outage_preserved_all_hot": true,
+    "post_recovery_cold_archived_episodes": 8
+  },
+  "overlap_budget_3000_4way": {
+    "max_samples_budget": 3000,
+    "samples_per_ep": 420,
+    "total_overlapping_episodes": 8,
+    "peak_hot_episodes_pre_compact": 4,
+    "peak_hot_points_pre_compact": 1680,
+    "peak_hot_index_bytes": 1155013,
+    "peak_total_disk_bytes": 2567819,
+    "unpatched_append_gt1500_samples_count": 80,
+    "unpatched_append_gt1500_median_ms": 405.76,
+    "unpatched_append_gt1500_p95_ms": 438.05,
+    "unpatched_append_gt1500_max_ms": 447.91,
+    "pause_events": [],
+    "consumer_outage_preserved_all_hot": true,
+    "post_recovery_cold_archived_episodes": 8
+  }
+}

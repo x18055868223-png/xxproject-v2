@@ -1,0 +1,48 @@
+{
+  "repro_1_plan_identity_prewarm_health_and_v5": {
+    "passed": true,
+    "v3_lf_sha256": "7aebdfe5de1c169c2821bf02ebedbd038dbce1c47b9788b9998e1a98a64b6dca",
+    "historical_daily_r16_3_sha256_preserved": true,
+    "mutated_v3_health_ok": false,
+    "mutated_v3_prewarm_status": "PLAN_COMPATIBILITY_CONFLICT",
+    "mutated_v3_prewarm_blockers": [
+      "immutable_plan_conflict:immutable object conflict: daily_r16@3.json (diff_keys=prompt_version)",
+      "prepare_deal_cases_missing_or_unqualified"
+    ],
+    "mutated_v3_cli_prewarm_rc": 2,
+    "mutated_v3_auto_deal_concrete_reason": "ValueError: immutable object conflict: daily_r16@3.json",
+    "mutated_v3_llm_calls": 0,
+    "v5_health_ok": true,
+    "v5_health_plan_id": "daily_r16@5",
+    "v5_prewarm_status": "READY_FOR_DEAL",
+    "v5_forward_auto_deal_status": "VALID",
+    "v5_forward_hand_id": "hand_0690a8f36dd72ad8eeb500c9",
+    "v5_forward_exec_phase": "TP_MANAGED",
+    "v5_forward_exec_hand_id_matches": true,
+    "missed_dec02_not_backfilled_by_v5": true
+  },
+  "repro_2_compact_locked_race_and_export_fix": {
+    "passed": true,
+    "live_cashflow_settled_before_compact": true,
+    "premature_unentered_archive_at_0806Z": false,
+    "live_settlement_written_at_0810Z": true,
+    "archive_settled_rows": 1,
+    "traj_basis_after_sync": "LIVE_EXECUTION_SETTLED",
+    "cold_archived_at_ms": 1795767060000,
+    "ensure_terminal_archive_after_race": true,
+    "export_thinned_with_small_max_samples": false,
+    "export_returned_points": 15
+  },
+  "repro_3_inherited_1129_1201_settle_due_and_coord_continuity": {
+    "passed": true,
+    "settle_due_summaries_count": 3,
+    "settle_due_errors": [],
+    "nov29_outcome_files": 1,
+    "nov30_outcome_files": 1,
+    "dec01_outcome_files": 1,
+    "nov29_live_settlement_preserved": true,
+    "nov30_live_settlement_preserved": true,
+    "coord_last_error": null,
+    "coord_active_episode": null
+  }
+}

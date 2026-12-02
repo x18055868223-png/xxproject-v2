@@ -1,0 +1,38 @@
+{
+  "backoff_reason": null,
+  "backoff_until_ms": null,
+  "circuit_open": false,
+  "consecutive_failures": 0,
+  "cooldown_until_ms": 1795896469139,
+  "dispatched_signatures": {
+    "B:MARGIN_DETERIORATION": {
+      "at_ms": 1795894507262,
+      "depth_step": 4,
+      "evidence_at_ms": null,
+      "severity": 2
+    },
+    "D:FLOW_ADVERSE_CONTINUATION": {
+      "at_ms": 1795894507262,
+      "depth_step": null,
+      "evidence_at_ms": 1795893529356,
+      "severity": 2
+    }
+  },
+  "inflight": false,
+  "inflight_started_at_ms": null,
+  "last_failure_kind": null,
+  "last_review_at_ms": 1795894669139,
+  "last_skip": null,
+  "last_trigger_ms": 1795893612739,
+  "ordinary_review_count": 1,
+  "pending": [],
+  "pending_since_ms": null,
+  "recent_skips": [],
+  "revoked": true,
+  "skip_counts": {},
+  "telemetry": {
+    "candidate_triggers_seen": 3,
+    "coalesced_debounce_count": 3,
+    "eval_count": 42
+  }
+}

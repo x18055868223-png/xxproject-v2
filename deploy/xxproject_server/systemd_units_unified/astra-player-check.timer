@@ -1,0 +1,10 @@
+[Unit]
+Description=Run fixed-grid condition checks independently of AI Player reviews
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+{
+  "plan_id": "daily_r16@4",
+  "version": "4.0.0",
+  "supersedes": "daily_r16@3",
+  "research": "AI Player v1 / ARD closeout 2026-11-15",
+  "release_track": "Formal A 1-step rollback (@1.0 + legacy_v1)",
+  "mode": "SHADOW_ONLY",
+  "candidate_round": "r16",
+  "prompt_version": "player_initial_system@1.0",
+  "input_profile": "legacy_v1",
+  "effective_at_ms": 1795622400000,
+  "effective_at_utc": "2026-11-25T16:00:00Z",
+  "expiry_offset_ms": 57600000,
+  "deal_grace_ms": 1800000,
+  "reply_grace_ms": 1800000,
+  "prewarm_window_ms": 600000,
+  "debounce_ms": 720000,
+  "cooldown_ms": 1800000,
+  "execution_allowed": false,
+  "rollback_note": "Switch player-plan.json to this file (updating effective_at_ms/utc to next 16:00Z slot if later) ONLY during 08:05-15:50 UTC quiet window to cleanly roll back from daily_r16@3 to Formal A (@1.0 + legacy_v1) with zero Dossiers.tick historical config conflict."
+}

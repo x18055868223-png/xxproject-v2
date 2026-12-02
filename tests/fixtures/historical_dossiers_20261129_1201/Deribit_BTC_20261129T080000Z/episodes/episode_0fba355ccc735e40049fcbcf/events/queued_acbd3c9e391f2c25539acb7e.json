@@ -1,0 +1,34 @@
+{
+  "available_at_ms": 1795893612739,
+  "body": {
+    "pending_since_ms": 1795893612739,
+    "trigger_categories": [
+      "B",
+      "D"
+    ],
+    "triggers": [
+      {
+        "category": "B",
+        "code": "MARGIN_DETERIORATION",
+        "observed_at_ms": 1795893595246,
+        "signature": "MARGIN_DETERIORATION",
+        "summary_cn": "短腿安全余量相对入场实质收缩（由 0.78% 缩至 0.42%，风险阶梯 step_4）。"
+      },
+      {
+        "category": "D",
+        "code": "FLOW_ADVERSE_CONTINUATION",
+        "observed_at_ms": 1795893173848,
+        "signature": "FLOW_ADVERSE_CONTINUATION",
+        "summary_cn": "已知不利主动流继续同向兑现（neutral_to_bearish，增量 -62.23 BTC [exact_closed_bars_post_ref]，新流向时钟 2026-11-28 19:12:53 UTC），伴随现价相对锚点继续向短腿实质收缩 0.36 个百分点。"
+      }
+    ]
+  },
+  "decided_at_ms": null,
+  "episode_id": "episode_0fba355ccc735e40049fcbcf",
+  "event_id": "queued_acbd3c9e391f2c25539acb7e",
+  "kind": "HOLD_REVIEW_QUEUED",
+  "mode": "SHADOW_ONLY",
+  "observed_at_ms": 1795893612739,
+  "recorded_at_ms": 1795893612849,
+  "scope": "AFTER_ENTRY_OR_UNCLOCKED"
+}

@@ -1,0 +1,144 @@
+{
+  "annotation": {
+    "call": "Call路径判断：Call短腿60000与保护腿62000之间构成责任区60000至62000美元，合格图表末点59414.6位于短腿下方责任区外，短腿距离约585.4美元，约0.63倍本期到期预期波动尺度；Deribit原生盘口约59433.7和59433.5美元也均位于短腿下方责任区外。Call入区前主结构由近到远为59,500，该位与本期Pin同位且反复穿过，当前价格在下方，不能作为可靠阻挡。窗口首个采样2026-11-27 16:01 UTC指数60,025.9已在责任区内，该段进入时刻未覆盖；最近一次进入采样确认于2026-11-28 04:17 UTC，最近一次返回责任外采样确认于04:23 UTC，该次进入后最深采样60,013.4，深入责任13.4美元；全窗已覆盖最深采样60,414.2，深入短腿414.2美元，但未触及保护腿62,000。读取时指数在短腿下方责任区外。短腿站近6小时普通Call净主动卖3.7 BTC，59,500站近6小时普通Call净主动卖6.5 BTC、普通Put净主动卖8.9 BTC，这些期权单腿净流不等同于标的上行净买；但近4小时现货净主动买107.8 BTC且价格上行，对Call向上进入短腿责任区构成同向不利反证。ARD对Call有路径贴近提醒：末个有效分钟距Pin59,500约85.4美元，最近返回邻域确认于14:16 UTC，末采样在邻域内，但停留率和共同变化不证明吸附或阻挡。Call责任路径的主要风险在于当前现货买盘上行同向、59,500与Pin反复穿过且距离短腿仍在本期尺度内，但短腿最近一次进入较久且已返回，未触及保护腿，这不足以排除承保。",
+    "call_counter": "Call最强反证：Call侧的最强不利事实是近4小时现货成交柱净主动买107.8 BTC、价格变化+0.39%，价流同向且与Call向上进入短腿责任区方向一致；这是当前已成立的反证，不能以增强未确认或近5分钟从59,445.5到59,414.6的小幅回落自动抵消。同时59,500为本期Pin且位于Call入区前路径，但该位被反复穿过，当前价格在其下方，不能因地理上介于现价与短腿之间而赋予可靠阻挡。Call短腿全窗已覆盖最深采样60,414.2，深入短腿414.2美元，虽未触及保护腿，但说明一旦再次进入，其历史深度明显大于Put最近一次进入。目前没有可核验的更短窗口显示4小时买盘压力已经缓和。因此Call路径虽仍可建立，但相对Put更依赖尚未出现的上行阻断或回收，优势不足。",
+    "comparison": "两侧对比择优：Put相对Call的具体优势是，Put虽然距离短腿更近，但当前4小时现货主动流已转为净买盘上行，对Put向下进入形成反向缓和，而Call面临同一近4小时买盘上行同向压力；Put最近一次进入深度只有55.2美元，远小于Call全窗最深414.2美元，且Put入区前无需依赖59,500这类反复穿过位置。Call虽短腿更远约170.8美元，但其当前反证更近，且路径上的Pin与59,500不构成可靠阻挡，选择Call会更多依赖尚未出现的上行压力缓和或价格未被推向60,000的阻断。Put的最强反证近12小时同向卖出压力属于较早窗口，而近4小时阶段切换可核验但尚未确认持续。因此本次择优选择Put，不是因历史未进入或保持责任外循环解释，而是基于同一时间窗下Put已有反向流缓和、Call承受最新同向压力且历史进入更深。",
+    "depends_on_ard": false,
+    "put": "Put路径判断：Put短腿59000与保护腿57000之间构成责任区57000至59000美元，合格图表末点59414.6位于短腿上方责任区外，短腿距离约414.6美元，约0.44倍本期到期预期波动尺度；Deribit原生盘口约59433.7和59433.5美元也均位于短腿上方责任区外。Put入区前没有已列主要位置，因此直接审查短腿59,000。窗口采样曾进入短腿责任区，最近一次进入采样确认于2026-11-28 13:48 UTC，最近一次返回责任外采样确认于13:54 UTC，该次进入后最深采样为58,944.8，深入责任55.2美元，且已返回责任外；全窗已覆盖分钟采样未触及保护腿57,000。读取时指数在短腿上方责任区外。近6小时普通Put净主动卖9.5 BTC，普通Call净主动持平；近12小时现货净主动卖47.2 BTC且价格同向下行，但近4小时现货转为净主动买107.8 BTC且价格上行，对Put向下进入短腿的方向形成反向缓和而非同向增量。ARD本轮对Put不增加可辨识责任信息，因为本期Pin59,500位于Put短腿上方责任外侧500美元，不在Put入区前路径。Put责任路径的主要风险是短腿距离较近且13:48刚发生过浅入责任区，但该次已返回且未触及保护腿，因此不足以排除承保。",
+    "put_counter": "Put最强反证：Put侧的最强不利事实是近12小时现货成交柱净主动卖47.2 BTC且价格变化约-0.91%、价流同向，前8小时不重叠窗口净主动卖155 BTC且两端价格下跌约-1.29%，同时近6小时普通Put净主动卖9.5 BTC，这些构成向下接近短腿时的同向卖出证据。不过近12小时窗口与近4小时不重叠窗口对照显示净主动流由卖转买，近4小时净主动买107.8 BTC且价格变化+0.39%，方向转为上行，说明较长窗口的卖出压力已经出现可核验的阶段切换，尽管目前没有确认压力已经缓解为持续买盘。普通Put净主动卖不等于标的下行净流，不能单独作为标的下行同向反证。最近一次短腿进入深度只有55.2美元且已返回责任外，没有触及保护腿。因此这一反证不排除承保。"
+  },
+  "attempt_id": "auto_e4bcf333867cf056b87a949d",
+  "channel": "API_AUTO",
+  "configuration": {
+    "delivery_state": "RECEIVED",
+    "http_status": 200,
+    "reasoning_effort": "high",
+    "usage": {
+      "completion_tokens": 16771,
+      "prompt_tokens": 5198,
+      "total_tokens": 21969
+    }
+  },
+  "configuration_id": "config_57bc9f0a7cdde03965eb95e3",
+  "contract_validation": {
+    "audit_scope": "ACCEPT_FULL_CONTRACT",
+    "c_audit": {
+      "c_degenerates_to_m": false,
+      "empty": false,
+      "has_borne_adverse": true,
+      "has_grounded_hold_feed": true,
+      "has_independent_falsifier": true,
+      "has_post_m_only_trigger_risk": false,
+      "has_uncertainty_disclosure": true
+    },
+    "canonical_confirmation": "破坏确认口径：采用程序机械规则 entry_not_returned（入场后出现严格进入责任区的采样，且至固定检查点没有后续严格返回责任外的采样。）。按卖出短腿 59,000 USD 作单侧严格入区门槛：合格 UTC 一分钟采样严格低于 59,000 USD 即计为严格进入（涵盖 57,000–59,000 USD 两腿之间、恰好触及保护腿 57,000 USD 以及低于 57,000 USD 的保护腿外侧）；恰好触及 59,000 USD 短腿不算新进入也不算严格返回，必须严格高于 59,000 USD 才算严格返回责任外。首次检查为入场后下一UTC整分钟，之后每5分钟（300000ms）检查一次；缺分钟或时间错位判为 uncheckable，不补造路径。",
+    "layer1_deterministic": {
+      "blocking_errors": [],
+      "excerpt_checks": {
+        "call": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "call",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "call_counter": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "call_counter",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "comparison": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "comparison",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "condition_plan.accepted_conditions": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "accepted_conditions",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "condition_plan.confirmation_excerpt": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "confirmation_excerpt",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "condition_plan.historical_facts": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "historical_facts",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "put": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "put",
+          "status": "COMPLETE_PARAGRAPH"
+        },
+        "put_counter": {
+          "complete": true,
+          "coverage_ratio": 1.0,
+          "matched": true,
+          "section": "put_counter",
+          "status": "COMPLETE_PARAGRAPH"
+        }
+      },
+      "m1_prose_check": {
+        "valid": true,
+        "violations": []
+      },
+      "valid": true
+    },
+    "layer2_semantic_risk": {
+      "c1_degenerates_to_m": false,
+      "c1_has_borne_adverse": true,
+      "c1_has_grounded_hold_feed": true,
+      "c1_has_independent_falsifier": true,
+      "c1_has_post_m_only_trigger_risk": false,
+      "c1_has_uncertainty_disclosure": true,
+      "c1_mechanical_advisory": []
+    },
+    "lossless_repairs": [],
+    "mechanical_contract_version": "p2_strict@1",
+    "recoverable_citation_only": false,
+    "status": "PASSED",
+    "warnings": []
+  },
+  "contract_validation_status": "PASSED",
+  "decided_at_ms": 1795881925092,
+  "error": null,
+  "full_raw_sha256": "49b6570635c9d37489c84eb29965d0af5a47a13afe8c3a3df4bb8625c409c515",
+  "hand_id": "hand_73d9d7a839c3c8ec8c90b70b",
+  "input_profile": "p0_strict@1",
+  "input_sha256": "98a9fa29284814c2e58ba77bc88c80d8036bba5947d2ba86d2aea0a3c126cc89",
+  "input_status": "RECEIVED",
+  "judgment": {
+    "action": "Accept",
+    "call": "Call路径判断：Call短腿60000与保护腿62000之间构成责任区60000至62000美元，合格图表末点59414.6位于短腿下方责任区外，短腿距离约585.4美元，约0.63倍本期到期预期波动尺度；Deribit原生盘口约59433.7和59433.5美元也均位于短腿下方责任区外。Call入区前主结构由近到远为59,500，该位与本期Pin同位且反复穿过，当前价格在下方，不能作为可靠阻挡。窗口首个采样2026-11-27 16:01 UTC指数60,025.9已在责任区内，该段进入时刻未覆盖；最近一次进入采样确认于2026-11-28 04:17 UTC，最近一次返回责任外采样确认于04:23 UTC，该次进入后最深采样60,013.4，深入责任13.4美元；全窗已覆盖最深采样60,414.2，深入短腿414.2美元，但未触及保护腿62,000。读取时指数在短腿下方责任区外。短腿站近6小时普通Call净主动卖3.7 BTC，59,500站近6小时普通Call净主动卖6.5 BTC、普通Put净主动卖8.9 BTC，这些期权单腿净流不等同于标的上行净买；但近4小时现货净主动买107.8 BTC且价格上行，对Call向上进入短腿责任区构成同向不利反证。ARD对Call有路径贴近提醒：末个有效分钟距Pin59,500约85.4美元，最近返回邻域确认于14:16 UTC，末采样在邻域内，但停留率和共同变化不证明吸附或阻挡。Call责任路径的主要风险在于当前现货买盘上行同向、59,500与Pin反复穿过且距离短腿仍在本期尺度内，但短腿最近一次进入较久且已返回，未触及保护腿，这不足以排除承保。",
+    "call_counter": "Call最强反证：Call侧的最强不利事实是近4小时现货成交柱净主动买107.8 BTC、价格变化+0.39%，价流同向且与Call向上进入短腿责任区方向一致；这是当前已成立的反证，不能以增强未确认或近5分钟从59,445.5到59,414.6的小幅回落自动抵消。同时59,500为本期Pin且位于Call入区前路径，但该位被反复穿过，当前价格在其下方，不能因地理上介于现价与短腿之间而赋予可靠阻挡。Call短腿全窗已覆盖最深采样60,414.2，深入短腿414.2美元，虽未触及保护腿，但说明一旦再次进入，其历史深度明显大于Put最近一次进入。目前没有可核验的更短窗口显示4小时买盘压力已经缓和。因此Call路径虽仍可建立，但相对Put更依赖尚未出现的上行阻断或回收，优势不足。",
+    "comparison": "两侧对比择优：Put相对Call的具体优势是，Put虽然距离短腿更近，但当前4小时现货主动流已转为净买盘上行，对Put向下进入形成反向缓和，而Call面临同一近4小时买盘上行同向压力；Put最近一次进入深度只有55.2美元，远小于Call全窗最深414.2美元，且Put入区前无需依赖59,500这类反复穿过位置。Call虽短腿更远约170.8美元，但其当前反证更近，且路径上的Pin与59,500不构成可靠阻挡，选择Call会更多依赖尚未出现的上行压力缓和或价格未被推向60,000的阻断。Put的最强反证近12小时同向卖出压力属于较早窗口，而近4小时阶段切换可核验但尚未确认持续。因此本次择优选择Put，不是因历史未进入或保持责任外循环解释，而是基于同一时间窗下Put已有反向流缓和、Call承受最新同向压力且历史进入更深。",
+    "depends_on_ard": false,
+    "put": "Put路径判断：Put短腿59000与保护腿57000之间构成责任区57000至59000美元，合格图表末点59414.6位于短腿上方责任区外，短腿距离约414.6美元，约0.44倍本期到期预期波动尺度；Deribit原生盘口约59433.7和59433.5美元也均位于短腿上方责任区外。Put入区前没有已列主要位置，因此直接审查短腿59,000。窗口采样曾进入短腿责任区，最近一次进入采样确认于2026-11-28 13:48 UTC，最近一次返回责任外采样确认于13:54 UTC，该次进入后最深采样为58,944.8，深入责任55.2美元，且已返回责任外；全窗已覆盖分钟采样未触及保护腿57,000。读取时指数在短腿上方责任区外。近6小时普通Put净主动卖9.5 BTC，普通Call净主动持平；近12小时现货净主动卖47.2 BTC且价格同向下行，但近4小时现货转为净主动买107.8 BTC且价格上行，对Put向下进入短腿的方向形成反向缓和而非同向增量。ARD本轮对Put不增加可辨识责任信息，因为本期Pin59,500位于Put短腿上方责任外侧500美元，不在Put入区前路径。Put责任路径的主要风险是短腿距离较近且13:48刚发生过浅入责任区，但该次已返回且未触及保护腿，因此不足以排除承保。",
+    "put_counter": "Put最强反证：Put侧的最强不利事实是近12小时现货成交柱净主动卖47.2 BTC且价格变化约-0.91%、价流同向，前8小时不重叠窗口净主动卖155 BTC且两端价格下跌约-1.29%，同时近6小时普通Put净主动卖9.5 BTC，这些构成向下接近短腿时的同向卖出证据。不过近12小时窗口与近4小时不重叠窗口对照显示净主动流由卖转买，近4小时净主动买107.8 BTC且价格变化+0.39%，方向转为上行，说明较长窗口的卖出压力已经出现可核验的阶段切换，尽管目前没有确认压力已经缓解为持续买盘。普通Put净主动卖不等于标的下行净流，不能单独作为标的下行同向反证。最近一次短腿进入深度只有55.2美元且已返回责任外，没有触及保护腿。因此这一反证不排除承保。",
+    "side": "put"
+  },
+  "model": "deepseek-v4-pro",
+  "ordinal": 1,
+  "parser": "public-excerpts@1",
+  "prompt_version": "player_initial_system@1.2-p5-candidate",
+  "raw_sha256": "930cd644c5abfcf539631d6d26b732ff0961aa725ada93e71aa5b31ca90a740c",
+  "recorded_at_ms": 1795881925168,
+  "request_sha256": "3e9c6b023251ed9ef8f5f559a6d9f054f97c24be16e667305203a687df6f59cf",
+  "requested_at_ms": 1795881722445,
+  "status": "VALID",
+  "system_sha256": "b746c2d2f7f996d290992e01b11d9e4c4792a0e1afcacb900bbf0dfc678b6f34"
+}

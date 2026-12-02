@@ -1,0 +1,28 @@
+{
+  "passed": true,
+  "release_id": "xxproject-server-dcdb65d46fe2-810a9b472755",
+  "source_commit": "dcdb65d46fe2e8cef8bc7e7d91abc53e3840e79f",
+  "worktree_state": "clean",
+  "manifest_player_plan": "daily_r16@5",
+  "package_sha256": "2642c343834535c81d449f70bd96cd0966816c92d347b68068fc2b41d7ac8f1e",
+  "file_count": 246,
+  "forbidden_hits": [],
+  "missing_units": [],
+  "prewarm_unit_has_v5_and_root": true,
+  "deal_unit_has_v5": true,
+  "install_upgrade_ok": true,
+  "conflicting_inherited_v5_blocked_pre_switch": "PLAYER_PLAN_INCOMPATIBLE: immutable_plan_conflict: immutable object conflict: daily_r16@5.json (diff_keys=prompt_version)",
+  "dropins_90_live_preserved": {
+    "astra-player-sync.service": true,
+    "astra-player-deal.service": true,
+    "astra-player-check.service": true,
+    "astra-workbench-v20.service": true
+  },
+  "sqlite_capital_auth_preserved": true,
+  "rollback_ok": true,
+  "dossier_1129_sha_preserved": true,
+  "historical_daily_r16_3_preserved": true,
+  "health_v5_against_prefix_ok": true,
+  "health_fresh_hotfix_override_ok": true,
+  "manifest_integrity_ok": true
+}

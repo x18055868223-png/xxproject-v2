@@ -1,0 +1,101 @@
+{
+  "delayed_lock": true,
+  "execution_allowed": false,
+  "lock_mode": "DELAYED_LOCK",
+  "origin": {
+    "condition_sha256": "591d7fe94655da2b289edf95098b1a518f172eb86af32309ef9d0aa160a2a382",
+    "configuration_id": "config_eae98b79800f7b031452d963",
+    "counter_excerpt": "Put最强反证：Put侧最强反证不是59,500的反复穿越，而是读取前24小时窗口内价格已实际进入59,000下方的责任区，并且不是浅触即走。全窗最深采样58,292.7美元，位于短腿下方707.3美元；最近一次进入在2026-11-29 12:15:00 UTC确认，直到13:",
+    "decided_at_ms": 1795968471716,
+    "decision_asof_ms": 1795968037886,
+    "decision_id": "auto_8451c5a2f7a7974858157d62",
+    "decision_index_usd": 59930.218,
+    "decision_quote": {
+      "credit_btc": 0.0018999999999999998,
+      "exchange_times_ms": {
+        "long": 1795967983478,
+        "short": 1795967983478
+      },
+      "kind": "sequential_leg_book_estimate",
+      "leg_received_ts_ms": {
+        "long": 1795967986032,
+        "short": 1795967985957
+      },
+      "received_ts_ms": 1795967986032,
+      "valuation_ts_ms": 1795967986032
+    },
+    "decision_recorded_at_ms": 1795968471796,
+    "decision_sha256": "0453da857ab8a33203f2b5a9151c4e93015e3645a8496f43e6a879652452c9b4",
+    "dossier_episode_id": "episode_815f9f9097976f741d316a92",
+    "dossier_id": "Deribit_BTC_20261130T080000Z",
+    "hand_frozen_at_ms": 1795968122337,
+    "hand_id": "hand_142617616b93330ff0171c5d",
+    "input_sha256": "c00526a5ee0c306018221305a54da1010c8c651dfe6cc5a2a14b2f0be45d0159",
+    "model": "deepseek-v4-pro",
+    "plan_id": "daily_r16@3",
+    "raw_sha256": "139de772e2635d6b31bc832532099e822b4bcfc976764d90acdad5054890a950",
+    "request_key": "shadow_27170a79ea51f02c80fa3be9",
+    "research": "AI Player v1 / ARD closeout 2026-11-15",
+    "scheduled_at_ms": 1795968000000
+  },
+  "recorded_at_ms": 1795968486295,
+  "retry_history": [
+    {
+      "at_ms": 1795968479263,
+      "outcome": "RETRYABLE_FAILURE",
+      "reason": "tracking_quote_stale_or_unsynced"
+    }
+  ],
+  "state": "SHADOW_LOCK_CREATED",
+  "t0": {
+    "candidate_id": "7a2e107a43c5fa97d90bb2c4",
+    "economy": {
+      "delivery_fee_usd_at_spot": 0.0,
+      "error_room_btc": null,
+      "long_premium_btc": 0.0007,
+      "long_premium_usd_at_spot": 41.957041,
+      "loss_budget_btc": 0.0015124999999999997,
+      "minimum_reference_credit_btc": null,
+      "mu_ref_btc": null,
+      "net_credit_after_entry_fee_btc": 0.0015124999999999997,
+      "net_credit_after_entry_fee_usd_at_spot": 90.65717787499997,
+      "net_credit_after_fee_btc": 0.0015124999999999997,
+      "net_credit_after_fee_usd_at_spot": 90.65717787499997,
+      "premium_spread_btc": 0.0018999999999999998,
+      "premium_spread_usd_at_spot": 113.88339699999999,
+      "reference_margin_btc": null,
+      "short_premium_btc": 0.0026,
+      "short_premium_usd_at_spot": 155.84043799999998,
+      "theoretical_two_leg_fee_btc": 0.0003875,
+      "theoretical_two_leg_fee_usd_at_spot": 23.226219124999997,
+      "total_hold_fee_usd_at_spot": 23.226219124999997,
+      "valuation_spot_usd": 59938.63,
+      "visible_credit_btc": 0.0018999999999999998
+    },
+    "index_change_usd": 8.412,
+    "index_usd": 59938.63,
+    "locked_at_ms": 1795968484721,
+    "offset_from_decision_ms": 13005,
+    "point_id": "7047df8eef095131593f8af2c0e79163739e4cf194a3ad39e61521cca8ff2394",
+    "quote": {
+      "credit_btc": 0.0018999999999999998,
+      "exchange_times_ms": {
+        "long": 1795968479969,
+        "short": 1795968480096
+      },
+      "kind": "sequential_leg_book_estimate",
+      "leg_received_ts_ms": {
+        "long": 1795968481545,
+        "short": 1795968481463
+      },
+      "received_ts_ms": 1795968481545,
+      "source_book_hash": "a861400fecd26f2504a7fdd249999581dd9b3b22d3f7ffcf3c01d8fd2bc57b9a",
+      "valuation_ts_ms": 1795968481545
+    },
+    "snapshot_id": "09deb8f91f37b918ea46985b70c456bb7285d47fb106039661138c754f02e05f",
+    "tracker_episode_id": "lce_a54d0e3d0df494e7e88c504e",
+    "tracking_asof_ms": 1795968481545,
+    "tracking_point_recorded_at_ms": 1795968483869
+  },
+  "t0_sha256": "e5a687959e89cc77e06d1d8da1ff07837d7b987d95c679764b7b69095dbdd6e3"
+}

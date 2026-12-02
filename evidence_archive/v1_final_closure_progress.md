@@ -1,0 +1,28 @@
+# Final Closure Check Progress Record
+
+- **Baseline -> Final Commit**: `7829d93f7ce97c98c6945fd11f1512652893a033` -> `dcdb65d46fe2e8cef8bc7e7d91abc53e3840e79f` (`codex/business-convergence`, clean worktree)
+- **Modified / Added Files (9)**:
+  - `deploy/xxproject_server/build_release.py`
+  - `deploy/xxproject_server/deploy_release.py`
+  - `tools/astra_exec_store_v1.py`
+  - `tools/astra_execution_coordinator_v1.py`
+  - `tools/astra_player_dossier_v1.py`
+  - `tools/astra_player_tracking_v13.py`
+  - `tools/astra_workbench_v20.py`
+  - `tools/xxproject_server_health_v1.py`
+  - `tests/test_v2_portable_acceptance.py`
+- **Areas 1–5**:
+  - **Area 1 (`CONFIRMED_AND_FIXED`)**: Removed `ABORTED_ZERO_FILL` episode shadowing of late `TX_LOG`; added persistent `post_settle_tx_reconciled_ms` + 48h restart catch-up; allowed overlapping ACTIVE episodes + settled TX ingestion with gated no-op `ingest_facts_events` cache.
+  - **Area 2 (`CONFIRMED_AND_FIXED`)**: Confirmed prior `peak_hot=0` came from post-compact sampling; measured true pre-compact 4-way overlapping peaks (`1440` -> `4` eps / `1420` pts; `3000` -> `4` eps / `1680` pts, `80` unpatched >1500pt `append()` median `405.76ms` / p95 `438.05ms` / max `447.91ms`, `consumer_outage_preserved_all_hot=true`, `8/8` post-recovery cold-archived).
+  - **Area 3 (`CONFIRMED_AND_FIXED`)**: Crash-recovery of missing `live_rev_*` events + `manifest['live_archived_revisions']`, `_build_settled_summary` `entry_blk`, shared `dossier.valid_live_settlement_revisions()`, Workbench `_locked_candidate_reading` `ledger.trades` fallback, atomic `create_episode` reject clearing, non-union reject projection reads, `entry_revalidated_at_ms` + 30s grace, `audit_index()` hoist + active-hand reject suppression, Workbench stat caches.
+  - **Area 4 (`CONFIRMED_AND_FIXED`)**: Hard-fail `build_release` when `ACTIVE_PLAYER_PLAN_FILENAME` missing; manifest `player_plan` + systemd `--plan` cross-checks; isolated subprocess `release_dir/tools` compatibility checks (including `.tar.gz` preflight via verified extracted `tools/`, isolated from `systemctl` mocks via `_SUBPROCESS_RUN`); single plan authority in health check.
+  - **Area 5 (`CONFIRMED_AND_FIXED` / `REQUIRES_PRODUCTION_VALIDATION` for live multi-UID Linux)**: `archive_unentered_expired_trajectories` runs in `bitnami` `sync_open` Phase 0 (`UNENTERED_EXPIRED_OFFICIAL`, Phase 3 skip, `ensure_terminal_archive` accepts `{'expired', 'stopped'}`) while RO Workbench gracefully skips `PermissionError` (`non_shadow_archive_skipped_ro`); `_restart_managed_daemons(settle_timeout_s=15.0)`; unconditional `SHADOW_ONLY` `startup_init` status refresh; `check_plan_compatibility` `OSError` guards; health `daemon_cwd_permission_denied_requires_root`.
+- **Ponytail-5 Independent Diff Review (`3759a4bd-89db-4ecf-9933-2b113a060c18`, `research`)**: Caught 1 Must fix + 3 Should fix + trivial dead-if cleanup; all fixed and re-verified (`deploy/astra_workbench_v3/` untouched).
+- **Post-Final-Edit Verifications (`312 passed, 0 failed, 0 skipped` across 17 suites + 3 probes + clean release gate)**:
+  - `test_v2_portable_acceptance.py` + `test_g5_closure_robustness.py`: `19 passed in 94.33s`
+  - `test_p5_exec_unified_joint.py` (`XXPROJECT_P5_INCIDENT_FIXTURE`): `14 passed in 73.48s`
+  - `test_phase1..4b` + `test_xxproject_server_release.py`: `47 passed in 201.55s`
+  - `test_astra_exec_p1_kernel.py` + `test_astra_exec_p2_integration.py`: `49 passed in 35.25s`
+  - `test_astra_player_tracking_v13.py` + `test_astra_p5_candidate.py` + `test_astra_player_dossier_v1.py` + `test_astra_workbench_v20.py` + `test_player_e2e_robustness_matrix.py` + `test_player_deal_simplification_matrix.py`: `183 passed in 251.62s`
+  - Probes: `g5_closure_natural_upgrade_repro.py` (`all_passed: true`), `g5_closure_comprehensive_matrix.py` (`S1..S12 all_passed: true`), `g5_closure_overlap_capacity_sim.py` (exit 0), `g5_closure_release_check.py` (`passed: true`, `release_id: xxproject-server-dcdb65d46fe2-810a9b472755`, `worktree_state: clean`, `manifest_player_plan: daily_r16@5`).
+- **Final Verdict**: `READY_FOR_FINAL_ACCEPTANCE` (`UV-1` live Linux/systemd multi-UID handover & `UV-2` live Deribit/LLM remain post-deploy server validation).

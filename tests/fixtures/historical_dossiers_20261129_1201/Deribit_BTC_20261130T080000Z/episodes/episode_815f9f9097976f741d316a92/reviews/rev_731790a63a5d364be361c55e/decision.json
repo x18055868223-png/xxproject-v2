@@ -1,0 +1,102 @@
+{
+  "affected_conditions": [
+    "C1",
+    "S1"
+  ],
+  "ai_management_verdict": "REVOKE",
+  "channel_readiness": {
+    "all_critical_operational": true,
+    "blind_channels": [],
+    "channels": {
+      "pin_structure": {
+        "capability": "DEGRADED_POSITION_ONLY",
+        "channel": "pin_structure",
+        "operational": true,
+        "reason": "入场未依赖ARD；以入场L3有效Pin作同口径只读对比，不事后新增ARD承担条件或改写原冻结规则。",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      },
+      "spot_flow": {
+        "capability": "QUALIFIED_NO_EVENT",
+        "channel": "spot_flow",
+        "operational": true,
+        "reason": "ok",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      }
+    },
+    "degraded_channels": [
+      "pin_structure"
+    ],
+    "schema": "evidence_qual@1:capability_summary"
+  },
+  "condition_id_mapping_status": "MAPPED",
+  "decided_at_ms": 1795989074995,
+  "discretionary_mapped_condition_ids": [
+    "C1",
+    "S1"
+  ],
+  "discretionary_revoke_attribution": "VERIFIED",
+  "input_sha256": "f1b569b7f22ba9b2d79091102a50b157f16d5bfe1a64d51880b05e706786f55b",
+  "key_facts": [
+    "M1仍INTACT，入场后固定检查未触发entry_not_returned；本次为C/S复核主动REVOKE，非机械破坏。",
+    "现价59,938.54→59,328.93；短腿余量1.59%→0.52%/0.56%；距短腿约328.93 USD；尺度比0.87x→0.31x；风险阶梯step_6。",
+    "同口径4h现货主动流CVD净额-52.03，动量-0.91%，形成下行价格且净卖；12h仍偏买，综合中性偏买。",
+    "Pin仍为60,000，未迁移；无新的严格进入样本。",
+    "原C1依赖的尚未形成同向压力理由已被新增数据推翻；原S1的Put余量较厚优势已被削弱。"
+  ],
+  "mapped_condition_ids": [
+    "C1",
+    "S1"
+  ],
+  "mechanical_condition_state": "INTACT",
+  "model": "deepseek-v4-pro",
+  "new_qualified_data_present": true,
+  "notes": [
+    "模型依据新增反证主动建议影子撤销，程序没有确认机械触发（DISCRETIONARY_REVOKE）。"
+  ],
+  "pin_eval_mode": "position_only",
+  "program_triggered": false,
+  "protocol_status": "DISCRETIONARY_REVOKE",
+  "public_reply": "REVOKE。本次为主动撤销，非机械M1触发。新增同口径4h现货主动流转为偏卖且价格下行，C1的原承保缓冲已不再成立；短腿余量收缩至约0.52%–0.56%，距短腿约328.93 USD，尺度比仅0.31x，原S1的Put余量较厚优势已被实质削弱。",
+  "raw_sha256": "1f4be098bc475bc7571860aaacf208d2cccfdbe214d2f1fa17efb4f9b4c8d7c6",
+  "reason": "coalesced_triggers",
+  "reasoning_effort": "high",
+  "requested_at_ms": 1795989005994,
+  "review_channel": "C_REVIEW_ONLY",
+  "review_id": "rev_731790a63a5d364be361c55e",
+  "shadow_action": "REVOKE_DISCRETIONARY",
+  "status": "VALID",
+  "trigger_categories": [
+    "B"
+  ],
+  "triggers": [
+    {
+      "category": "B",
+      "code": "MARGIN_DETERIORATION",
+      "depth_step": 6,
+      "facts": {
+        "depth_step": 6,
+        "last_reviewed_short_distance_pct": null,
+        "last_reviewed_spot_usd": null,
+        "latest_dollar_margin_usd": 303.99,
+        "latest_expected_move_ratio": 0.28325568393589073,
+        "latest_short_distance_pct": 0.5152372881355898,
+        "t0_dollar_margin_usd": 938.63,
+        "t0_expected_move_ratio": 0.8746086470368966,
+        "t0_short_distance_pct": 1.5908983050847414
+      },
+      "observed_at_ms": 1795988349752,
+      "severity": 2,
+      "signature": "MARGIN_DETERIORATION",
+      "summary_cn": "短腿安全余量相对入场实质收缩（由 1.59% 缩至 0.52%，风险阶梯 step_6）。"
+    }
+  ],
+  "unmapped_condition_ids": [],
+  "usage": {
+    "completion_tokens": 8187,
+    "prompt_tokens": 3351,
+    "total_tokens": 11538
+  },
+  "verdict": "REVOKE"
+}

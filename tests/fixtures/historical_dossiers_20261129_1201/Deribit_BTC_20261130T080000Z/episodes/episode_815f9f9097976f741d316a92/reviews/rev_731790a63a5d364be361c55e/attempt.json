@@ -1,0 +1,14 @@
+{
+  "decided_at_ms": 1795989074995,
+  "http_status": 200,
+  "model": "deepseek-v4-pro",
+  "reasoning_effort": "high",
+  "requested_at_ms": 1795989005994,
+  "review_id": "rev_731790a63a5d364be361c55e",
+  "status": "VALID",
+  "usage": {
+    "completion_tokens": 8187,
+    "prompt_tokens": 3351,
+    "total_tokens": 11538
+  }
+}

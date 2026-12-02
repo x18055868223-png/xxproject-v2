@@ -1,0 +1,38 @@
+# AGENTS.md — xxproject V2 Agent Operating Doctrine
+
+## 1. Mandatory Entry Style & Pre-Delivery Self-Check
+
+Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) (v1.4) and global `Ponytail 5` (`full`). Workspace rules and explicit user constraints override defaults.
+
+**Engineering Four Principles ([ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md))**:
+1. **End-to-End Flow First**: Work backward from the usable user workflow; every hard gate must name the exact failure it prevents, while display/formatting issues log diagnostics without halting valid steps.
+2. **Single Source of Truth, Single Entrypoint**: Merge duplicate validators and recovery paths so all layers consume the authoritative state.
+3. **Localized Fault Handling**: Preserve already-valid results on partial failure and resume from existing state without re-running succeeded steps.
+4. **Verify via Real Entrypoints and Boundaries**: Exercise actual CLI/HTTP/process boundaries with isolated test outputs, stating honestly how far execution reached and what still requires live production confirmation.
+
+**Mandatory 3-Sentence Pre-Delivery Check**:
+1. What specific failure occurs if this restriction is deleted?
+2. Does a failure here erase previously valid results?
+3. How far can the user/downstream system proceed right now?
+
+## 2. Core V2 Engineering Doctrine
+
+**全局理解，因果定界，最小充分实施，业务闭环验收。**
+*(Global Understanding · Causal Bounding · Minimal Sufficient Implementation · End-to-End Business Closure)*
+
+- **Independent Multi-Model Falsification**: Complex changes require independent diff/runtime review constructed from counterexamples rather than trusting implementer self-checks.
+- **Same-Root-Cause Closure**: When fixing a defect (e.g., `D-1/D-2`, plan identity, real-fill protection), trace and close every caller and consumer sharing the same assumption—not just the single failing test case.
+- **Preserve Working Flows**: Never break historical immutable objects (`daily_r16@2`, `daily_r16@3`), existing financial boundaries (`budget_cap_btc`, `max_qty_btc`, `180s` TTL, `85%` TP, M1/P5 independence), or read-only Workbench invariants when fixing adjacent bugs.
+- **Permanent Regression Assets**: Real production incidents and counterexamples are distilled into sanitized fixtures (`tests/fixtures/`) and non-relaxed automated tests (`tests/`), never left solely in ephemeral scratch logs.
+
+## 3. Research vs. Production Boundary
+
+- Maintain the `Stage A (Market Science) → Stage B (Decision Science)` firewall recorded in [PROJECT_BASELINE.md](PROJECT_BASELINE.md) and [RESEARCH_INDEX.md](RESEARCH_INDEX.md).
+- Series A–D historical Dev research closed as `NO_DEMONSTRATED_INCREMENT`; **never** promote unverified statistical hypotheses, risk-pressure ratios, or prompt patches into live execution or AI player rules without explicit authorization and prospective post-freeze out-of-sample validation.
+
+## 4. Release & Frontend Safety Gates
+
+- **Authoritative Repository**: Use this clean V2 repository (`xxproject-v2`) as the active baseline. V1 (`xxproject`) remains read-only historical provenance; `signal-audit-deploy` is a static mirror only.
+- **Signal Core Read-Only Gate**: `demo/最新交付物/neutral_regulation_demo_fmz.py` must maintain `"read_only_demo": True` and coherent `demo_version` across git release tag, FMZ artifact, and packaged `RELEASE_MANIFEST.json`.
+- **Frontend Visual Gate**: For any `deploy/astra_workbench_v3/` UI change, do not commit to release branches, push, tag, or deploy until the local Workbench page is visually inspected in the browser AND the user explicitly confirms `当前本地页面可推送`.
+- **Execution Safety**: Never deploy during `15:50 UTC – 08:05 UTC` active deal/settlement windows or while `exec_store.sqlite` holds open positions, orders, or active commands. Never check secrets, `.env` runtime credentials, databases, or host keys into git.

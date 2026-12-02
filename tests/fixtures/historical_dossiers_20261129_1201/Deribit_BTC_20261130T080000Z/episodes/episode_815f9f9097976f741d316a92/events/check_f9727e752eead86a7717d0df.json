@@ -1,0 +1,32 @@
+{
+  "available_at_ms": 1795968610765,
+  "body": {
+    "path_used": {
+      "expiry_ms": 1796025600000,
+      "index_name": "btc_usd",
+      "points": [
+        [
+          1795968540000,
+          59938.098
+        ]
+      ],
+      "timestamp_semantics": "unverified_minute_label"
+    },
+    "result": {
+      "check_at_ms": 1795968540000,
+      "current_zone": "在责任区外",
+      "latest_new_entry_ms": null,
+      "reason": "这条冻结边界规则未触发；不自动等同于全部承担条件成立或Hold。",
+      "return_after_latest_entry_ms": null,
+      "status": "not_triggered"
+    }
+  },
+  "decided_at_ms": null,
+  "episode_id": "episode_815f9f9097976f741d316a92",
+  "event_id": "check_f9727e752eead86a7717d0df",
+  "kind": "CONDITION_NOT_TRIGGERED",
+  "mode": "SHADOW_ONLY",
+  "observed_at_ms": 1795968540000,
+  "recorded_at_ms": 1795968610918,
+  "scope": "AFTER_ENTRY_OR_UNCLOCKED"
+}

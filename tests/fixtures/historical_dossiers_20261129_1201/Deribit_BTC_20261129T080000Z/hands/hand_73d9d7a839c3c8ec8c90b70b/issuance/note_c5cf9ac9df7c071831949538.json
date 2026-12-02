@@ -1,0 +1,11 @@
+{
+  "attempt_count": 2,
+  "attempt_times_ms": [
+    1795881934698,
+    1795881943300
+  ],
+  "first_recorded_at_ms": 1795881934698,
+  "reason": "tracking_quote_stale_or_unsynced",
+  "recorded_at_ms": 1795881943300,
+  "state": "LINK_UNVERIFIED"
+}

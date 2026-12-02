@@ -1,0 +1,77 @@
+{
+  "actual_exit_reason": "AI_REVOKE_EXIT",
+  "actual_fees_btc": "0.00007",
+  "archived_at_ms": 1795894728729,
+  "cashflow_btc": "-0.00016",
+  "dossier_id": "Deribit_BTC_20261129T080000Z",
+  "ep_filled_btc": "0.1",
+  "es_filled_btc": "0.1",
+  "exec_episode_id": "ep_7fb4c4a32d42",
+  "final_phase": "CASHFLOW_SETTLED",
+  "hand_id": "hand_73d9d7a839c3c8ec8c90b70b",
+  "matched_net_credit_btc": "0.00022375",
+  "matched_qty_btc": "0.1",
+  "mode": "LIVE",
+  "p5_episode_id": "episode_0fba355ccc735e40049fcbcf",
+  "realized_pnl_btc": "-0.00016",
+  "schema": "live_execution_archive@1",
+  "settled_at_ms": 1795894675236,
+  "settlement_pnl_btc": "0",
+  "terminal_outcome": "EARLY_FLAT_SETTLED",
+  "trades": [
+    {
+      "cash_delta_btc": "-0.00005625",
+      "direction": "buy",
+      "fee_btc": "0.00000625",
+      "instrument_name": "BTC-29NOV26-57000-P",
+      "price_btc": "0.0005",
+      "purpose": "EP",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795888779772,
+      "trade_id": "477972076",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "0.00028",
+      "direction": "sell",
+      "fee_btc": "0.00003",
+      "instrument_name": "BTC-29NOV26-59000-P",
+      "price_btc": "0.0031",
+      "purpose": "ES",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795888780067,
+      "trade_id": "477972077",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "-0.00041",
+      "direction": "buy",
+      "fee_btc": "0.00003",
+      "instrument_name": "BTC-29NOV26-59000-P",
+      "price_btc": "0.0038",
+      "purpose": "RX",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795894669935,
+      "trade_id": "477991624",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "0.00002625",
+      "direction": "sell",
+      "fee_btc": "0.00000375",
+      "instrument_name": "BTC-29NOV26-57000-P",
+      "price_btc": "0.0003",
+      "purpose": "LX",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795894672599,
+      "trade_id": "477991651",
+      "tx_confirmed": true
+    }
+  ],
+  "two_stage_settlement": {
+    "crosscheck": null,
+    "other_adjustment_rows": [],
+    "stage1_rows": [],
+    "stage2_delivery_rows": []
+  }
+}

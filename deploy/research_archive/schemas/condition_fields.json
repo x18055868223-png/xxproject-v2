@@ -1,0 +1,888 @@
+{
+ "$comment": "Generated from tools/astra_research_inbox_v1.py (FIELDS, NUMERIC_FIELDS, TEXT_FIELDS, OPS, METRICS, DIRECTIONS). Server code is authoritative.",
+ "schema": "condition_fields@0.1",
+ "source_module": "tools/astra_research_inbox_v1.py",
+ "fields": [
+  {
+   "field": "calendar.hour_utc",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "行 at_ms 的 UTC 小时（0–23）"
+  },
+  {
+   "field": "calendar.hours_to_expiry",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "行 at_ms 到 expiry_ms 的小时数（E3 求值时计算）"
+  },
+  {
+   "field": "calendar.weekday",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "行 at_ms 的 UTC 星期（约定待 E3 写死，见 DATA_DICTIONARY）"
+  },
+  {
+   "field": "ledger.breakeven_from_index_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "(第一个亏损边界 / 指数 − 1) × 100；p_loss 未算出时为 null"
+  },
+  {
+   "field": "ledger.comp_ratio_after_fee",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "credit_after_fee_btc ÷ mark_spread_btc，与案卷 L2.compensation 同口径；扣费后信用 ≤0 时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.comp_tier",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "rich / fair / thin（扣费补偿比 ≥0.95 / 0.70–0.95 / <0.70，档位为草案）；比值为 null 时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.credit_after_fee_btc",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "credit_bid_ask_btc − entry_fee_btc（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.credit_bid_ask_btc",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "短腿买价 − 长腿卖价（BTC，未扣费；任一侧缺失为 null）"
+  },
+  {
+   "field": "ledger.displayed",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "是否为当前显示候选；实际值为布尔 true/false/null，只能用 == != in not_in"
+  },
+  {
+   "field": "ledger.distance_in_moves",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "short_cushion_pct ÷ expected_move_pct，即“σ 距离”（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.dvol",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "Deribit DVOL（市场口径，gexmonitor）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.entry_fee_btc",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "两腿入场费估算：每腿 min(0.0003, 12.5% × 顶档价)，与案卷 L2.fee 同公式（只按顶档，1 BTC）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.event_before_expiry",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "到期前是否有日历内宏观事件；日历覆盖不到到期日时为 null。布尔值，只用 == != in not_in（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.expected_move_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本期 ATM IV × √(剩余小时/8760)，到期前一倍预期波动（%）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.expiry_atm_iv_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本合约到期日的 ATM IV（%，view.expiry_gamma.by_expiry；该到期日不在程序当前候选中时为 null）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.forward_usd",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "该到期的 underlying_price（远期，USD）"
+  },
+  {
+   "field": "ledger.gamma_wall_usd",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本期本侧 Gamma 最大集中价位（Call 取 gamma_call，Put 取 gamma_put；未定符号）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.gamma_wall_vs_short_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本期墙相对短腿的不利方向距离（%）：正 = 墙在短腿之外，负 = 墙在现价与短腿之间（或现价一侧）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.hours_to_next_event",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "距下一个日历内宏观事件的小时数；日历完整且 7 天内没有事件时为 168（表示 ≥7 天）；日历不完整且 7 天内无已知事件时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.index_chg_1h_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "近 1 小时指数涨跌（%）；路径缺点时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.index_chg_4h_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "近 4 小时指数涨跌（%）；路径缺点时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.index_usd",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "Deribit btc_usd 指数（USD）"
+  },
+  {
+   "field": "ledger.iv_minus_rv_24h",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "expiry_atm_iv_pct − rv_24h_pct（百分点）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.iv_percentile",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "IV 分位（市场口径，gexmonitor）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.locked",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "该合约当时是否有活跃的工作台锁定（布尔；null 表示决策来源不可读）"
+  },
+  {
+   "field": "ledger.long.delta",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "保护腿 delta（带符号）"
+  },
+  {
+   "field": "ledger.long.mark_iv",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "保护腿 mark IV（百分数）"
+  },
+  {
+   "field": "ledger.long.mark_price",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "保护腿 mark 价（BTC）"
+  },
+  {
+   "field": "ledger.long_from_index_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "(保护腿行权价 / 指数 − 1) × 100，带符号"
+  },
+  {
+   "field": "ledger.mark_spread_btc",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "短腿 mark − 长腿 mark（BTC）"
+  },
+  {
+   "field": "ledger.next_event_kind",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "下一个宏观事件类型（如 FOMC、CPI、GDP）；日历完整且 7 天内没有事件时为 none；未知为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.note_busy_window",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "高波动时段提示（不是否决）：当前为高波动小时，或有窗口落在 −1 至 +2 小时内，true / false；没有时钟读数或没有该提示为 null。布尔值（ledger_research_fields@0.3，entry_warnings@0.2 起的行才有；docs/opus/22）"
+  },
+  {
+   "field": "ledger.p_itm_short",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "市场隐含短腿到期实值概率（0–1）"
+  },
+  {
+   "field": "ledger.p_loss",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "市场隐含到期净亏概率（按未扣费信用）"
+  },
+  {
+   "field": "ledger.p_max_loss",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "市场隐含越过保护腿概率"
+  },
+  {
+   "field": "ledger.p_touch_short",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "市场隐含触及短腿概率 = min(1, 2×p_itm_short)"
+  },
+  {
+   "field": "ledger.pin_from_index_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本期 pin 价位相对指数（%）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.remaining_clock_factor",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "到期前剩余时段的平均方差倍数（12 号文档日内节律，相对全天平均；>1 表示剩下的时段更忙）（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.rr_25d_expiry",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "本合约到期日的 25Δ RR；gexmonitor 的 1d RR 不属于本期时为 null（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.rv_24h_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "已实现波动 24h（%，年化；BTC-PERPETUAL 1 小时收盘，程序 view 口径）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.rv_7d_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "已实现波动 7d（%，年化，同上）（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.session_phase",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "所处时段：quiet / pre_us / us_session / us_evening / weekend / weekend_cme / us_holiday（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.short.delta",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "短腿 delta（交易所 greeks，带符号）"
+  },
+  {
+   "field": "ledger.short.mark_iv",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "短腿 mark IV（百分数，如 45.2）"
+  },
+  {
+   "field": "ledger.short.mark_price",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "短腿 mark 价（BTC）"
+  },
+  {
+   "field": "ledger.short_cushion_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "指数到短腿的不利方向距离（%），正数 = 短腿仍在价外（ledger_research_fields@0.1，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.short_from_index_pct",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "(短腿行权价 / 指数 − 1) × 100，带符号"
+  },
+  {
+   "field": "ledger.side",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "put 或 call"
+  },
+  {
+   "field": "ledger.states.flip_usd",
+   "type": "numeric",
+   "allowed_ops": [
+    "!=",
+    "<",
+    "<=",
+    "==",
+    ">",
+    ">=",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "GEX flip point（USD）"
+  },
+  {
+   "field": "ledger.states.gamma_regime",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "Gamma 体制"
+  },
+  {
+   "field": "ledger.states.gex_market_state",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "gexmonitor market_state"
+  },
+  {
+   "field": "ledger.states.m_die_level",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "M-DIE 运动判读等级"
+  },
+  {
+   "field": "ledger.states.micro_flow",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "微观流效应"
+  },
+  {
+   "field": "ledger.states.space_gate",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "Space 门状态（producer_state 优先）"
+  },
+  {
+   "field": "ledger.states.tmv_24h",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "TMV 24h final_state"
+  },
+  {
+   "field": "ledger.states.tmv_48h",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "TMV 48h final_state"
+  },
+  {
+   "field": "ledger.warning_any",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "正在显示时是否有任一不建仓警示（否决项）触发（true / false；有无法判断的项且无触发时为 null；不显示的合约为 null）。口径随 warning_rules 变：entry_warnings@0.1 含高波动窗口一项，@0.2 起只含期限倒挂与保费突然变厚（docs/opus/22），统计须按 warning_rules 分开。布尔值（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.warning_busy_window",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "@0.1 的否决项：高波动窗口临近且 σ 距离 <0.5，true / false / null。entry_warnings@0.2 起移出否决层，此字段为 null，改看 ledger.note_busy_window（docs/opus/22）。布尔值（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.warning_premium_thickening",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "保费突然变厚警示（同一到期近 6 小时，本期 IV 或本侧偏斜上升 ≥3 点）：true / false / null。布尔值（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.warning_rules",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "警示阈值版本（如 entry_warnings@0.1），用于区分不同版本的阈值（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  },
+  {
+   "field": "ledger.warning_term_inversion",
+   "type": "text",
+   "allowed_ops": [
+    "!=",
+    "==",
+    "in",
+    "not_in"
+   ],
+   "description_cn": "近端倒挂警示（时钟校正后本期 IV 高于一周 ≥0.5 点）：true / false / null。布尔值（ledger_research_fields@0.2，2026-10-20 起的行才有）"
+  }
+ ],
+ "ops": [
+  "!=",
+  "<",
+  "<=",
+  "==",
+  ">",
+  ">=",
+  "in",
+  "not_in"
+ ],
+ "combinators": {
+  "all": "1–12 个子条件全部成立",
+  "any": "1–12 个子条件任一成立",
+  "not": "取反"
+ },
+ "in_list_size": [
+  1,
+  20
+ ],
+ "missing_field": "任何所需字段为 null/缺失时整条条件求值为 null，该样本排除",
+ "metrics": [
+  {
+   "metric": "loss_at_expiry",
+   "description_cn": "按入场时（未扣费）信用计算，到期是否净亏；基线对照为入场时 p_loss"
+  },
+  {
+   "metric": "max_adverse_after_entry_pct",
+   "description_cn": "入场后到到期的最大不利偏离（%）；与条件不成立组对照"
+  },
+  {
+   "metric": "result_btc_at_entry_credit",
+   "description_cn": "入场信用（未扣费）减到期赔付（BTC）；与条件不成立组对照"
+  },
+  {
+   "metric": "settle_vs_short_pct",
+   "description_cn": "交割价相对短腿的不利距离（%，正数表示越过短腿）；与条件不成立组对照"
+  },
+  {
+   "metric": "touched_short_after_entry",
+   "description_cn": "到期前（入场后）是否触及短腿；基线对照为入场时 p_touch_short"
+  }
+ ],
+ "expected_directions": [
+  "riskier",
+  "safer"
+ ]
+}

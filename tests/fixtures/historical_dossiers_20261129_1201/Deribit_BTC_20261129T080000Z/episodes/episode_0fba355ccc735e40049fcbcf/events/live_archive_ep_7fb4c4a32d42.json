@@ -1,0 +1,20 @@
+{
+  "available_at_ms": 1795894728729,
+  "body": {
+    "actual_exit_reason": "AI_REVOKE_EXIT",
+    "actual_fees_btc": "0.00007",
+    "cashflow_btc": "-0.00016",
+    "exec_episode_id": "ep_7fb4c4a32d42",
+    "realized_pnl_btc": "-0.00016",
+    "settlement_pnl_btc": "0",
+    "terminal_outcome": "EARLY_FLAT_SETTLED"
+  },
+  "decided_at_ms": null,
+  "episode_id": "episode_0fba355ccc735e40049fcbcf",
+  "event_id": "live_archive_ep_7fb4c4a32d42",
+  "kind": "LIVE_EXECUTION_ARCHIVED",
+  "mode": "SHADOW_ONLY",
+  "observed_at_ms": 1795894675236,
+  "recorded_at_ms": 1795894728731,
+  "scope": "AFTER_ENTRY_OR_UNCLOCKED"
+}

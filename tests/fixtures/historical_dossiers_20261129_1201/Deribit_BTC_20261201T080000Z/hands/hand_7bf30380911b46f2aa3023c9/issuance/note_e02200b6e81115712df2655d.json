@@ -1,0 +1,10 @@
+{
+  "attempt_count": 1,
+  "attempt_times_ms": [
+    1796056502228
+  ],
+  "first_recorded_at_ms": 1796056502228,
+  "reason": "截止前没有有效回复，保留所有尝试",
+  "recorded_at_ms": 1796056502228,
+  "state": "REPLY_WINDOW_CLOSED"
+}

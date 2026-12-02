@@ -1,0 +1,148 @@
+{
+  "affected_conditions": [
+    "C1",
+    "S1"
+  ],
+  "ai_management_verdict": "REVOKE",
+  "channel_readiness": {
+    "all_critical_operational": true,
+    "blind_channels": [],
+    "channels": {
+      "pin_structure": {
+        "capability": "DEGRADED_POSITION_ONLY",
+        "channel": "pin_structure",
+        "operational": true,
+        "reason": "入场未依赖ARD；以入场L3有效Pin作同口径只读对比，不事后新增ARD承担条件或改写原冻结规则。",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      },
+      "spot_flow": {
+        "capability": "QUALIFIED_ACTIVE",
+        "channel": "spot_flow",
+        "operational": true,
+        "reason": "ok",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      }
+    },
+    "degraded_channels": [
+      "pin_structure"
+    ],
+    "schema": "evidence_qual@1:capability_summary"
+  },
+  "condition_id_mapping_status": "MAPPED",
+  "decided_at_ms": 1795894669139,
+  "discretionary_mapped_condition_ids": [
+    "C1",
+    "S1"
+  ],
+  "discretionary_revoke_attribution": "VERIFIED",
+  "input_sha256": "41f568bb3ef2be0bbd411604be4ff93dfd9103b3f926bebdd1c98e74173d6df5",
+  "key_facts": [
+    "M1 remains INTACT",
+    "near 4h aligned CVD -38.16",
+    "4h flow neutral",
+    "post-ref incremental CVD -63.65 BTC",
+    "short margin 0.78%->0.50%, risk ladder sample 0.42%",
+    "price near 59,296.58, distance about 0.32x expected scale",
+    "Pin unchanged at 59,500"
+  ],
+  "mapped_condition_ids": [
+    "C1",
+    "S1"
+  ],
+  "mechanical_condition_state": "INTACT",
+  "model": "deepseek-v4-pro",
+  "new_qualified_data_present": true,
+  "notes": [
+    "模型依据新增反证主动建议影子撤销，程序没有确认机械触发（DISCRETIONARY_REVOKE）。"
+  ],
+  "pin_eval_mode": "position_only",
+  "program_triggered": false,
+  "protocol_status": "DISCRETIONARY_REVOKE",
+  "public_reply": "新增同源对齐数据已使原 C1/S1 依赖的 4 小时现货主动买盘缓和消失：近 4h 转为中性（CVD -38.16），post-ref 增量净流 -63.65 BTC，近 12h 仍偏卖；短腿余量由 0.78% 收缩至 0.50%（B 风险阶梯样本 0.42%），现价距短腿约 0.32x 预期尺度。M1 虽保持 INTACT，但不能作为继续承担责任的替代依据；Pin 未迁移不构成新的反向保护或路径阻断。本次为独立复核撤销，不改选 Put/Call，不授权自动交易。",
+  "raw_sha256": "35040c1d103bc21e9ba30627478623e0018748fb57a2cd0fbab5beaff0ec3745",
+  "reason": "coalesced_triggers",
+  "reasoning_effort": "high",
+  "requested_at_ms": 1795894507388,
+  "review_channel": "C_REVIEW_ONLY",
+  "review_id": "rev_0a8b4b6f4d67363d2f2315b2",
+  "shadow_action": "REVOKE_DISCRETIONARY",
+  "status": "VALID",
+  "trigger_categories": [
+    "B",
+    "D"
+  ],
+  "triggers": [
+    {
+      "category": "B",
+      "code": "MARGIN_DETERIORATION",
+      "depth_step": 4,
+      "facts": {
+        "depth_step": 4,
+        "last_reviewed_short_distance_pct": null,
+        "last_reviewed_spot_usd": null,
+        "latest_dollar_margin_usd": 245.08,
+        "latest_expected_move_ratio": 0.2622017759709016,
+        "latest_short_distance_pct": 0.41538983050847755,
+        "t0_dollar_margin_usd": 459.61,
+        "t0_expected_move_ratio": 0.49171926821440093,
+        "t0_short_distance_pct": 0.7790000000000009
+      },
+      "observed_at_ms": 1795893595246,
+      "severity": 2,
+      "signature": "MARGIN_DETERIORATION",
+      "summary_cn": "短腿安全余量相对入场实质收缩（由 0.78% 缩至 0.42%，风险阶梯 step_4）。"
+    },
+    {
+      "category": "D",
+      "code": "FLOW_ADVERSE_CONTINUATION",
+      "evidence_at_ms": 1795893529356,
+      "facts": {
+        "anchor_short_distance_pct": 0.7790000000000009,
+        "anchor_spot_usd": 59459.61,
+        "flow_asof_ms": 1795893529356,
+        "flow_cvd_12h": -83.7499399999925,
+        "flow_cvd_4h": -30.597559999997678,
+        "flow_direction": "neutral_to_bearish",
+        "flow_momentum_12h_pct": -0.5356060875475713,
+        "flow_momentum_4h_pct": -0.14476374089311134,
+        "flow_window_basis": {
+          "available_at_ms": 1795893815775,
+          "bar_complete": true,
+          "cum_cvd_btc": 1284.3020733660135,
+          "cum_gap_count": 0,
+          "cum_session_id": "sess_1795577997726",
+          "end_ms": 1795893529356,
+          "last_bar_index": 7712,
+          "source": "binance_spot_agg_trades",
+          "start_ms": 1795879142826,
+          "symbol": "BTCUSDT"
+        },
+        "incremental_basis": "exact_closed_bars_post_ref",
+        "incremental_flow_cvd_btc": -63.65399999999863,
+        "last_reviewed_flow_asof_ms": null,
+        "last_reviewed_flow_direction": null,
+        "latest_short_distance_pct": 0.5204915254237229,
+        "latest_spot_usd": 59307.09,
+        "mode": "continuation",
+        "reversal_confirmed": false,
+        "short_distance_shrink_pct_pts": 0.2585,
+        "short_strike_usd": 59000.0,
+        "t0_flow_asof_ms": 1795881744330,
+        "t0_flow_direction": "bearish"
+      },
+      "observed_at_ms": 1795893529356,
+      "severity": 2,
+      "signature": "FLOW_ADVERSE_CONTINUATION",
+      "summary_cn": "已知不利主动流继续同向兑现（neutral_to_bearish，增量 -63.65 BTC [exact_closed_bars_post_ref]，新流向时钟 2026-11-28 19:18:49 UTC），伴随现价相对锚点继续向短腿实质收缩 0.26 个百分点。"
+    }
+  ],
+  "unmapped_condition_ids": [],
+  "usage": {
+    "completion_tokens": 17168,
+    "prompt_tokens": 3402,
+    "total_tokens": 20570
+  },
+  "verdict": "REVOKE"
+}

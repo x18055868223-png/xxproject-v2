@@ -1,0 +1,184 @@
+{
+  "schema": "astra_production_manifest@1",
+  "captured_at_utc": "2026-11-23T17:01:08Z",
+  "host": "xx-eu",
+  "policy": {
+    "forbid_full_git_tree_overwrite": true,
+    "research_inquiry_default_disabled": true,
+    "research_inquiry_gate_env": "ASTRA_RESEARCH_INQUIRY_ENABLED=1",
+    "note": "Deploy only explicitly listed runtime files; never overwrite /opt/signal-audit-tools with the full Git tree without verifying host-specific offline path adaptations and LLM inquiry gating."
+  },
+  "baseline_revisions": {
+    "deployed_runtime_commit": "6311071c887433efb5a9b754290a1d8050caa0d8",
+    "previous_deployed_runtime_commit": "b3d79695f82e3a5f6392d0cbdba668d4406f4724",
+    "deployed_runtime_verified_at_utc": "2026-11-23T17:01:08Z",
+    "deployed_integration_commit": "ba93eef27cc3f7044267ad78118aaf4c9c7c3a62",
+    "previous_production_commit": "f3911c06c7e5829e5101397d66814f996b541786",
+    "llm_retirement_gate_commit": "46c5ea6f",
+    "p0_research_replay_commit": "223958d3",
+    "p3_candidate_commit": "f619b225"
+  },
+  "runtime_schedule": {
+    "plan_file": "deploy/player_dossier/plan.daily_r16.v2.json",
+    "plan_id": "daily_r16@2",
+    "anchor_utc": "16:00",
+    "deal_timer_utc": ["16:02", "16:07", "16:12", "16:17"],
+    "reply_grace_ms": 1800000,
+    "historical_120s_note": "120s deadline applies only to legacy 2026-11-16 receipts; current plan uses 30m reply grace."
+  },
+  "deployed_core_files": {
+    "/opt/signal-audit-tools/astra_player_tracking_v13.py": {
+      "source_rel": "tools/astra_player_tracking_v13.py",
+      "deployed_sha256_prefix": "0eeeedc116f5",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_player_review_v1.py": {
+      "source_rel": "tools/astra_player_review_v1.py",
+      "deployed_sha256_prefix": "90ec1049c0a9",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_player_dossier_v1.py": {
+      "source_rel": "tools/astra_player_dossier_v1.py",
+      "deployed_sha256_prefix": "278d410c035d",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_player_input_v1.py": {
+      "source_rel": "tools/astra_player_input_v1.py",
+      "deployed_sha256_prefix": "f8b06225db3d",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_player_condition_v1.py": {
+      "source_rel": "tools/astra_player_condition_v1.py",
+      "deployed_sha256_prefix": "1d177bea8a3c",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_anchor_relative_v1.py": {
+      "source_rel": "tools/astra_anchor_relative_v1.py",
+      "deployed_sha256_prefix": "f4e7ffb137b2",
+      "status": "MANAGED_RUNTIME"
+    },
+    "/opt/signal-audit-tools/astra_underwriting_discovery_v20.py": {
+      "source_rel": "tools/astra_underwriting_discovery_v20.py",
+      "deployed_sha256_prefix": "204646328c5f",
+      "status": "MANAGED_RUNTIME",
+      "host_note": "Owned by the parallel upstream discovery/locking workstream (live 6311071c)."
+    },
+    "/opt/signal-audit-tools/astra_workbench_v20.py": {
+      "source_rel": "tools/astra_workbench_v20.py",
+      "deployed_sha256_prefix": "b8fb1a43acc8",
+      "deployed_raw_sha256_prefix": "779ee4d370c0",
+      "status": "MANAGED_RUNTIME",
+      "host_note": "CRLF raw on host (raw 779ee4d370c0, LF b8fb1a43acc8); upstream discovery/locking modules (astra_underwriting_discovery_v20.py, astra_workbench_v20.py, astra_research_archive_v1.py, astra_data_engine_v23.py, astra_workbench_reading_v1.py, data_product_registry_v23.json) are owned by the parallel upstream workstream."
+    },
+    "/opt/signal-audit-tools/astra_research_archive_v1.py": {
+      "source_rel": "tools/astra_research_archive_v1.py",
+      "deployed_sha256_prefix": "c35f34134b7b",
+      "status": "MANAGED_RUNTIME_WITH_INQUIRY_GATE",
+      "requirement": "Must retain ASTRA_RESEARCH_INQUIRY_ENABLED == '1' gate on run_inquiry.",
+      "host_note": "Owned by the parallel upstream discovery/locking workstream."
+    },
+    "/opt/signal-audit-tools/astra_data_engine_v23.py": {
+      "source_rel": "tools/astra_data_engine_v23.py",
+      "deployed_sha256_prefix": "a91ff6e67975",
+      "status": "MANAGED_RUNTIME",
+      "host_note": "Owned by the parallel upstream discovery/locking workstream (live 6311071c)."
+    },
+    "/opt/signal-audit-tools/astra_workbench_reading_v1.py": {
+      "source_rel": "tools/astra_workbench_reading_v1.py",
+      "deployed_sha256_prefix": "c9a3c709def0",
+      "status": "MANAGED_RUNTIME",
+      "host_note": "Owned by the parallel upstream discovery/locking workstream (live 6311071c)."
+    },
+    "/opt/signal-audit-tools/data_product_registry_v23.json": {
+      "source_rel": "demo/shared/data_product_registry_v23.json",
+      "deployed_sha256_prefix": "bd99a3104d16",
+      "status": "MANAGED_RUNTIME",
+      "host_note": "Referenced at /opt/signal-audit-tools/data_product_registry_v23.json by data_health.registry_path; prefix matches 6311071c (live_files endpoint reports .py and player-plan.json)."
+    }
+  },
+  "p5_release_candidate": {
+    "prompt_version": "player_initial_system@1.3-p5-native-types",
+    "prompt_sha256": "1f1831e1895874ca9e98ad463d081e1c403c983911ac88031a8ec994a2d17ede",
+    "input_profile": "p0_strict@1",
+    "mechanical_contract_version": "p2_strict@1",
+    "promotion_plan_file": "deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json",
+    "promotion_plan_id": "daily_r16@5",
+    "quiet_cutover_window_utc": "08:35-15:50",
+    "rollback_plan_file": "deploy/player_dossier/plan.daily_r16.v2.json",
+    "rollback_plan_id": "daily_r16@2",
+    "rollback_forward_plan_file": "deploy/player_dossier/plan.daily_r16.v4_rollback_formal_a.json",
+    "rollback_policy": "Formal A (deploy_release.py rollback to xxproject-server-2802262aa9c5-d7245ea39a9c or 1-step forward plan daily_r16@4) ONLY during 08:35-15:50 UTC quiet window (never 07:50-08:35 UTC settle or 15:50-16:35 UTC deal windows); never rollback to unverified Route D.",
+    "p5_owned_runtime_files": [
+      "tools/astra_player_tracking_v13.py",
+      "tools/astra_player_review_v1.py",
+      "tools/astra_player_dossier_v1.py",
+      "tools/astra_player_input_v1.py",
+      "tools/astra_player_condition_v1.py",
+      "tools/astra_anchor_relative_v1.py"
+    ],
+    "server_native_release": {
+      "live_baseline_commit": "2802262aa9c5cba6aca5f4d83f6934a1ebbb7f3e",
+      "live_baseline_release_id": "xxproject-server-2802262aa9c5-d7245ea39a9c",
+      "build_script": "deploy/xxproject_server/build_release.py",
+      "deploy_script": "deploy/xxproject_server/deploy_release.py",
+      "health_script": "tools/xxproject_server_health_v1.py",
+      "shadow_exit_closure": true,
+      "modified_release_files_lf_sha256": {
+        "tools/astra_player_dossier_v1.py": "8f99cfaa2740520ec8ed0a1a20d1726cb4aa4aaf9f8a693cd903fce25acd0e13",
+        "tools/astra_player_tracking_v13.py": "5c7645a5c47aea5058efbe28ae9a7338a451d203d7b808952332eb9297bb450f",
+        "tools/astra_locked_candidate_store_v1.py": "869ddc2de49ab66e20772ada13c4dff7ce26ea900ceb7a58822bfeb5a393cb7f",
+        "tools/astra_workbench_v20.py": "d733a1700498a4564c08d2249c85a5a56974ffafe34a203741bb82a92f3d8026",
+        "tools/xxproject_server_health_v1.py": "00f7deb01ece00e015e45870cd9009ae79cd00ab718556e89012c5ed2d858548",
+        "deploy/astra_workbench_v3/current-hand.js": "65e748ff01739a80ec180a9f6af51a7bae6b7fd526a50010fc38d15e48d86f0b",
+        "deploy/astra_workbench_v3/locks.js": "da9a1e21c916dbf8aa3bccdb69b82b6a33a844728936229cbe1d3c9cc7a9e5e5",
+        "deploy/astra_workbench_v3/player-audit.js": "0d70d09a47628c59df935385f27bd598fc316c92a48aadcbd624d824d51fdf33",
+        "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service": "fa66b20364995bfe296c3746cc72c62fd194db7f676509ac34b66fa8dccadc52",
+        "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service": "45c004e700318b767093f5bad4b02321e1f5a527c86947beefa2b05e3a166a24",
+        "deploy/xxproject_server/build_release.py": "6e686b6773500bd2c8e3b710d71c820167df3c770f4ef27706cca8eeaaa4429a",
+        "deploy/xxproject_server/deploy_release.py": "335bb636d12034ab8e553171fa9c3601acc144a9c0f6aab18489025a48080e53"
+      }
+    },
+    "restart_required_services_on_deploy": ["astra-workbench-v20.service"],
+    "restart_reason": "deploy_release.py installs /opt/xxproject/current atomically and restarts all managed xxproject services/timers including astra-workbench-v20.service.",
+    "upstream_workstream_files": [
+      "tools/astra_underwriting_discovery_v20.py",
+      "tools/astra_workbench_v20.py",
+      "tools/astra_research_archive_v1.py",
+      "tools/astra_data_engine_v23.py",
+      "tools/astra_workbench_reading_v1.py",
+      "demo/shared/data_product_registry_v23.json"
+    ],
+    "upstream_dependency": "Upstream 6311071c merged with unified server-native release 2802262aa9c5 (c49fed0dc24a + Pre-Trade P1/P2 fixes verified live on xx-eu before cutover); user-authorized expedited release waives the 2-cycle soak and 5-7 shadow pair pre-deploy gates and bundles the REVOKE terminal SHADOW_EXITED & frozen valuation fix.",
+    "shadow_evidence_size_cap_bytes": 32000000
+  },
+  "host_adapted_non_runtime_files": {
+    "/opt/signal-audit-tools/astra_joint_sources.py": {
+      "deployed_sha256_prefix": "0cd8de2d5637",
+      "diff_summary": "Host offline/ path adaptation replacing .artifacts/ references (non-production research helper)."
+    },
+    "/opt/signal-audit-tools/astra_joint_v11_data.py": {
+      "deployed_sha256_prefix": "32e1440eefa5",
+      "diff_summary": "Host env-backed offline/ default paths replacing local Windows .artifacts/ paths."
+    },
+    "/opt/signal-audit-tools/astra_observation_replay_v1.py": {
+      "deployed_sha256_prefix": "cd7f0e935ead",
+      "diff_summary": "Host offline/ path adaptation replacing .artifacts/ references (offline replay helper)."
+    },
+    "/opt/signal-audit-tools/astra_underwriting_real_replay_v20.py": {
+      "deployed_sha256_prefix": "56dad430e1ee",
+      "diff_summary": "Host offline/ path adaptation replacing .artifacts/ default snapshot path."
+    }
+  },
+  "tracked_non_blocking_items": {
+    "X01": {
+      "artifact": "demo/最新交付物/spm_manual_gate_execution_fmz.py",
+      "status": "SEPARATE_SAFETY_TICKET_BEFORE_NEXT_MANUAL_FMZ_USE",
+      "summary": "Global _num validation predicate at line 229 is shadowed by display formatter _num at line 2033; fix and test packaged artifact before next manual FMZ execution."
+    },
+    "T01": {
+      "artifact": "deploy/player_dossier/plan.daily_r16.v2.json",
+      "keys": ["debounce_ms", "cooldown_ms"],
+      "summary": "Snapshot documentation values only; sync-open systemd unit does not pass plan JSON and uses Python defaults in astra_player_review_v1.py."
+    }
+  }
+}

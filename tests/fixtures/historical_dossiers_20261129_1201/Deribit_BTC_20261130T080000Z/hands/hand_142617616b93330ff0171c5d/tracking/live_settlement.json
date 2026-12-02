@@ -1,0 +1,77 @@
+{
+  "actual_exit_reason": "AI_REVOKE_EXIT",
+  "actual_fees_btc": "0.00008125",
+  "archived_at_ms": 1795989313883,
+  "cashflow_btc": "-0.00034125",
+  "dossier_id": "Deribit_BTC_20261130T080000Z",
+  "ep_filled_btc": "0.1",
+  "es_filled_btc": "0.1",
+  "exec_episode_id": "ep_161e9bcd0627",
+  "final_phase": "CASHFLOW_SETTLED",
+  "hand_id": "hand_142617616b93330ff0171c5d",
+  "matched_net_credit_btc": "0.00015125",
+  "matched_qty_btc": "0.1",
+  "mode": "LIVE",
+  "p5_episode_id": "episode_815f9f9097976f741d316a92",
+  "realized_pnl_btc": "-0.00034125",
+  "schema": "live_execution_archive@1",
+  "settled_at_ms": 1795989081228,
+  "settlement_pnl_btc": "0",
+  "terminal_outcome": "EARLY_FLAT_SETTLED",
+  "trades": [
+    {
+      "cash_delta_btc": "-0.00007875",
+      "direction": "buy",
+      "fee_btc": "0.00000875",
+      "instrument_name": "BTC-30NOV26-57000-P",
+      "price_btc": "0.0007",
+      "purpose": "EP",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795968486937,
+      "trade_id": "478398003",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "0.00023",
+      "direction": "sell",
+      "fee_btc": "0.00003",
+      "instrument_name": "BTC-30NOV26-59000-P",
+      "price_btc": "0.0026",
+      "purpose": "ES",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795968487240,
+      "trade_id": "478398004",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "-0.00058",
+      "direction": "buy",
+      "fee_btc": "0.00003",
+      "instrument_name": "BTC-30NOV26-59000-P",
+      "price_btc": "0.0055",
+      "purpose": "RX",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795989076097,
+      "trade_id": "478553827",
+      "tx_confirmed": true
+    },
+    {
+      "cash_delta_btc": "0.0000875",
+      "direction": "sell",
+      "fee_btc": "0.0000125",
+      "instrument_name": "BTC-30NOV26-57000-P",
+      "price_btc": "0.001",
+      "purpose": "LX",
+      "qty_btc": "0.1",
+      "timestamp_ms": 1795989078712,
+      "trade_id": "478553867",
+      "tx_confirmed": true
+    }
+  ],
+  "two_stage_settlement": {
+    "crosscheck": null,
+    "other_adjustment_rows": [],
+    "stage1_rows": [],
+    "stage2_delivery_rows": []
+  }
+}

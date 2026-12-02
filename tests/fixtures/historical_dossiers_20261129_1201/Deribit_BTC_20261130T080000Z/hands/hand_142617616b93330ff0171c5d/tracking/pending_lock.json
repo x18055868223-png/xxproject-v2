@@ -1,0 +1,37 @@
+{
+  "attempts": [
+    {
+      "at_ms": 1795968479263,
+      "outcome": "RETRYABLE_FAILURE",
+      "reason": "tracking_quote_stale_or_unsynced"
+    }
+  ],
+  "contract": {
+    "expiry_ms": 1796025600000,
+    "long_instrument": "BTC-30NOV26-57000-P",
+    "long_strike_usd": 57000.0,
+    "quantity_btc": 1.0,
+    "settlement_currency": "BTC",
+    "short_instrument": "BTC-30NOV26-59000-P",
+    "short_strike_usd": 59000.0,
+    "side": "put",
+    "underlying": "BTC",
+    "venue": "Deribit"
+  },
+  "created_at_ms": 1795968479263,
+  "deadline_ms": 1795972071716,
+  "decided_at_ms": 1795968471716,
+  "decision_id": "auto_8451c5a2f7a7974858157d62",
+  "decision_sha256": "0453da857ab8a33203f2b5a9151c4e93015e3645a8496f43e6a879652452c9b4",
+  "delayed_lock": true,
+  "dossier_id": "Deribit_BTC_20261130T080000Z",
+  "hand_id": "hand_142617616b93330ff0171c5d",
+  "last_failure_reason": "tracking_quote_stale_or_unsynced",
+  "lock_mode": "DELAYED_LOCK",
+  "locked_at_ms": 1795968484721,
+  "schema": "shadow_pending_lock@0.1",
+  "side": "put",
+  "state": "LOCKED",
+  "terminal_reason": null,
+  "updated_at_ms": 1795968486295
+}

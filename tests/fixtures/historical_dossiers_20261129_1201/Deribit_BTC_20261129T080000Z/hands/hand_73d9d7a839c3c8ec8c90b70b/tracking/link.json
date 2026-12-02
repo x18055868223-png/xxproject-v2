@@ -1,0 +1,106 @@
+{
+  "delayed_lock": true,
+  "execution_allowed": false,
+  "lock_mode": "DELAYED_LOCK",
+  "origin": {
+    "condition_sha256": "f611ffbaad1da97388f3cd0f3af08195672c9262f3e02639f05b4b112a9ceb41",
+    "configuration_id": "config_57bc9f0a7cdde03965eb95e3",
+    "counter_excerpt": "Put最强反证：Put侧的最强不利事实是近12小时现货成交柱净主动卖47.2 BTC且价格变化约-0.91%、价流同向，前8小时不重叠窗口净主动卖155 BTC且两端价格下跌约-1.29%，同时近6小时普通Put净主动卖9.5 BTC，这些构成向下接近短腿时的同向卖出证据。不过近",
+    "decided_at_ms": 1795881925092,
+    "decision_asof_ms": 1795881614445,
+    "decision_id": "auto_e4bcf333867cf056b87a949d",
+    "decision_index_usd": 59447.031667,
+    "decision_quote": {
+      "credit_btc": 0.0026999999999999997,
+      "exchange_times_ms": {
+        "long": 1795881564086,
+        "short": 1795881564086
+      },
+      "kind": "sequential_leg_book_estimate",
+      "leg_received_ts_ms": {
+        "long": 1795881565929,
+        "short": 1795881565849
+      },
+      "received_ts_ms": 1795881565929,
+      "valuation_ts_ms": 1795881565929
+    },
+    "decision_recorded_at_ms": 1795881925168,
+    "decision_sha256": "ebbfb417078cc2a17a843185e9783695d085b886629f27db363387d201a05cb4",
+    "dossier_episode_id": "episode_0fba355ccc735e40049fcbcf",
+    "dossier_id": "Deribit_BTC_20261129T080000Z",
+    "hand_frozen_at_ms": 1795881722413,
+    "hand_id": "hand_73d9d7a839c3c8ec8c90b70b",
+    "input_sha256": "98a9fa29284814c2e58ba77bc88c80d8036bba5947d2ba86d2aea0a3c126cc89",
+    "model": "deepseek-v4-pro",
+    "plan_id": "daily_r16@3",
+    "raw_sha256": "930cd644c5abfcf539631d6d26b732ff0961aa725ada93e71aa5b31ca90a740c",
+    "request_key": "shadow_99bdf5dc356cdf77963e340e",
+    "research": "AI Player v1 / ARD closeout 2026-11-15",
+    "scheduled_at_ms": 1795881600000
+  },
+  "recorded_at_ms": 1795882029786,
+  "retry_history": [
+    {
+      "at_ms": 1795881934696,
+      "outcome": "RETRYABLE_FAILURE",
+      "reason": "tracking_quote_stale_or_unsynced"
+    },
+    {
+      "at_ms": 1795881943298,
+      "outcome": "RETRYABLE_FAILURE",
+      "reason": "tracking_quote_stale_or_unsynced"
+    }
+  ],
+  "state": "SHADOW_LOCK_CREATED",
+  "t0": {
+    "candidate_id": "bc4703a979c9430959ee39c5",
+    "economy": {
+      "delivery_fee_usd_at_spot": 0.0,
+      "error_room_btc": null,
+      "long_premium_btc": 0.0007,
+      "long_premium_usd_at_spot": 41.621727,
+      "loss_budget_btc": 0.0021125000000000002,
+      "minimum_reference_credit_btc": null,
+      "mu_ref_btc": null,
+      "net_credit_after_entry_fee_btc": 0.0021125000000000002,
+      "net_credit_after_entry_fee_usd_at_spot": 125.60842612500001,
+      "net_credit_after_fee_btc": 0.0021125000000000002,
+      "net_credit_after_fee_usd_at_spot": 125.60842612500001,
+      "premium_spread_btc": 0.0025,
+      "premium_spread_usd_at_spot": 148.649025,
+      "reference_margin_btc": null,
+      "short_premium_btc": 0.0032,
+      "short_premium_usd_at_spot": 190.27075200000002,
+      "theoretical_two_leg_fee_btc": 0.0003875,
+      "theoretical_two_leg_fee_usd_at_spot": 23.040598875,
+      "total_hold_fee_usd_at_spot": 23.040598875,
+      "valuation_spot_usd": 59459.61,
+      "visible_credit_btc": 0.0025
+    },
+    "index_change_usd": 12.578333,
+    "index_usd": 59459.61,
+    "locked_at_ms": 1795882028502,
+    "offset_from_decision_ms": 103410,
+    "point_id": "caaa96583424a1d3d8e3216fd0ba199cdf0dde1bd5a404c4018aa99671475bea",
+    "quote": {
+      "credit_btc": 0.0025,
+      "exchange_times_ms": {
+        "long": 1795882024360,
+        "short": 1795882024660
+      },
+      "kind": "sequential_leg_book_estimate",
+      "leg_received_ts_ms": {
+        "long": 1795882025767,
+        "short": 1795882025678
+      },
+      "received_ts_ms": 1795882025767,
+      "source_book_hash": "c68845ce0bb7bf69689dd1574d3fc3b1437c3797e8d178e394671097d41b4d03",
+      "valuation_ts_ms": 1795882025767
+    },
+    "snapshot_id": "6e556a2861db4c6cf169b4a76e0bb627c9455265d70306f88b089394a4f85d3d",
+    "tracker_episode_id": "lce_863533bd6e43ea4d45cbd606",
+    "tracking_asof_ms": 1795882025767,
+    "tracking_point_recorded_at_ms": 1795882027712
+  },
+  "t0_sha256": "b962cfa557771a89fbc0688ba55ff71dda63a8032dd074ad4148d497e41ebc71"
+}

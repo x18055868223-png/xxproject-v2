@@ -1,0 +1,33 @@
+# VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
+
+## 1. Release Verification Philosophy
+
+- **Causal End-to-End Closure Over Proxy Metrics**: Passing unit checks or idle `/health` probes is insufficient if real historical records, cross-UID Linux permissions, projection caps, or crash recovery break the live chain.
+- **No Regressive Relaxation**: Every defect discovered during V1 convergence (`BLOCKER-1..4`, `Final Closure Areas 1–5`, `D-1`, `D-2`, `12/01` parser bug, frontend compat) leaves a permanent regression test inside `tests/` with sanitized fixtures and zero silent skips.
+
+## 2. Permanent Regression Suites (`tests/`)
+
+| Suite | Scope Verified |
+| :--- | :--- |
+| `tests/test_v2_portable_acceptance.py` | Self-contained 17-test contract covering Areas 1–5 (48h late TX catchup, overlapping ACTIVE episodes, 4-way overlap capacity & unpatched `append()` latency, revision crash-recovery, `.tar.gz` isolated preflight, RO Workbench -> `bitnami` `sync_open` handoff) + **D-1 (`C3a`)** `SHADOW_ONLY` guard & **D-2 (`C3b`)** fail-closed status guard |
+| `tests/test_g5_closure_robustness.py` | Real `daily_r16@3` -> `daily_r16@5` forward flow, hot/cold 64-cap exemption & unthinned export, real-fill cold-archive protection (all permutations + `ep_filled > 0` protection), unbounded `hand_admission_rejects.json` -> `60d` recovery |
+| `tests/test_p5_exec_unified_joint.py` | End-to-end P5 deal -> execution coordinator -> settle joint harness + **real 2026-12-01 parser incident fixture** (`tests/fixtures/dec01_incident_fixture/`, SHA-256 `39b26db4...`) |
+| `tests/test_xxproject_server_release.py` | Reproducible tarball determinism, secret/fixture exclusion, `daily_r16@5` unit pinning, install/upgrade/rollback across pre-exec & post-exec releases, permission preservation, `xxproject_server_health_v1.py` |
+| `tests/test_phase1..4b_*.py` | Coordinator scan throttling & wakeup (`Phase 1`), quote-lock & prose parsing parity (`Phase 2`), lifecycle & 90d capacity (`Phase 3`), Batch A/B runtime & engineering debt closure (`Phase 4A/4B`) |
+| `tests/test_astra_workbench_v3_*.py` (10 suites) | Read-only UI security checks, session cookie/CORS isolation, decision/map/locks/audit rendering, plus full V1–V2 contract compat + historical `11/29–12/01` dossier fixture regression (`tests/fixtures/historical_dossiers_20261129_1201/`) |
+| `tests/test_astra_{exec_p1_kernel,exec_p2_integration,player_tracking_v13,p5_candidate,player_dossier_v1,workbench_v20,locked_*,player_*}.py` | Core kernel/integration math, dossier/tracking invariants, locked candidate retention, and deal simplification |
+
+## 3. Long-Running Stress & Upgrade Tools (`tests/stress/`)
+
+Executable standalone checks with zero personal paths or scratch dependencies:
+- `python tests/stress/overlap_capacity_sim.py`: 4-way overlapping hot-episode peaks (`1440` & `3000` sample budgets), unpatched `append()` latency above 1,500 hot points, consumer outage preservation, and post-recovery cold archival.
+- `python tests/stress/scale_90d_sim.py`: Full 90-day / 180-episode simulations (`1pt`, `1440/16h`, `1440/24h`, `3000/36h`), 2,000-event scaling + 60 dossiers, 220 settled ledger episodes + memo invalidation, and 150 lossless admission rejects.
+- `python tests/stress/release_upgrade_rollback_check.py [--baseline-dir <path>]`: Clean tarball build, isolated install/upgrade/rollback, conflicting `daily_r16@5` pre-switch block, capital auth + `90-live-production.conf` + `daily_r16@3` SHA-256 preservation.
+
+## 4. Natural-Cycle Post-Deploy Production Verification (`xx-eu`)
+
+After `deploy_release.py install` and root `xxproject_server_health_v1.py` pass:
+1. **Daemon & Projection Health**: `current` symlink points to new V2 release ID; `astra-execution-coordinator`, `astra-workbench-v20`, and `astra-player-settle.timer` are `active`; `hand_admission_rejects.json` (`0o644`) exists; Workbench v3 loads cleanly over HTTPS with zero console errors.
+2. **Prewarm (`15:50Z–15:58Z`)**: `astra-player-prewarm.service` (`--root`, `plan.daily_r16.v5_p5_native_types.json`) exits `0` (`READY_FOR_DEAL`).
+3. **Deal & Admission (`16:02Z+`)**: `astra-player-deal.service` freezes next dossier (`Deribit_BTC_<YYYYMMDD>T080000Z`) with zero `daily_r16@3` conflict; historical `plans/daily_r16@3.json` SHA-256 remains unchanged; coordinator either admits cleanly or persists explicit per-hand rejects (`hand_admission_rejects.json`).
+4. **Execution & Settlement (`08:00Z+`)**: Filled trades manage TP/M1/P5 normally; `astra-player-settle.service` publishes `OFFICIAL outcome.json` (backfilling any unsettled historical `11/29–12/01` dossiers); `bitnami` `sync_open` archives `LIVE_EXECUTION_SETTLED` or `UNENTERED_EXPIRED_OFFICIAL`; RO Workbench `compact_locked` stamps `cold_archived_at_ms` and frees hot capacity for the next cycle.

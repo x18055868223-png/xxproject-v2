@@ -1,0 +1,153 @@
+{
+  "probe_1_events_and_multidossier": {
+    "event_counts": {
+      "200": {
+        "extra_historical_dossiers": 0,
+        "extra_historical_hands": 0,
+        "first_tick_ms": 4.98,
+        "check_condition_calls": 0,
+        "scans_t0_t1s_t2s_t3500ms": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "health_fresh_sets_interrupt": false,
+        "post_sets_interrupt": false
+      },
+      "400": {
+        "extra_historical_dossiers": 0,
+        "extra_historical_hands": 0,
+        "first_tick_ms": 4.83,
+        "check_condition_calls": 0,
+        "scans_t0_t1s_t2s_t3500ms": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "health_fresh_sets_interrupt": false,
+        "post_sets_interrupt": false
+      },
+      "2000": {
+        "extra_historical_dossiers": 60,
+        "extra_historical_hands": 180,
+        "first_tick_ms": 5.12,
+        "check_condition_calls": 0,
+        "scans_t0_t1s_t2s_t3500ms": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "health_fresh_sets_interrupt": false,
+        "post_sets_interrupt": false
+      }
+    }
+  },
+  "probe_2_settled_220_and_rejects_150": {
+    "settled_ledger_episodes_count": 220,
+    "settled_ledger_bytes": 1216289,
+    "warm_tick_220_ms": 175.66,
+    "memo_hit_tick_220_ms": 9.42,
+    "memo_tick_settled_rewrites": 0,
+    "pnl_before": "-0.00132000",
+    "pnl_after_rollback_preserved": true,
+    "pnl_after_cross_conn_invalidated": "-0.00152000",
+    "sqlite_rejects_total": 150,
+    "public_status_rejects_count": 128,
+    "hand_admission_rejects_json_count": 150,
+    "hand_admission_rejects_json_len": 150,
+    "dossier_archived_rejects_count": 150,
+    "workbench_earliest_dropped_hand_note": null,
+    "workbench_earliest_has_admission_reject": true,
+    "audit_record_earliest_live_has_admission_reject": true,
+    "audit_record_newest_live_has_admission_reject": true,
+    "audit_record_earliest_arch_has_admission_reject": true,
+    "audit_record_newest_arch_has_admission_reject": true
+  },
+  "probe_3_run_a_1pt_90d_180ep": {
+    "max_samples_budget": 3000,
+    "samples_per_ep": 1,
+    "locks_succeeded": 180,
+    "first_lock_fail_day": null,
+    "first_lock_fail_ep": null,
+    "first_lock_fail_err": null,
+    "first_append_paused_day": null,
+    "first_append_paused_reason": null,
+    "peak_hot": 0,
+    "peak_total": 120,
+    "peak_unthinned_points": 0,
+    "peak_index_bytes": 313588,
+    "unpatched_append_ms_over_1000pts": null,
+    "early_dropped_still_readable_via_audit_record": true,
+    "elapsed_ms": 38681.87,
+    "final_hot_points": 0,
+    "final_total_points_incl_cold": 120,
+    "final_cold_archived_episodes": 120,
+    "final_disk_bytes": 3449985
+  },
+  "probe_3_run_b0_1440_16h_prod": {
+    "max_samples_budget": 1440,
+    "samples_per_ep": 97,
+    "locks_succeeded": 180,
+    "first_lock_fail_day": null,
+    "first_lock_fail_ep": null,
+    "first_lock_fail_err": null,
+    "first_append_paused_day": null,
+    "first_append_paused_reason": null,
+    "peak_hot": 0,
+    "peak_total": 120,
+    "peak_unthinned_points": 0,
+    "peak_index_bytes": 1055099,
+    "unpatched_append_ms_over_1000pts": null,
+    "early_dropped_still_readable_via_audit_record": true,
+    "elapsed_ms": 931098.95,
+    "final_hot_points": 0,
+    "final_total_points_incl_cold": 1620,
+    "final_cold_archived_episodes": 120,
+    "final_disk_bytes": 19129725
+  },
+  "probe_3_run_b1_1440_prod_env_realistic": {
+    "max_samples_budget": 1440,
+    "samples_per_ep": 144,
+    "locks_succeeded": 180,
+    "first_lock_fail_day": null,
+    "first_lock_fail_ep": null,
+    "first_lock_fail_err": null,
+    "first_append_paused_day": null,
+    "first_append_paused_reason": null,
+    "peak_hot": 0,
+    "peak_total": 120,
+    "peak_unthinned_points": 0,
+    "peak_index_bytes": 1407693,
+    "unpatched_append_ms_over_1000pts": null,
+    "early_dropped_still_readable_via_audit_record": true,
+    "elapsed_ms": 1567292.92,
+    "final_hot_points": 0,
+    "final_total_points_incl_cold": 2334,
+    "final_cold_archived_episodes": 120,
+    "final_disk_bytes": 22475504
+  },
+  "probe_3_run_b2_3000_default_realistic": {
+    "max_samples_budget": 3000,
+    "samples_per_ep": 216,
+    "locks_succeeded": 180,
+    "first_lock_fail_day": null,
+    "first_lock_fail_ep": null,
+    "first_lock_fail_err": null,
+    "first_append_paused_day": null,
+    "first_append_paused_reason": null,
+    "peak_hot": 0,
+    "peak_total": 120,
+    "peak_unthinned_points": 0,
+    "peak_index_bytes": 1943301,
+    "unpatched_append_ms_over_1000pts": null,
+    "early_dropped_still_readable_via_audit_record": true,
+    "elapsed_ms": 2787177.8,
+    "final_hot_points": 0,
+    "final_total_points_incl_cold": 3414,
+    "final_cold_archived_episodes": 120,
+    "final_disk_bytes": 24844630
+  }
+}

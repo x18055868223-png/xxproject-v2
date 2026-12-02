@@ -1,0 +1,64 @@
+{
+  "channel_readiness": {
+    "all_critical_operational": true,
+    "blind_channels": [],
+    "channels": {
+      "pin_structure": {
+        "capability": "DEGRADED_POSITION_ONLY",
+        "channel": "pin_structure",
+        "operational": true,
+        "reason": "入场未依赖ARD；以入场L3有效Pin作同口径只读对比，不事后新增ARD承担条件或改写原冻结规则。",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      },
+      "spot_flow": {
+        "capability": "QUALIFIED_NO_EVENT",
+        "channel": "spot_flow",
+        "operational": true,
+        "reason": "ok",
+        "reason_codes": [],
+        "status": "OBSERVED_ALIGNED"
+      }
+    },
+    "degraded_channels": [
+      "pin_structure"
+    ],
+    "schema": "evidence_qual@1:capability_summary"
+  },
+  "cutoff_at_ms": 1795988953120,
+  "evidence_asof_ms": 1795988953120,
+  "expected_move_ratio": 0.306495,
+  "expected_move_usd": 1073.2,
+  "flow_asof_ms": 1795988822683,
+  "flow_cvd_12h": 69.55700000001451,
+  "flow_cvd_4h": -52.03129999999624,
+  "flow_direction": "neutral_to_bullish",
+  "flow_fast_4h_ready": true,
+  "flow_momentum_12h_pct": 1.477625191890499,
+  "flow_momentum_4h_pct": -0.9066250455106226,
+  "flow_qualification_reasons": [],
+  "flow_qualification_status": "OBSERVED_ALIGNED",
+  "flow_window_basis": {
+    "available_at_ms": 1795988834987,
+    "bar_complete": true,
+    "cum_cvd_btc": 1085.6195533660323,
+    "cum_gap_count": 0,
+    "cum_session_id": "sess_1795577997726",
+    "end_ms": 1795988822683,
+    "last_bar_index": 9349,
+    "source": "binance_spot_agg_trades",
+    "start_ms": 1795974529420,
+    "symbol": "BTCUSDT"
+  },
+  "mechanical_condition_state": "INTACT",
+  "pin": 60000.0,
+  "pin_eval_mode": "position_only",
+  "review_id": "rev_731790a63a5d364be361c55e",
+  "reviewed_at_ms": 1795989074995,
+  "short_distance_pct": 0.5575084745762716,
+  "spot_usd": 59328.93,
+  "trigger_categories": [
+    "B"
+  ],
+  "verdict": "REVOKE"
+}

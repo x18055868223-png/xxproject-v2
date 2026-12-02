@@ -1,0 +1,21 @@
+{
+  "candidate_mode": true,
+  "generated_at_ms": 1795968122248,
+  "generator": {
+    "astra_anchor_relative_v1.py": "e4a4c2a5e01c6540eabe0f08809113daf18e1b4c93909dc4300729b38a3870be",
+    "astra_level_behaviour_v1.py": "a29e53a06fd0af338c3a9ac3c4b77f520643e669c0f9d90df6dbf677b80ba851",
+    "astra_player_condition_v1.py": "fe9a6bbf81463f7a66ab36f7bbb79a24d9244e2b3b1fcaab02845701bcd67b58",
+    "astra_player_input_v1.py": "e21d47537e80847ee923d25c40603c1036ca1cfba033d9609885351a229f64e0"
+  },
+  "hand_frozen_at_ms": 1795968122337,
+  "input_profile": "p0_strict@1",
+  "input_sha256": "c00526a5ee0c306018221305a54da1010c8c651dfe6cc5a2a14b2f0be45d0159",
+  "research": "AI Player v1 / ARD closeout 2026-11-15",
+  "rules_sha256": "51d407569f39425c05d3580b5b46872e6369ead4b3f1a832636504576e459118",
+  "source_bundle_available_at_ms": 1795968122183,
+  "source_observed_at_ms": [
+    1795968037886,
+    1795968043871
+  ],
+  "source_sha256": "a29775a2c376b86420d0a5e4de688f5564e214eadf2888eba57ea4499f29efb3"
+}

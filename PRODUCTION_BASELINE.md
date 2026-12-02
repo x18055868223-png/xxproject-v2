@@ -1,0 +1,39 @@
+# PRODUCTION_BASELINE — `xx-eu` Host Layout, Inheritance & Cutover Procedure
+
+## 1. Authoritative Production Topology (`xx-eu`)
+
+`xxproject-v2` replaces application releases under `/opt/xxproject` while **inheriting** all live state, capital authorizations, databases, and historical dossiers under `/var/lib/xxproject` without resetting balances or re-dealing missed cycles.
+
+| Path / Component | Owner / Mode | Responsibility & Preservation Rule |
+| :--- | :--- | :--- |
+| `/opt/xxproject/{current,previous,releases}` | `root:root` | Release symlinks + extracted release directories (`deploy_release.py`) |
+| `/opt/signal-audit/workbench-v3` | `root:root` symlink | Points to `/opt/xxproject/current/deploy/astra_workbench_v3` for Nginx static serving |
+| `/var/lib/xxproject/execution/` | `astra-exec:astra-exec` (`0o600` DB, `0o644` projections) | Single-writer `exec_store.sqlite`, `public_status.json`, `settled_ledger.json`, `hand_admission_rejects.json` (**inherit intact**) |
+| `/var/lib/xxproject/workbench/shadow_dossiers/` | `bitnami:research` (`2750`/`0640`) | Historical dossiers (`11/24..12/01+`), `outcomes/`, and frozen plans (**inherit intact**) |
+| `/var/lib/xxproject/workbench/shadow_dossiers/plans/` | `bitnami:research` | Immutable historical records: `daily_r16@2.json`, `daily_r16@3.json` (canonical SHA-256 `bdd2a0eb8a45a754f8f34e11c51f9ee89b703a04b42d6fbcaad0bfb800d3aed9`) |
+| `/var/lib/xxproject/workbench/locked_candidates/` | `astra-workbench:research` (`2750`) | Hot & cold-archived candidate trajectory store (**inherit intact**) |
+| `/var/lib/xxproject/research_archive/`, `/llm/`, `/signal_audit/` | `bitnami` / `research` | Market snapshots, LLM usage ledgers, signal cards (**inherit intact**) |
+
+## 2. Preserved Capital Policy & Drop-In Overrides
+
+Do NOT edit or remove existing host systemd drop-ins or overwrite capital authorization during deployment:
+- **Capital Authorization** (`exec_store.sqlite` `capital_auth`, inherited): `entry_armed=True`, `budget_cap_btc=0.004`, `max_qty_btc=0.1`, `auth_epoch=7`, historical settled baseline preserved (`pnl_settled_btc=-0.00050125`).
+- **Systemd Drop-Ins Preserved Across Upgrades**:
+  - `/etc/systemd/system/astra-execution-coordinator.service.d/90-live-mainnet.conf` (`--mode LIVE --subaccount-id ... --allow-main-account`)
+  - `/etc/systemd/system/astra-player-deal.service.d/90-live-production.conf` (`ASTRA_PLAYER_EXECUTION_MODE=LIVE`)
+  - `/etc/systemd/system/astra-player-sync.service.d/90-live-production.conf` (`ASTRA_PLAYER_EXECUTION_MODE=LIVE`)
+  - `/etc/systemd/system/astra-workbench-v20.service.d/60-exec-control.conf` (`User=astra-workbench`, `ReadOnlyPaths=/var/lib/xxproject/execution`, zero control socket access)
+  - `/etc/systemd/system/astra-workbench-v20.service.d/90-live-production.conf` (`ASTRA_SHADOW_SETTLEMENT_ENABLED=0`)
+- **Required Active Timers**: Ensure `astra-player-settle.timer` is restored to `active` alongside `astra-player-{prewarm,deal,sync,check}.timer`, `astra-map-data.timer`, `astra-kpf-light.timer`, `astra-research-archive.timer`, and `astra-log-retention.timer`.
+
+## 3. Quiet-Window Deployment & Rollback Protocol
+
+- **Allowed Cutover Window**: `08:05 UTC – 15:50 UTC` (Beijing Time `16:05 – 23:50`), strictly after `08:00Z` expiry settlement and before `15:50Z` prewarm.
+- **Pre-Cutover Liveness Check (Beyond `active_episode=None`)**: Verify `public_status.json` `mode=LIVE`, `active_episode=None`, zero open positions and zero open/untriggered venue orders in `exec_store.sqlite`, and zero pending coordinator commands before switching `/opt/xxproject/current`.
+- **Standard Deployment Sequence (as `root`)**:
+  1. Build clean release tarball (`allow_dirty=False`): verifies `signal_core` v2.0.7 (`read_only_demo=True`), KPF vendor SHA-256s, and single `daily_r16@5` plan authority.
+  2. `python3 deploy/xxproject_server/deploy_release.py preflight --package <tar.gz> --prefix /`: extracts package tools into isolated temp dir and verifies `plan.daily_r16.v5_p5_native_types.json` compatibility against live `/var/lib/xxproject/workbench/shadow_dossiers/plans/`.
+  3. `python3 deploy/xxproject_server/deploy_release.py install --package <tar.gz> --prefix / --apply-units --with-execution`: atomically flips `current`/`previous`, links `/opt/signal-audit/workbench-v3`, restarts daemons (`settle_timeout_s=15.0`), preserves all drop-ins, and enables timers (`astra-player-settle.timer`).
+  4. `python3 /opt/xxproject/current/tools/xxproject_server_health_v1.py --dossier-root /var/lib/xxproject/workbench/shadow_dossiers` (as `root`, so `/proc/<pid>/cwd` is readable without `daemon_cwd_permission_denied_requires_root`).
+- **Rollback**:
+  - `deploy_release.py rollback --prefix / --apply-units --with-execution` switches `/opt/xxproject/current` back to `/opt/xxproject/previous` within the same quiet window. Note: legacy V1 release `xxproject-server-9d634d10e86f-2bf0a4fa12a1` retains the known `daily_r16@3` `ValueError` auto-deal blocker; rollback recovers host runtime availability only and should be paired with a forward fix before `16:02Z`.

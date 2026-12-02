@@ -1,0 +1,31 @@
+{
+  "dossier_id": "Deribit_BTC_20261201T080000Z",
+  "expiry_ms": 1796112000000,
+  "hand_id": "hand_7bf30380911b46f2aa3023c9",
+  "plan": {
+    "candidate_round": "r16",
+    "cooldown_ms": 1800000,
+    "cutover_note": "Deploy / point /opt/signal-audit-tools/player-plan.json to this file ONLY during the 08:05 UTC–15:50 UTC quiet window (strictly after 08:00 UTC expiry and before 15:50 UTC prewarm when zero r16 slot is open; NEVER during 16:18–08:00 UTC). 1-step rollback in the same 08:05 UTC–15:50 UTC quiet window = switch player-plan.json -> plan.daily_r16.v4_rollback_formal_a.json (or restore plan.daily_r16.v2.json).",
+    "deal_grace_ms": 1800000,
+    "debounce_ms": 720000,
+    "effective_at_ms": 1795536000000,
+    "effective_at_utc": "2026-11-24T16:00:00Z",
+    "execution_allowed": false,
+    "expiry_offset_ms": 57600000,
+    "input_profile": "p0_strict@1",
+    "mechanical_contract_version": "p2_strict@1",
+    "mode": "SHADOW_ONLY",
+    "plan_id": "daily_r16@3",
+    "prewarm_window_ms": 600000,
+    "prompt_version": "player_initial_system@1.2-p5-candidate",
+    "release_track": "AI Player P5 release candidate (player_initial_system@1.2-p5-candidate + p0_strict@1 + p2_strict@1)",
+    "reply_grace_ms": 1800000,
+    "research": "AI Player v1 / ARD closeout 2026-11-15",
+    "supersedes": "daily_r16@2",
+    "version": "3.0.0"
+  },
+  "recorded_at_ms": 1796054522926,
+  "reference": 1796054400000,
+  "sample": "SCHEDULED",
+  "scheduled_at_ms": 1796054400000
+}

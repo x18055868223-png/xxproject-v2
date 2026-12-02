@@ -1,0 +1,20 @@
+{
+  "decision": "auto_e4bcf333867cf056b87a949d",
+  "entry_expected_move_usd": 934.7,
+  "entry_pin_snapshot": {
+    "at_ms": 1795881557545,
+    "band_half": 378.49975256981253,
+    "expiry_ms": 1795939200000,
+    "pin": 59500.0,
+    "pin_method": "astra_expiry_gamma_v1@1.0.0:profile.expected_move_max_unsigned_gamma",
+    "pin_source": "deribit_public/get_book_summary_by_currency",
+    "pin_status": "ok",
+    "ready_at_ms": 1795881557545,
+    "source": "shadow_dossier.evidence.source.L3.expiry_walls"
+  },
+  "episode_id": "episode_0fba355ccc735e40049fcbcf",
+  "hand_id": "hand_73d9d7a839c3c8ec8c90b70b",
+  "mode": "SHADOW_DECISION",
+  "recorded_at_ms": 1795882029759,
+  "side": "put"
+}

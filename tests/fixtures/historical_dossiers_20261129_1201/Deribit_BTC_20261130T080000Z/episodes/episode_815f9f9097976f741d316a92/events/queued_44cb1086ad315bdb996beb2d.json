@@ -1,0 +1,26 @@
+{
+  "available_at_ms": 1795988116903,
+  "body": {
+    "pending_since_ms": 1795988116903,
+    "trigger_categories": [
+      "B"
+    ],
+    "triggers": [
+      {
+        "category": "B",
+        "code": "MARGIN_DETERIORATION",
+        "observed_at_ms": 1795988048749,
+        "signature": "MARGIN_DETERIORATION",
+        "summary_cn": "短腿安全余量相对入场实质收缩（由 1.59% 缩至 0.70%，风险阶梯 step_5）。"
+      }
+    ]
+  },
+  "decided_at_ms": null,
+  "episode_id": "episode_815f9f9097976f741d316a92",
+  "event_id": "queued_44cb1086ad315bdb996beb2d",
+  "kind": "HOLD_REVIEW_QUEUED",
+  "mode": "SHADOW_ONLY",
+  "observed_at_ms": 1795988116903,
+  "recorded_at_ms": 1795988117094,
+  "scope": "AFTER_ENTRY_OR_UNCLOCKED"
+}

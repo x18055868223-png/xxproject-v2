@@ -1,0 +1,11 @@
+{
+  "counts": {
+    "SCHEDULED": {
+      "PARSE_FAILED": 1
+    }
+  },
+  "dossier_id": "Deribit_BTC_20261201T080000Z",
+  "expiry_ms": 1796112000000,
+  "lock_counts": {},
+  "status": "OPEN"
+}

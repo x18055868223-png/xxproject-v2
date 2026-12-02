@@ -1,0 +1,52 @@
+{
+  "annotation": null,
+  "attempt_id": "auto_0e0e8ec91714d3b7b43c3147",
+  "channel": "API_AUTO",
+  "configuration": {
+    "delivery_state": "RECEIVED",
+    "error_code": "CONTRACT_VALIDATION_FAILED",
+    "http_status": 200,
+    "reasoning_effort": "high",
+    "usage": {
+      "completion_tokens": 17390,
+      "prompt_tokens": 4912,
+      "total_tokens": 22302
+    }
+  },
+  "configuration_id": "config_fa07b478ba715477372f71cc",
+  "contract_validation": {
+    "audit_scope": "ACCEPT_FULL_CONTRACT",
+    "c_audit": {},
+    "canonical_confirmation": null,
+    "layer1_deterministic": {
+      "blocking_errors": [
+        "invalid_check_interval_ms:300000"
+      ],
+      "excerpt_checks": {},
+      "valid": false
+    },
+    "layer2_semantic_risk": {},
+    "mechanical_contract_version": "p2_strict@1",
+    "status": "CONTRACT_FAILED"
+  },
+  "contract_validation_status": "CONTRACT_FAILED",
+  "decided_at_ms": 1796054836833,
+  "error": "ContractValidationError: condition_plan.check_interval_ms must be positive minute-aligned int",
+  "error_code": "CONTRACT_VALIDATION_FAILED",
+  "full_raw_sha256": "39b26db4af1cc6a1db40c8c6d53a32f2ba727a77982f6661d631cf8388255dc2",
+  "hand_id": "hand_7bf30380911b46f2aa3023c9",
+  "input_profile": "p0_strict@1",
+  "input_sha256": "717f2f3edc9946d6a5d5ad509395fc902ac178d04c8c9cb0b65e4f3575172608",
+  "input_status": "PARSE_FAILED",
+  "judgment": null,
+  "model": "deepseek-v4-pro",
+  "ordinal": 1,
+  "parser": "public-excerpts@1",
+  "prompt_version": "player_initial_system@1.2-p5-candidate",
+  "raw_sha256": null,
+  "recorded_at_ms": 1796054836874,
+  "request_sha256": "99ce8b4435529f18f8cc1c65c13859c2113a70f9f392b2cea5873aef0c1bf831",
+  "requested_at_ms": 1796054549029,
+  "status": "PARSE_FAILED",
+  "system_sha256": "7d174ae67cdf83c8e901789deef0bfbfb235214db437c01f38c4dd73a0705ec9"
+}

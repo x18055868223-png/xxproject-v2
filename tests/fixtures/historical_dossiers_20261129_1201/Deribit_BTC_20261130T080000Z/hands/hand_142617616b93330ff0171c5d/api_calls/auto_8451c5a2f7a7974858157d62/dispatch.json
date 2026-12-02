@@ -1,0 +1,6 @@
+{
+  "model": "deepseek-v4-pro",
+  "requested_at_ms": 1795968122374,
+  "started_at_ms": 1795968122375,
+  "timeout_s": 600.0
+}

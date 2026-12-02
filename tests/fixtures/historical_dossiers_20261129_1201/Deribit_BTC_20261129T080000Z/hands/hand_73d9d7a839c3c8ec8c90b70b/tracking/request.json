@@ -1,0 +1,50 @@
+{
+  "accepted_at_ms": 1795881925092,
+  "condition": {
+    "accepted_conditions": "承担条件C：冻结时正面承担的最强已知不利事实是短腿距离仅约414.6美元、约0.44倍到期尺度，且短腿曾于2026-11-28 13:48进入责任区，同时近12小时现货主动净卖与价格下行同向；尚未排除承保依据的理由是当前指数仍位于短腿上方责任外，该次进入已返回且未触及保护腿，近4小时同源现货净流转为买盘上行对Put向下路径构成反向缓和，入区前没有需要依赖的中间阻挡。关键来源、时钟或覆盖不确定性为图表分钟标签区间与读牌时间不能证实跨源先后，标为OBSERVED_UNALIGNED；现货量价与ARD价格来源和窗口口径不同，历史分钟采样为采样确认而非精确触价，近4小时缓和尚未由更新同源更高频窗口确认。独立于机械M的未来证伪事实是短腿59,000外侧剩余余量是否收缩及路径是否持续向下、时钟对齐后的同源4小时与12小时现货主动流是否重新转为卖盘下行、同口径本期Pin与ARD迁移是否与Put路径产生新的贴近；上述事实触发仅用于独立复核与留痕，不授权自动退出或交易。",
+    "check_interval_ms": 300000,
+    "confirmation_excerpt": "破坏确认口径M：采用entry_not_returned，require_outside_at_t0为true。入场后若Put分钟采样严格低于短腿59,000即记为进入，等于59,000不算进入也不算返回；须至预设检查点仍严格低于59,000、未严格回到短腿外侧即严格高于59,000，才触发破坏。首次检查为入场后下一UTC整分钟，之后每300000毫秒步进，不按自然整点或60分钟锚点。检查使用Deribit BTC/USD指数分钟采样确认，不补缺失分钟；若分钟采样在检查点已严格回到59,000上方，则不触发进入未返回。",
+    "historical_facts": "冻结历史事实：Put侧冻结截面合格图表末点59,414.6，Deribit原生盘口15:59:24和15:59:27 UTC指数约59,433.7和59,433.5，均位于短腿59,000上方责任外；短腿距离约414.6美元，约0.44倍本期到期预期波动尺度。入区前无已列主要位置。窗口采样曾进入短腿责任区，最近进入采样确认2026-11-28 13:48 UTC，最近返回责任外采样确认13:54 UTC，该次最深采样58,944.8，深入责任55.2美元，且该次已返回；全窗已覆盖分钟采样未触及保护腿57,000。近6小时普通Put净主动卖9.5 BTC，普通Call净主动持平；近12小时现货净主动卖47.2 BTC，价格变化约-0.91%；前8小时不重叠窗口净主动卖155 BTC，价格变化约-1.29%；近4小时现货净主动买107.8 BTC，价格变化+0.39%。ARD本期Pin59,500位于Put短腿上方500美元，责任区外，不在入区前路径，对Put不增加可辨识责任信息。",
+    "invalidation": "entry_not_returned",
+    "require_outside_at_t0": true
+  },
+  "deadline_ms": 1795885525092,
+  "origin": {
+    "condition_sha256": "f611ffbaad1da97388f3cd0f3af08195672c9262f3e02639f05b4b112a9ceb41",
+    "configuration_id": "config_57bc9f0a7cdde03965eb95e3",
+    "counter_excerpt": "Put最强反证：Put侧的最强不利事实是近12小时现货成交柱净主动卖47.2 BTC且价格变化约-0.91%、价流同向，前8小时不重叠窗口净主动卖155 BTC且两端价格下跌约-1.29%，同时近6小时普通Put净主动卖9.5 BTC，这些构成向下接近短腿时的同向卖出证据。不过近",
+    "decided_at_ms": 1795881925092,
+    "decision_asof_ms": 1795881614445,
+    "decision_id": "auto_e4bcf333867cf056b87a949d",
+    "decision_index_usd": 59447.031667,
+    "decision_quote": {
+      "credit_btc": 0.0026999999999999997,
+      "exchange_times_ms": {
+        "long": 1795881564086,
+        "short": 1795881564086
+      },
+      "kind": "sequential_leg_book_estimate",
+      "leg_received_ts_ms": {
+        "long": 1795881565929,
+        "short": 1795881565849
+      },
+      "received_ts_ms": 1795881565929,
+      "valuation_ts_ms": 1795881565929
+    },
+    "decision_recorded_at_ms": 1795881925168,
+    "decision_sha256": "ebbfb417078cc2a17a843185e9783695d085b886629f27db363387d201a05cb4",
+    "dossier_episode_id": "episode_0fba355ccc735e40049fcbcf",
+    "dossier_id": "Deribit_BTC_20261129T080000Z",
+    "hand_frozen_at_ms": 1795881722413,
+    "hand_id": "hand_73d9d7a839c3c8ec8c90b70b",
+    "input_sha256": "98a9fa29284814c2e58ba77bc88c80d8036bba5947d2ba86d2aea0a3c126cc89",
+    "model": "deepseek-v4-pro",
+    "plan_id": "daily_r16@3",
+    "raw_sha256": "930cd644c5abfcf539631d6d26b732ff0961aa725ada93e71aa5b31ca90a740c",
+    "request_key": "shadow_99bdf5dc356cdf77963e340e",
+    "research": "AI Player v1 / ARD closeout 2026-11-15",
+    "scheduled_at_ms": 1795881600000
+  },
+  "requested_at_ms": 1795881933838,
+  "state": "SHADOW_LOCK_REQUESTED"
+}

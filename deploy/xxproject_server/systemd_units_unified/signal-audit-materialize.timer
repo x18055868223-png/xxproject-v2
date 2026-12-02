@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh signal audit static cards from server-native signal_review.jsonl
+
+[Timer]
+OnBootSec=30
+OnUnitInactiveSec=120
+Unit=signal-audit-materialize.service
+
+[Install]
+WantedBy=timers.target

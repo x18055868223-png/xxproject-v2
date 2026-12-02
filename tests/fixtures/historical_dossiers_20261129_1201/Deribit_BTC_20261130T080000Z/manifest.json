@@ -1,0 +1,16 @@
+{
+  "counts": {
+    "SCHEDULED": {
+      "Accept": 1
+    }
+  },
+  "dossier_id": "Deribit_BTC_20261130T080000Z",
+  "expiry_ms": 1796025600000,
+  "live_archived_hands": [
+    "hand_142617616b93330ff0171c5d"
+  ],
+  "lock_counts": {
+    "DELAYED_LOCK": 1
+  },
+  "status": "OPEN"
+}
