@@ -28,6 +28,7 @@ Do NOT edit or remove existing host systemd drop-ins or overwrite capital author
 
 ## 3. Quiet-Window Deployment & Rollback Protocol
 
+- **Authoritative Release Source**: Build official production artifacts exclusively from `https://github.com/x18055868223-png/xxproject-v2` (`v2.0.0-8cce39fb` / `8cce39fbeaa772a11b1a77a4722813eea8e18e3a`, `release_id: xxproject-server-8cce39fbeaa7-c324b1ea6f58`); never cut new production releases from archived V1 `xxproject`.
 - **Allowed Cutover Window**: `08:05 UTC – 15:50 UTC` (Beijing Time `16:05 – 23:50`), strictly after `08:00Z` expiry settlement and before `15:50Z` prewarm.
 - **Pre-Cutover Liveness Check (Beyond `active_episode=None`)**: Verify `public_status.json` `mode=LIVE`, `active_episode=None`, zero open positions and zero open/untriggered venue orders in `exec_store.sqlite`, and zero pending coordinator commands before switching `/opt/xxproject/current`.
 - **Standard Deployment Sequence (as `root`)**:

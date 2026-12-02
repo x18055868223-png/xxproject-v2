@@ -1,5 +1,10 @@
 {
   "schema": "xxproject_v2_migration_manifest@1",
+  "v2_authoritative_repository": "https://github.com/x18055868223-png/xxproject-v2",
+  "v2_founding_sha": "8cce39fbeaa772a11b1a77a4722813eea8e18e3a",
+  "v2_release_tag": "v2.0.0-8cce39fb",
+  "v2_release_id": "xxproject-server-8cce39fbeaa7-c324b1ea6f58",
+  "v2_package_sha256": "bfa9b9c5e79b500f98df2f33387a4f3385810ef8be16c3f24d89e3c92708d26e",
   "v1_source_repository": "https://github.com/x18055868223-png/xxproject",
   "v1_legacy_production_baseline_sha": "9d634d10e86f0d164d0aceabc5af9680492cf07c",
   "v1_carbon_accepted_backend_sha": "dcdb65d46fe2e8cef8bc7e7d91abc53e3840e79f",

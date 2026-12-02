@@ -32,7 +32,7 @@ Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.m
 
 ## 4. Release & Frontend Safety Gates
 
-- **Authoritative Repository**: Use this clean V2 repository (`xxproject-v2`) as the active baseline. V1 (`xxproject`) remains read-only historical provenance; `signal-audit-deploy` is a static mirror only.
+- **Authoritative Repository**: Use this clean V2 repository (`https://github.com/x18055868223-png/xxproject-v2`, founding/production release `8cce39fbeaa772a11b1a77a4722813eea8e18e3a`, tag `v2.0.0-8cce39fb`) as the sole official code, baseline documentation, and Release source. V1 (`https://github.com/x18055868223-png/xxproject`) remains a read-only historical archive (never used as an active release source); `signal-audit-deploy` is a static mirror only.
 - **Signal Core Read-Only Gate**: `demo/最新交付物/neutral_regulation_demo_fmz.py` must maintain `"read_only_demo": True` and coherent `demo_version` across git release tag, FMZ artifact, and packaged `RELEASE_MANIFEST.json`.
 - **Frontend Visual Gate**: For any `deploy/astra_workbench_v3/` UI change, do not commit to release branches, push, tag, or deploy until the local Workbench page is visually inspected in the browser AND the user explicitly confirms `当前本地页面可推送`.
 - **Execution Safety**: Never deploy during `15:50 UTC – 08:05 UTC` active deal/settlement windows or while `exec_store.sqlite` holds open positions, orders, or active commands. Never check secrets, `.env` runtime credentials, databases, or host keys into git.
