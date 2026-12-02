@@ -18,7 +18,7 @@ V2 establishes a clean, authoritative repository baseline distilled from V1 (`xx
 
 ## V1 & V2 Release Provenance
 
-- **Authoritative V2 Repository**: `https://github.com/x18055868223-png/xxproject-v2` (`private`, sole active code/docs/release source; release builds must use V2 `main` tags, never V1)
+- **Authoritative V2 Repository**: `https://github.com/x18055868223-png/xxproject-v2` (`public`, sole active code/docs/release source; release builds must use V2 `main` tags, never V1)
 - **V2 Founding & Production Release SHA**: `8cce39fbeaa772a11b1a77a4722813eea8e18e3a` (tag `v2.0.0-8cce39fb`, `release_id: xxproject-server-8cce39fbeaa7-c324b1ea6f58`, `package_sha256: bfa9b9c5e79b500f98df2f33387a4f3385810ef8be16c3f24d89e3c92708d26e`)
 - **V1 Source Repository (Read-Only Historical Archive)**: `https://github.com/x18055868223-png/xxproject`
 - **V1 Legacy Production Baseline**: `9d634d10e86f0d164d0aceabc5af9680492cf07c`
