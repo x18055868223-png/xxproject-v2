@@ -31,10 +31,10 @@ $$\Delta V_f = E[U(\pi_f)] - E[U(\pi_0)] > 0, \qquad E_P[\Pi_{\text{net}} \mid \
 | Role | Subject | Core Responsibility | Hard Prohibition |
 | :--- | :--- | :--- | :--- |
 | **Game Designer / Capital Owner** | Human Operator | Defines game rules, capital budget (`budget_cap_btc`), lot size (`max_qty_btc`), and live authorization (`entry_armed`) | Must not override individual trades via ad-hoc PnL reactions |
-| **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, `M1` check clock, and `P5` breach exits, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
+| **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, independent `M1` mechanical invalidation, gated `P5` revoke authorization, and naked-short emergency exits, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
 | **AI Player** | Frozen Production LLM (`A_BASE` / `daily_r16@5`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically, outputs `Accept / Reject / Unknown`, freezes acceptance conditions, and re-evaluates `Hold / Revoke` using the same standard | Must not predict direction, invent pricing models, emit numeric scores, or abstain defensively out of risk aversion |
 
-Deterministic code—never LLM text—owns lot sizing, budget enforcement, TTL expiry, TP calculation, M1 condition monitoring, and P5 mechanical breach revocation.
+Deterministic code—never LLM text—owns lot sizing, budget enforcement, TTL expiry, TP calculation, independent `M1` mechanical invalidation, `P5` post-ES touch/evidence authorization gating, and naked-short emergency protection (`NAKED_SHORT_BREACH`).
 
 ## 5. Three-Layer Experience Base
 
