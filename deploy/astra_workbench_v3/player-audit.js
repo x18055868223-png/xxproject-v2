@@ -42,15 +42,32 @@ const REJECT_ARCHIVED_BASIS_CN = {
 
 const label = (status) => LABELS[status] || status;
 const sideName = (side) => side === "put" ? "Put" : side === "call" ? "Call" : "";
+const V2_ERA_CUTOFF_MS = 1796227200000; // 2026-12-02T16:00:00Z (daily_r16@5)
+
+export function isV1Hand(card) {
+  if (!card || typeof card !== "object") return false;
+  if (card.era === "v1") return true;
+  if (card.era === "v2") return false;
+  if (card.plan_id === "daily_r16@5") return false;
+  if (card.plan_id && card.plan_id !== "daily_r16@5") return true;
+  const refTs = isNum(card.scheduled_at_ms) ? card.scheduled_at_ms : card.frozen_at_ms;
+  return isNum(refTs) && refTs < V2_ERA_CUTOFF_MS;
+}
+
 export const playerRef = (card) => `${card.dossier_id}/${card.hand_id}`;
 export function selectDefaultPlayerRef(hands, apiCurrentRef = null, nowMs = Date.now()) {
   const list = Array.isArray(hands) ? hands : [];
-  if (apiCurrentRef && list.some((c) => playerRef(c) === apiCurrentRef)) return apiCurrentRef;
+  const unexpired = (c) => !isNum(c?.expiry_ms) || nowMs < c.expiry_ms;
+  if (apiCurrentRef) {
+    const matched = list.find((c) => playerRef(c) === apiCurrentRef);
+    if (matched && unexpired(matched)) return apiCurrentRef;
+  }
   const dueScheduled = list.find(
-    (c) => c?.sample === "SCHEDULED" && isNum(c.scheduled_at_ms) && c.scheduled_at_ms <= nowMs,
+    (c) => c?.sample === "SCHEDULED" && isNum(c.scheduled_at_ms) && c.scheduled_at_ms <= nowMs && unexpired(c),
   );
   if (dueScheduled) return playerRef(dueScheduled);
-  return list[0] ? playerRef(list[0]) : null;
+  const v2First = list.find((c) => !isV1Hand(c));
+  return v2First ? playerRef(v2First) : null;
 }
 export const utc = (t) => isNum(t) ? new Date(t).toISOString().slice(0, 19).replace("T", " ") + " UTC" : "—";
 const utcShort = (t) => isNum(t) ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "—";
@@ -517,7 +534,7 @@ function renderStructuredBoard(boardText) {
   return wrap;
 }
 
-export function renderPlayerAudit(box, player, { available = true, onSelect, onBackToCurrent, onTracker, onOriginals, onModelInput, modelInputUrl, onLogin, onRefresh, authenticated }) {
+export function renderPlayerAudit(box, player, { available = true, onSelect, onBackToCurrent, onToggleV1, onTracker, onOriginals, onModelInput, modelInputUrl, onLogin, onRefresh, authenticated }) {
   if (!authenticated) {
     box.append(h("div", { class: "pad" }, para("登录后按期查阅每日交割卷宗、冻结牌面与 AI 牌手推理审计。", "muted"),
       h("button", { class: "btn secondary", type: "button", onclick: onLogin }, "登录")));
@@ -528,14 +545,20 @@ export function renderPlayerAudit(box, player, { available = true, onSelect, onB
       para("本服务实例尚未挂载 AI 牌手卷宗目录（需在服务端配置 ASTRA_AI_SHADOW_DOSSIER_ROOT 并同步 16:00Z / 08:00Z 牌局卷宗）；旧版「模型复核 / 提问单」已退役，不再以此占位。", "muted")));
     return;
   }
-  const cards = player.cards.some((c) => playerRef(c) === player.ref) || !player.detail
+  const allCards = player.cards.some((c) => playerRef(c) === player.ref) || !player.detail
     ? player.cards : [player.detail, ...player.cards];
+  const v1Cards = allCards.filter(isV1Hand);
+  const v2Cards = allCards.filter((c) => !isV1Hand(c));
+  const selectedIsV1 = Boolean(player.ref && v1Cards.some((c) => playerRef(c) === player.ref));
+  const showV1 = Boolean(player.showV1 || selectedIsV1);
+  const cards = showV1 ? allCards : v2Cards;
   const isHistorical = Boolean(player.currentRef && player.ref && player.ref !== player.currentRef);
   const isCurrentRound = Boolean(player.currentRef && player.ref === player.currentRef);
   if (cards.length) {
     const byExpiry = new Map();
     for (const c of cards) {
-      const key = isNum(c.expiry_ms) ? `${utcShort(c.expiry_ms)} 到期` : (c.dossier_id || "其他期次");
+      const expBase = isNum(c.expiry_ms) ? `${utcShort(c.expiry_ms)} 到期` : (c.dossier_id || "其他期次");
+      const key = isV1Hand(c) ? `[V1 历史] ${expBase}` : expBase;
       if (!byExpiry.has(key)) byExpiry.set(key, []);
       byExpiry.get(key).push(c);
     }
@@ -556,13 +579,26 @@ export function renderPlayerAudit(box, player, { available = true, onSelect, onB
     box.append(h("div", { class: "pad player-audit player-controls" },
       h("label", { class: "pa-select-label" }, h("span", { class: "muted small", text: "交割期次与手牌" }), menu),
       isHistorical ? h("span", { class: "chip warn", text: "正在查看历史期次" })
-        : (isCurrentRound ? h("span", { class: "chip ok", text: "当前正式期次" }) : null),
+        : (isCurrentRound ? h("span", { class: "chip ok", text: "当前正式期次" })
+          : (selectedIsV1 ? h("span", { class: "chip muted-chip", text: "V1 历史归档" }) : null)),
       isHistorical && typeof onBackToCurrent === "function"
         ? h("button", { class: "chip", type: "button", onclick: onBackToCurrent }, "回到本期")
+        : null,
+      v1Cards.length && typeof onToggleV1 === "function"
+        ? h("button", { class: "chip", type: "button", onclick: onToggleV1 },
+            showV1 ? "收起 V1 历史" : `查看 V1 历史 (${v1Cards.length})`)
         : null,
       cur?.sample ? h("span", { class: "chip", text: samples[cur.sample] || cur.sample }) : null,
       curModel ? h("span", { class: "chip", text: curModel }) : null,
       h("button", { class: "chip", type: "button", onclick: onRefresh }, "刷新卷宗")));
+  } else if (v1Cards.length) {
+    box.append(h("div", { class: "pad player-audit player-controls" },
+      h("span", { class: "muted small", text: `当前暂无 V2 正式局记录，等待下一自然发牌窗口（已隔离 ${v1Cards.length} 条 V1 历史卷宗，原始证据完整保留）。` }),
+      typeof onToggleV1 === "function"
+        ? h("button", { class: "chip", type: "button", onclick: onToggleV1 }, `查看 V1 历史 (${v1Cards.length})`)
+        : null,
+      h("button", { class: "chip", type: "button", onclick: onRefresh }, "刷新卷宗")));
+    return;
   }
   if (player.error || !player.detail) {
     const stub = cards.find((c) => playerRef(c) === player.ref);

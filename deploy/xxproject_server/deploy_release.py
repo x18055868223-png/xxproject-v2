@@ -1594,7 +1594,11 @@ def cmd_install(
                     prev_id = old_current_id
 
             link_mode = _switch_link(app_root / "current", target_dir)
-            _write_json_atomic(_pointers_path(app_root), {"current": release_id, "previous": prev_id})
+            deployed_at_ms = int(time.time() * 1000)
+            _write_json_atomic(
+                _pointers_path(app_root),
+                {"current": release_id, "previous": prev_id, "deployed_at_ms": deployed_at_ms, "action": "install"},
+            )
             frontend_link = _sync_workbench_frontend_link(prefix, app_root)
 
             created_envs = _install_env_examples(target_dir, prefix)
@@ -1625,7 +1629,7 @@ def cmd_install(
 
         receipt = {
             "action": "install",
-            "at_ms": int(time.time() * 1000),
+            "at_ms": deployed_at_ms,
             "deploy_lock": str(lock_path),
             "release_id": release_id,
             "previous_release_id": prev_id,
@@ -1725,7 +1729,11 @@ def cmd_rollback(
             if prev_after:
                 _switch_link(app_root / "previous", app_root / "releases" / prev_after)
             link_mode = _switch_link(app_root / "current", target_dir)
-            _write_json_atomic(_pointers_path(app_root), {"current": str(target_id), "previous": prev_after})
+            deployed_at_ms = int(time.time() * 1000)
+            _write_json_atomic(
+                _pointers_path(app_root),
+                {"current": str(target_id), "previous": prev_after, "deployed_at_ms": deployed_at_ms, "action": "rollback"},
+            )
             frontend_link = _sync_workbench_frontend_link(prefix, app_root)
             units, backed_up_dropins = _install_systemd_units(
                 target_dir,
@@ -1752,7 +1760,7 @@ def cmd_rollback(
 
         receipt = {
             "action": "rollback",
-            "at_ms": int(time.time() * 1000),
+            "at_ms": deployed_at_ms,
             "deploy_lock": str(lock_path),
             "rolled_back_from": cur_id,
             "release_id": str(target_id),

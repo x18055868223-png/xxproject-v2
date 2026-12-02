@@ -470,11 +470,14 @@ class UnderwritingLedger:
         self.path = Path(path)
         # (file identity, consumed offset, consumed line count, bytes before offset, state)
         self._cache: tuple[Any, int, int, bytes, dict[str, Any]] | None = None
+        # Lightweight review-only cache: keeps byte offsets for snapshots and full bodies ONLY for reviewed snapshots.
+        self._review_cache: tuple[Any, int, int, bytes, dict[str, tuple[int, int]], dict[str, dict[str, Any]]] | None = None
         self._cache_lock = threading.Lock()
 
     def drop_cache(self) -> None:
         with self._cache_lock:
             self._cache = None
+            self._review_cache = None
 
     def state(self) -> dict[str, Any]:
         """The replayed ledger. Append-only growth is replayed incrementally (only the new
@@ -529,6 +532,88 @@ class UnderwritingLedger:
                 tail = handle.read(offset - start)
             self._cache = (identity, offset, line_no, tail, state)
             return _advance_state(state, [unterminated]) if unterminated is not None else state
+
+    def review_index(self) -> dict[str, dict[str, Any]]:
+        """Return {snapshot_id: {'snapshot': ..., 'review': ...}} ONLY for reviewed snapshots.
+
+        Avoids pinning hundreds of MB of unreviewed historical snapshots in RAM while keeping
+        exact append-only incremental updates and on-demand line lookup when a review arrives.
+        """
+        with self._cache_lock:
+            try:
+                st = self.path.stat()
+            except FileNotFoundError:
+                self._review_cache = None
+                return {}
+            identity = (st.st_dev, st.st_ino)
+            cache = self._review_cache
+            with self.path.open("rb") as handle:
+                if (cache is not None and cache[0] == identity and st.st_size >= cache[1]
+                        and self._tail_matches(handle, cache[1], cache[3])):
+                    _id, offset, line_no, _tail, offsets, reviewed = cache
+                else:
+                    offset, line_no, offsets, reviewed = 0, 0, {}, {}
+                handle.seek(offset)
+                pending_reviews: list[dict[str, Any]] = []
+                while True:
+                    line_start = offset
+                    line = handle.readline()
+                    if not line:
+                        break
+                    if not line.endswith(b"\n"):
+                        break
+                    line_no += 1
+                    line_len = len(line)
+                    offset += line_len
+                    # Fast-path: extract event_type without keeping full unreviewed snapshot dicts.
+                    if b'"snapshot_recorded"' in line:
+                        try:
+                            row = json.loads(line.decode("utf-8-sig" if line_start == 0 else "utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(row, dict) and row.get("event_type") == SNAPSHOT_EVENT:
+                            snap = row.get("snapshot")
+                            sid = snap.get("snapshot_id") if isinstance(snap, dict) else None
+                            if isinstance(sid, str) and sid and sid not in offsets:
+                                offsets[sid] = (line_start, line_len)
+                    elif b'"review_attached"' in line:
+                        try:
+                            row = json.loads(line.decode("utf-8-sig" if line_start == 0 else "utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            continue
+                        if isinstance(row, dict) and row.get("event_type") == REVIEW_EVENT:
+                            pending_reviews.append(row)
+                for row in pending_reviews:
+                    sid = row.get("snapshot_id")
+                    if not isinstance(sid, str) or not sid:
+                        continue
+                    snap_obj = (reviewed.get(sid) or {}).get("snapshot")
+                    if snap_obj is None and sid in offsets:
+                        s_off, s_len = offsets[sid]
+                        handle.seek(s_off)
+                        raw_snap = handle.read(s_len)
+                        try:
+                            snap_row = json.loads(raw_snap.decode("utf-8-sig" if s_off == 0 else "utf-8"))
+                            if isinstance(snap_row, dict) and isinstance(snap_row.get("snapshot"), dict):
+                                snap_obj = snap_row["snapshot"]
+                        except (UnicodeDecodeError, json.JSONDecodeError):
+                            snap_obj = None
+                    reviewed[sid] = {
+                        "snapshot": snap_obj,
+                        "review": {
+                            "status": "attached",
+                            "reviewed_snapshot_id": sid,
+                            "review_hash": row.get("review_hash"),
+                            "review": deepcopy(row.get("review")),
+                            "recorded_ts_ms": row.get("recorded_ts_ms"),
+                            "event_id": row.get("event_id"),
+                        },
+                    }
+                start = max(0, offset - _TAIL_CHECK_BYTES)
+                handle.seek(start)
+                tail = handle.read(offset - start)
+            self._review_cache = (identity, offset, line_no, tail, offsets, reviewed)
+            return reviewed
 
     @staticmethod
     def _tail_matches(handle: Any, offset: int, tail: bytes) -> bool:

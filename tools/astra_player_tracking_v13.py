@@ -7596,10 +7596,19 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
                   else req['state'] if isinstance(req, dict) and req.get('state')
                   else 'LINK_UNVERIFIED' if tracking_read_error is not None
                   else None)
+    plan_obj = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
+    plan_id = plan_obj.get('plan_id') if isinstance(plan_obj.get('plan_id'), str) and plan_obj.get('plan_id').strip() else None
+    sched_ms = exp.get('scheduled_at_ms') if type(exp.get('scheduled_at_ms')) is int else None
+    era = (
+        'v2'
+        if (plan_id == 'daily_r16@5' or (sched_ms is not None and sched_ms >= 1796227200000))
+        else 'v1'
+    )
     initial_usage = _normalize_usage(((attempt or {}).get('configuration') or {}).get('usage'))
     result = dict(dossier_id=exp['dossier_id'], hand_id=hand.name, sample=exp['sample'], state=state,
                   expiry_ms=exp['expiry_ms'], frozen_at_ms=(frozen or {}).get('hand_frozen_at_ms'),
-                  scheduled_at_ms=exp['scheduled_at_ms'], side=(decision or {}).get('judgment', {}).get('side'),
+                  scheduled_at_ms=exp['scheduled_at_ms'], plan_id=plan_id, era=era,
+                  side=(decision or {}).get('judgment', {}).get('side'),
                   model=(decision or {}).get('model') or (attempts[-1].get('model') if attempts else None),
                   usage=initial_usage,
                   tracker_episode_id=tracker if tracker in (tracker_status or {}) else None,
@@ -7915,33 +7924,40 @@ def _unreadable_audit_card(folder, hand, exc):
 
 
 def _pick_current_scheduled(cards, now):
+    """Return the active (unexpired) due SCHEDULED formal hand, or None once all hands have expired."""
     due = [
         c for c in (cards or ())
         if isinstance(c, dict)
         and c.get('sample') == 'SCHEDULED'
         and type(c.get('scheduled_at_ms')) is int
         and c['scheduled_at_ms'] <= now
+        and type(c.get('expiry_ms')) is int
+        and now < c['expiry_ms']
     ]
     return max(due, key=lambda c: (c['scheduled_at_ms'], str(c.get('hand_id') or '')), default=None)
 
 
-def current_scheduled(root, now, *, exec_status_path=None):
-    """Read the latest due formal hand using the exact same round selection as audit_index."""
+def current_scheduled(root, now, active_ids=None, *, exec_status_path=None):
+    """Read the latest active (unexpired) due formal hand using the exact same round selection as audit_index."""
     folders = sorted((Path(root) / 'dossiers').glob('Deribit_BTC_*'), reverse=True)
     for folder in folders:
         candidates = []
         exp_ms = _dossier_expiry_ms(folder.name)
+        if type(exp_ms) is int and now >= exp_ms:
+            continue
         nominal_slot = (exp_ms - 18 * 60 * dossier.MINUTE) if type(exp_ms) is int else None
         for path in (folder / 'hands').glob('hand_*/expected.json'):
             hand = path.parent
             try:
                 exp = load(path)
+                hand_exp = exp.get('expiry_ms') if isinstance(exp, dict) else None
                 if (isinstance(exp, dict) and exp.get('sample') == 'SCHEDULED'
                         and exp.get('hand_id') == hand.name and exp.get('dossier_id') == folder.name
-                        and type(exp.get('scheduled_at_ms')) is int and exp['scheduled_at_ms'] <= now):
+                        and type(exp.get('scheduled_at_ms')) is int and exp['scheduled_at_ms'] <= now
+                        and type(hand_exp) is int and now < hand_exp):
                     candidates.append((exp['scheduled_at_ms'], hand.name, hand, None))
             except PermissionError as exc:
-                if type(nominal_slot) is int and nominal_slot <= now:
+                if type(nominal_slot) is int and nominal_slot <= now and (type(exp_ms) is not int or now < exp_ms):
                     candidates.append((nominal_slot, hand.name, hand, exc))
             except (OSError, ValueError, KeyError, TypeError, Blocked):
                 continue
@@ -7951,7 +7967,7 @@ def current_scheduled(root, now, *, exec_status_path=None):
             if read_exc is not None:
                 return _unreadable_audit_card(folder, hand, read_exc)
             try:
-                return audit_record(hand, now, None, exec_status_path=exec_status_path)
+                return audit_record(hand, now, active_ids, exec_status_path=exec_status_path)
             except (OSError, ValueError, KeyError, TypeError, Blocked) as exc:
                 return _unreadable_audit_card(folder, hand, exc)
     return None
@@ -7992,6 +8008,7 @@ def audit_index(root, now, active_ids, *, limit=200, exec_status_path=None):
     return {
         'hands': trimmed,
         'current_ref': f"{cur['dossier_id']}/{cur['hand_id']}" if cur else None,
+        'v2_cutoff_ms': 1796227200000,
     }
 
 

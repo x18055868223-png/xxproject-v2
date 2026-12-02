@@ -669,7 +669,25 @@ class NativeSignalRuntime:
             if method_norm.startswith("public/"):
                 effective_retries = 0
                 if is_live_http and self._deribit_ticker_interval_ms > 0:
-                    if self._last_ticker_mono is not None:
+                    if self.cooldown_file:
+                        deribit_cooldown.reserve_slot(
+                            self.cooldown_file,
+                            min_interval_s=self._deribit_ticker_interval_ms / 1000.0,
+                            sleep=lambda sec: self._sleep_interruptible(sec * 1000.0),
+                        )
+                        if self.stop_event.is_set():
+                            return core.add_schema(
+                                {"quality": core.QUALITY_ERROR, "data": None, "error": "shutdown_requested"},
+                                core.SCHEMA_HTTP_RESULT,
+                                self.config,
+                            )
+                        if _shared_or_local_cooldown_active(self._now_ms()):
+                            return core.add_schema(
+                                {"quality": core.QUALITY_ERROR, "data": None, "error": "deribit_429_cooldown_active"},
+                                core.SCHEMA_HTTP_RESULT,
+                                self.config,
+                            )
+                    elif self._last_ticker_mono is not None:
                         elapsed_ms = (time.monotonic() - self._last_ticker_mono) * 1000.0
                         wait_ms = self._deribit_ticker_interval_ms - elapsed_ms
                         if wait_ms > 0:

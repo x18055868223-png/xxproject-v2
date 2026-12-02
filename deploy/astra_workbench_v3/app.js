@@ -1,18 +1,18 @@
 // 中性回路承保决策工作台 — reading view renderer and the user actions
 // (observation review, lock, stop, re-reference). Everything else is display only.
 import { api, idempotencyKey } from "./api.js";
-import { h, s, clear, get, isNum, usd, btc, pct, ratioPct, compactUsd, ago, dur, clock } from "./format.js";
+import { h, s, clear, get, isNum, usd, btc, pct, ratioPct, compactUsd, ago, dur, clock, clockFull } from "./format.js";
 import { sideModel, mapModel, sourceHealth, reasonCn, hasReason, statusCn, applicability, codeCn, underwriting, productionReady,
   consumerCn, sourceStatusCn, deckRows } from "./model.js";
 import { renderMap, legend, ladderTable } from "./map.js";
 import { coreFactors, backgroundItems } from "./factors.js";
-import { lockList, lockDetail, LOCK_LIST_LIMIT, liveTrackingEpisodes, isLiveEpisodeActive, isLiveFilledEpisode } from "./locks.js";
+import { lockList, lockDetail, LOCK_LIST_LIMIT, liveTrackingEpisodes, isLiveEpisodeActive, isLiveFilledEpisode, isV1SettledEpisode } from "./locks.js";
 import { eventBand } from "./events.js";
 import { sessionStrip, warningBlock, timeLamp } from "./session.js";
 import { renderDecision as renderDecisionView, gateStepId } from "./decision.js";
 import { auSummary, inquiryAudit, contractKey, toSummary } from "./inquiry.js";
 import { startupSession, initialView, loadCurrent, setSession, setUnauthorizedHandler } from "./current-hand.js";
-import { playerRef, renderPlayerAudit, selectDefaultPlayerRef } from "./player-audit.js";
+import { isV1Hand, playerRef, renderPlayerAudit, selectDefaultPlayerRef } from "./player-audit.js";
 import { humanize, evidenceName, fieldName, termName, SOURCE_CN, COMPONENT_CN } from "./glossary.js";
 import { renderExecution, execStripModel, execNeedsFastPoll, pickExecFixture } from "./execution.js";
 
@@ -42,13 +42,13 @@ const needsLogin = () => SESSION_GATED && !state.session.authenticated;
 const state = {
   view: null, sides: {}, focus: "put", auditRef: null, auditPoint: null,
   session: { authenticated: false },
-  lock: { id: null, details: {}, series: {}, seriesErrors: {}, loading: null, errors: {}, confirm: null, seq: 0, autoOpened: false },
+  lock: { id: null, details: {}, series: {}, seriesErrors: {}, loading: null, errors: {}, confirm: null, seq: 0, autoOpened: false, showV1: false },
   audit: null, auditAt: 0,
   // Decision Path: the session on screen (a frozen policy being verified)
   dp: { session: null, busy: null, error: null, confirm: null },
   // question sheets (docs/opus/14): responses by contract, the audit tab, a contract pinned from the audit step
   iq: { cache: {}, last: {}, mode: "player", pin: null, file: {}, q: null, ref: null, reveal: new Set() },
-  player: { cards: [], ref: null, currentRef: null, manualRef: null, detail: null, originals: null, modelInputs: new Map(), modelInputsPending: new Map(), expanded: new Set(), seq: 0, indexSeq: 0, indexInFlight: 0, version: 0 },
+  player: { cards: [], ref: null, currentRef: null, manualRef: null, detail: null, originals: null, modelInputs: new Map(), modelInputsPending: new Map(), expanded: new Set(), seq: 0, indexSeq: 0, indexInFlight: 0, version: 0, showV1: false },
   exec: { status: null, error: null, loading: false, timer: null, seq: 0, fetchedAt: null,
     fixtureKey: EXEC_FIXTURE_KEY, fixtureKeys: [], fixtureLabels: {}, fixtureAll: null },
   pending: null, error: null, loadedAt: null, busy: false,
@@ -1023,6 +1023,23 @@ function renderAuditMain() {
         P.manualRef = null;
         if (P.currentRef) showPlayerHand(P.currentRef, false, false);
       },
+      onToggleV1: () => {
+        P.showV1 = !P.showV1;
+        if (P.showV1 && !P.ref && P.cards.length) {
+          showPlayerHand(playerRef(P.cards[0]), false, true);
+          return;
+        }
+        if (!P.showV1 && P.ref) {
+          const curCard = P.cards.find((c) => playerRef(c) === P.ref);
+          if (curCard && isV1Hand(curCard)) {
+            P.manualRef = null;
+            P.ref = P.currentRef || null;
+            P.detail = null;
+          }
+        }
+        P.version++;
+        renderAudit();
+      },
       onLogin: () => openLogin(""), onTracker: openTracker, onOriginals: showPlayerOriginals,
       onModelInput: fetchPlayerModelInput, modelInputUrl: api.playerModelInputUrl,
       onRefresh: () => { loadCurrent(); loadPlayerIndex(true); } });
@@ -1510,9 +1527,18 @@ function renderLocks() {
   const coldCount = nativeEps.filter((e) => isNum(e?.cold_archived_at_ms)).length;
   const hotCount = nativeEps.length - coldCount;
   const capHint = coldCount > 0 ? `（本地追踪存储：热态 ${hotCount} 条 / 冷归档 ${coldCount} 条）` : "";
-  sum.textContent = list.length
-    ? `${active} 条实盘进行中，共 ${list.length} 条（仅展示主网实盘已成交局，默认显示最近 ${LOCK_LIST_LIMIT} 条）。点击一行展开实盘账本与过程对照。${capHint}`
-    : `仅展示主网实盘已成交局；历史纯影子与零成交未入场牌局不列入本列表。${capHint}`;
+  const v1List = list.filter(isV1SettledEpisode);
+  const v2List = list.filter((e) => !isV1SettledEpisode(e));
+  const L = state.lock;
+  const selectedIsV1 = Boolean(L.id && v1List.some((e) => e.episode_id === L.id));
+  const showV1 = Boolean(L.showV1 || selectedIsV1);
+  const shownList = showV1 ? list : v2List;
+  const v1Note = v1List.length && !showV1
+    ? `；已归档 ${v1List.length} 笔 V1 历史实盘（累计损益与资本授权保留在上方账本）`
+    : "";
+  sum.textContent = shownList.length
+    ? `${active} 条实盘进行中，共 ${shownList.length} 条（仅展示主网实盘已成交局，默认显示最近 ${LOCK_LIST_LIMIT} 条${v1Note}）。点击一行展开实盘账本与过程对照。${capHint}`
+    : `仅展示 V2 主网实盘已成交局；历史纯影子、零成交未入场牌局不列入本列表${v1Note}。${capHint}`;
   if (state.lock.linkMissing) {
     const excluded = state.lock.linkExcluded;
     const shadow = excluded && typeof excluded === "object" ? excluded.ai_shadow : null;
@@ -1531,9 +1557,26 @@ function renderLocks() {
       box.append(h("button", { class: "chip", type: "button", onclick: () => openTracker(state.lock.id) }, "重新检查列表"));
     }
   }
-  if (!list.length) { box.append(h("p", { class: "empty pad", text: "暂无实盘记录" })); return; }
-  const L = state.lock;
-  box.append(h("div", { class: "pad" }, lockList(list, {
+  const v1ToggleBtn = v1List.length
+    ? h("button", {
+        class: "chip",
+        type: "button",
+        onclick: () => {
+          L.showV1 = !showV1;
+          if (!L.showV1 && selectedIsV1) L.id = null;
+          renderLocks();
+        },
+      }, showV1 ? "收起 V1 历史实盘" : `查看 V1 历史实盘 (${v1List.length})`)
+    : null;
+  if (!shownList.length) {
+    box.append(h("div", { class: "pad", style: "display:flex;align-items:center;gap:10px;flex-wrap:wrap" },
+      h("span", { class: "empty", text: v1List.length ? "当前暂无 V2 实盘记录" : "暂无实盘记录" }),
+      v1ToggleBtn));
+    return;
+  }
+  box.append(h("div", { class: "pad" },
+    v1ToggleBtn ? h("div", { style: "margin-bottom:8px;display:flex;justify-content:flex-end" }, v1ToggleBtn) : null,
+    lockList(shownList, {
     selected: L.id,
     showAll: !!L.showAll,
     onToggleAll: () => { L.showAll = !L.showAll; renderLocks(); },
@@ -1840,15 +1883,33 @@ function missedSlot(sr) {
   return null;
 }
 
+function runtimeReleaseBadge(rr) {
+  if (!rr || typeof rr !== "object") return null;
+  const parts = [rr.version || rr.release_tag, rr.short_sha].filter(Boolean);
+  if (!parts.length) return null;
+  if (isNum(rr.deployed_at_ms)) parts.push(`部署于 ${clockFull(rr.deployed_at_ms)}`);
+  return parts.join(" · ");
+}
+
 /** Observed runtime first; the hand-kept release manifest second, with conflicts called out. */
 function versionsView(v) {
   const box = h("div");
   const rel = v.release_identity || {};
+  const rr = v.runtime_release || null;
   const comps = rel.components || [];
   const observed = get(v, "market_context.strategy_version");
   const manifestFmz = comps.find((c) => c.component === "fmz_producer")?.candidate_version;
   box.append(h("h4", { text: "版本身份" }));
   const dl = h("dl", { class: "meta-grid" });
+  if (rr && (rr.version || rr.release_tag || rr.short_sha)) {
+    dl.append(h("dt", { text: "运行版本" }), h("dd", {
+      title: [rr.release_tag, rr.release_id].filter(Boolean).join(" / "),
+      text: [rr.version || rr.release_tag, rr.short_sha].filter(Boolean).join(" · "),
+    }));
+    dl.append(h("dt", { text: "部署时间" }), h("dd", {
+      text: isNum(rr.deployed_at_ms) ? `${clockFull(rr.deployed_at_ms)}（Asia/Shanghai）` : "未记录部署时间（本地或未切换指针）",
+    }));
+  }
   dl.append(h("dt", { text: "FMZ 运行中" }), h("dd", { text: observed || "未知" }));
   dl.append(h("dt", { text: "读视图" }), h("dd", { title: `${v.schema || "—"} / ${v.display_projection || "—"}`,
     text: v.display_projection === "workbench_page" ? "工作台页面投影（精简读视图）" : "工作台完整读视图" }));
@@ -1871,9 +1932,17 @@ function versionsView(v) {
 
 function renderFoot() {
   const v = state.view || {};
-  clear($("foot")).append(
+  const badge = runtimeReleaseBadge(v.runtime_release);
+  const rr = v.runtime_release || {};
+  clear($("foot")).append(...[
     h("span", { text: `更新 ${clock(v.updated_at_ms)}，读取 ${clock(state.loadedAt)}` }),
-    h("span", { text: "本页不下单，不给交易许可；模型解释只针对冻结证据。" }));
+    badge ? h("span", {
+      class: "muted",
+      title: [rr.release_tag, rr.release_id, rr.source_commit].filter(Boolean).join(" · "),
+      text: badge,
+    }) : null,
+    h("span", { text: "本页不下单，不给交易许可；模型解释只针对冻结证据。" }),
+  ].filter(Boolean));
 }
 
 // ── session ──────────────────────────────────────

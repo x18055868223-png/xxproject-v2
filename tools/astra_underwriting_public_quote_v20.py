@@ -89,6 +89,8 @@ def _read_book_pair(fetch, now, names, allow_partial: bool):
                 break
             except Exception as exc:
                 failures.append(exc)
+                if getattr(exc, "is_rate_limit", False) or getattr(exc, "code", None) in {429, "DERIBIT_HTTP_429"} or "429" in str(exc):
+                    break
         if failures:
             if not allow_partial:
                 raise failures[-1]

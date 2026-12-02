@@ -9,14 +9,22 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None  # Windows fallback uses in-process lock
 
 ENV_KEY = "ASTRA_DERIBIT_COOLDOWN_FILE"
 READONLY_ENV_KEY = "ASTRA_DERIBIT_COOLDOWN_READONLY_FILES"
 SCHEMA = "astra_deribit_cooldown@1.0.0"
 MAX_COOLDOWN_MS = 300_000
+_LOCAL_SLOT_LOCK = threading.Lock()
+_LOCAL_SLOT_STATE: dict[str, tuple[int, int, int]] = {}
 
 
 def _now_ms(now_ms: int | None) -> int:
@@ -151,3 +159,105 @@ def record_cooldown(
                 pass
         return None
     return {**payload, "remaining_ms": effective_until - now}
+
+
+def _parse_pacer_state(raw: str) -> tuple[int, int, int]:
+    parts = [p for p in raw.strip().split() if p.isdigit()]
+    if len(parts) >= 3:
+        return int(parts[0]), int(parts[1]), int(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]), int(parts[1]), 0
+    if len(parts) == 1:
+        return int(parts[0]), 0, 0
+    return 0, 0, 0
+
+
+def reserve_slot(
+    path: str | Path | None = None,
+    *,
+    min_interval_s: float = 1.05,
+    max_wait_s: float = 15.0,
+    priority: str = "background",
+    yield_bg_ms: int = 2_000,
+    now_ms: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> float:
+    """Reserve a cross-process Deribit public-API pacing slot next to the cooldown file.
+
+    Two lanes prevent background loops (signal_producer 32-ticker sweep, research_archive,
+    background discovery/expiry_gamma) from queueing formal deal/quote/lock requests:
+    - ``priority="foreground"``: NEVER waits behind ``bg_next_ms``; enforces only a tiny
+      foreground spacing (``min_interval_s``) and advances ``fg_until_ms`` so background
+      callers yield cleanly for ``yield_bg_ms``.
+    - ``priority="background"``: paces background requests across processes by
+      ``min_interval_s`` and yields whenever ``fg_until_ms > now``.
+
+    Returns seconds waited (0.0 when disabled or uncontended). Fails open on OSError
+    so isolated tests and restricted sandboxes are never blocked.
+    """
+    is_fg = str(priority or "background").lower() in {"foreground", "high", "formal", "quote"}
+    interval_ms = int(round(max(0.0, float(min_interval_s)) * 1000.0))
+    yield_ms = max(0, int(yield_bg_ms))
+    target = resolve_path(path)
+    if target is None or (not is_fg and interval_ms <= 0):
+        return 0.0
+    slot_path = target.with_name(f".{target.name}.pacer")
+    cap_ms = int(round(max(1.0, float(max_wait_s)) * 1000.0))
+    wait_ms = 0
+
+    def _compute(bg_next: int, fg_until: int, fg_next: int, now: int) -> tuple[int, int, int, int]:
+        # Guard against stale future timestamps from clock jumps or runaway queues.
+        if bg_next > now + cap_ms + interval_ms:
+            bg_next = now
+        if fg_until > now + max(cap_ms, yield_ms + 5_000):
+            fg_until = now
+        if fg_next > now + cap_ms + interval_ms:
+            fg_next = now
+        if is_fg:
+            granted = max(now, fg_next) if interval_ms > 0 else now
+            w = max(0, granted - now)
+            new_fg_next = granted + interval_ms if interval_ms > 0 else fg_next
+            new_fg_until = max(fg_until, granted + yield_ms)
+            new_bg_next = max(bg_next, new_fg_until)
+            return w, new_bg_next, new_fg_until, new_fg_next
+        granted = max(now, bg_next, fg_until)
+        w = max(0, granted - now)
+        new_bg_next = min(granted + interval_ms, now + cap_ms + interval_ms)
+        return w, new_bg_next, fg_until, fg_next
+
+    if _fcntl is not None:
+        try:
+            slot_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(slot_path), os.O_CREAT | os.O_RDWR, 0o664)
+            try:
+                try:
+                    os.chmod(slot_path, 0o664)
+                except OSError:
+                    pass
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    raw = os.pread(fd, 128, 0).decode("utf-8", errors="ignore")
+                    bg_next, fg_until, fg_next = _parse_pacer_state(raw)
+                    now = _now_ms(now_ms)
+                    wait_ms, new_bg, new_fg_until, new_fg_next = _compute(bg_next, fg_until, fg_next, now)
+                    os.ftruncate(fd, 0)
+                    os.pwrite(fd, f"{new_bg} {new_fg_until} {new_fg_next}\n".encode("ascii"), 0)
+                finally:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        except OSError:
+            return 0.0
+    else:
+        key = str(slot_path)
+        with _LOCAL_SLOT_LOCK:
+            now = _now_ms(now_ms)
+            bg_next, fg_until, fg_next = _LOCAL_SLOT_STATE.get(key, (0, 0, 0))
+            wait_ms, new_bg, new_fg_until, new_fg_next = _compute(bg_next, fg_until, fg_next, now)
+            _LOCAL_SLOT_STATE[key] = (new_bg, new_fg_until, new_fg_next)
+    if wait_ms > 0:
+        wait_s = min(wait_ms / 1000.0, max(0.0, float(max_wait_s)))
+        if wait_s > 0:
+            sleep(wait_s)
+        return wait_s
+    return 0.0

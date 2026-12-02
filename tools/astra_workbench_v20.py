@@ -1940,6 +1940,11 @@ class AstraWorkbench:
         self._exec_settled_ledger_cache: tuple[Any, dict[str, Any]] | None = None
         self._exec_rejects_cache: tuple[Any, dict[str, dict[str, Any]]] | None = None
         self._exec_status_raw_cache: tuple[Any, dict[str, Any]] | None = None
+        self._ai_mgmt_cache_lock = threading.Lock()
+        self._ai_mgmt_cache: dict[tuple[str, str, str], tuple[Any, dict[str, Any] | None]] = {}
+        self._locked_list_cache_lock = threading.Lock()
+        self._locked_list_cache: tuple[Any, dict[str, Any]] | None = None
+        self._last_gate_persisted: tuple[Any, Any, Any, int] | None = None
         self.data_engine = data_engine.DataEngine(config.state_dir / "data_engine")
         self.budget = (signal_llm_review.DailyHttpBudget(
             config.usage_ledger_path, limit=config.daily_http_limit)
@@ -1964,6 +1969,7 @@ class AstraWorkbench:
         self._deribit_pacer = discovery.DeribitPacer(
             min_interval_s=1.05, priority_min_interval_s=0.08, max_per_second=2, burst_capacity=2.0
         )
+        self._deribit_priority_local = threading.local()
         self._discovery_round_seq = 0
         self._delta_mem_cache: dict[str, dict[str, Any]] = {}
         self._shadow_quote_slots: dict[str, dict[str, Any]] = {}
@@ -2126,6 +2132,12 @@ class AstraWorkbench:
                 # Charge the wire request on order_book.v1 and avoid slow per-leg
                 # DataEngine JSON rewrites; _with_public_greeks handles pacing/retry.
                 self.data_engine.reserve_request("deribit.btc.option.order_book.v1", now_ms=self.clock_ms(), count=1)
+                if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
+                    prio = getattr(self._deribit_priority_local, "mode", "background")
+                    deribit_cooldown.reserve_slot(
+                        min_interval_s=0.08 if prio == "foreground" else 1.05,
+                        priority=prio,
+                    )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
                 except discovery.DeribitPublicError as exc:
@@ -2161,9 +2173,26 @@ class AstraWorkbench:
             last_inner_exc: dict[str, Exception | None] = {"exc": None}
 
             def acquire():
+                if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
+                    shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=self.clock_ms())
+                    if shared_cd_ms > 0:
+                        exc_cd = discovery.DeribitPublicError("DERIBIT_HTTP_429", f"deribit shared cooldown active ({shared_cd_ms}ms)", status=429, retry_after_ms=shared_cd_ms)
+                        last_inner_exc["exc"] = exc_cd
+                        last_transport_error["exc"] = exc_cd
+                        raise exc_cd
+                    prio = getattr(self._deribit_priority_local, "mode", "background")
+                    deribit_cooldown.reserve_slot(
+                        min_interval_s=0.08 if prio == "foreground" else 1.05,
+                        priority=prio,
+                    )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
                 except discovery.DeribitPublicError as exc:
+                    if exc.is_rate_limit:
+                        now_cd = self.clock_ms()
+                        wait_ms = exc.retry_after_ms if isinstance(exc.retry_after_ms, int) and exc.retry_after_ms > 0 else 10_000
+                        self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + wait_ms, reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_discovery", reason="DERIBIT_HTTP_429", now_ms=now_cd)
                     last_inner_exc["exc"] = exc
                     last_transport_error["exc"] = exc
                     raise
@@ -2462,6 +2491,11 @@ class AstraWorkbench:
                 if budget_error is not None:
                     raise budget_error
                 if quote_pacing:
+                    deribit_cooldown.reserve_slot(
+                        min_interval_s=0.0,
+                        priority="foreground",
+                        yield_bg_ms=2_500,
+                    )
                     mono_now = self._deribit_pacer._monotonic()
                     if pair_credits[0] <= 0:
                         ok, why = self._deribit_pacer.acquire(
@@ -2483,11 +2517,13 @@ class AstraWorkbench:
                 except discovery.urllib.error.HTTPError as exc:
                     if exc.code == 429:
                         pair_credits[0] = 0
-                        self._deribit_pacer.record_rate_limit(discovery._parse_retry_after_ms(getattr(exc, "headers", None)))
+                        ra = discovery._parse_retry_after_ms(getattr(exc, "headers", None))
+                        self._deribit_pacer.record_rate_limit(ra)
                         now_cd = self.clock_ms()
-                        self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 10_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        wait_ms = ra if isinstance(ra, int) and ra > 0 else 10_000
+                        self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + wait_ms, reason="DERIBIT_HTTP_429", now_ms=now_cd)
                         deribit_cooldown.record_cooldown(
-                            cooldown_until_ms=now_cd + 10_000,
+                            cooldown_until_ms=now_cd + wait_ms,
                             source="astra_workbench_quote",
                             reason="DERIBIT_HTTP_429",
                             now_ms=now_cd,
@@ -2511,9 +2547,27 @@ class AstraWorkbench:
             scope = {"instrument_name": params["instrument_name"], "depth": params.get("depth"),
                      "permission": "public_read_only"}
             def loader():
+                if quote_pacing:
+                    deribit_cooldown.reserve_slot(
+                        min_interval_s=0.08,
+                        priority="foreground",
+                        yield_bg_ms=2_000,
+                    )
                 try:
                     values = public_quote.public_transport(path, params)
-                except Exception:
+                except discovery.urllib.error.HTTPError as exc:
+                    if exc.code == 429:
+                        now_cd = self.clock_ms()
+                        self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        raise
+                    values = public_quote.public_transport(path, params)
+                except Exception as exc:
+                    if getattr(exc, "is_rate_limit", False) or getattr(exc, "code", None) in {429, "DERIBIT_HTTP_429"} or "429" in str(exc):
+                        now_cd = self.clock_ms()
+                        self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        raise
                     # One retry for a transient network error, inside the loader: once the
                     # engine records the failure, its backoff refuses an immediate re-fetch.
                     values = public_quote.public_transport(path, params)
@@ -3013,6 +3067,16 @@ class AstraWorkbench:
     def _record_space_gate_transition(self, gate: Mapping[str, Any], now_ms: int) -> None:
         anchor = gate.get("anchor") if isinstance(gate.get("anchor"), Mapping) else None
         anchor_state = None if anchor is None else (ANCHOR_EFFECTIVE if anchor.get("ok") is True else ANCHOR_INEFFECTIVE)
+        prev_sig = self._last_gate_persisted
+        if (prev_sig is not None
+                and prev_sig[0] == gate.get("state")
+                and prev_sig[1] == gate.get("gate_hash")
+                and prev_sig[2] == anchor_state
+                and 0 <= now_ms - prev_sig[3] < 300_000):
+            # Avoid rewriting+fsyncing workbench_state.json every 15s when gate & anchor are unchanged.
+            cur_state = self._read_state_cached()
+            if not (cur_state.get("email") or {}).get("pending_transition"):
+                return
 
         def update(state: dict[str, Any]) -> None:
             sg = state.setdefault("space_gate", {})
@@ -3041,6 +3105,7 @@ class AstraWorkbench:
             self._attempt_state_email(state, now_ms)
 
         self._locked_state_update(update)
+        self._last_gate_persisted = (gate.get("state"), gate.get("gate_hash"), anchor_state, now_ms)
 
     def _review_gate(self, snapshot: Mapping[str, Any] | None, gate: Mapping[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
@@ -3137,9 +3202,8 @@ class AstraWorkbench:
                     btc_map_projection,
                     snapshot,
                 )
-            ledger_state = self._ledger_state()
-            prior = ledger_state["snapshots"].get(snapshot["snapshot_id"])
-            annex = (store.build_card_annex(ledger_state, snapshot["snapshot_id"])
+            prior = self._ledger_review_index().get(snapshot["snapshot_id"])
+            annex = ({"review_annex": deepcopy(prior.get("review")) or {"status": "not_attached"}}
                      if prior else {"review_annex": {"status": "not_attached"}})
             review_gate = self._review_gate(snapshot, candidate_gate)
             if source_gaps:
@@ -3448,6 +3512,7 @@ class AstraWorkbench:
         pending_payloads = self._wpem_pending_payloads if pending is None else pending
         if not isinstance(view.get("release_identity"), Mapping):
             view["release_identity"] = release_core.release_identity()
+        view["runtime_release"] = release_core.runtime_release_info()
         if not self.config.wpem_enabled:
             return
         for item in view.get("candidates") or []:
@@ -4789,7 +4854,87 @@ class AstraWorkbench:
                               else "profit" if usd_value > 0 else "loss")
         return out
 
+    @staticmethod
+    def _stat_sig(path: Path | None) -> tuple[Any, ...]:
+        if path is None:
+            return ()
+        try:
+            st = path.stat()
+            return (str(path), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return (str(path), None)
+
+    def _ai_dossier_sig(self, root: Path, dossier_id: Any, hand_id: Any, dossier_episode_id: Any) -> tuple[Any, ...]:
+        if not (isinstance(dossier_id, str) and isinstance(hand_id, str) and isinstance(dossier_episode_id, str)):
+            return ()
+        d_dir = root / "dossiers" / dossier_id
+        ep_dir = d_dir / "episodes" / dossier_episode_id
+        ev_dir = ep_dir / "events"
+        rev_dir = ep_dir / "reviews"
+        h_track = d_dir / "hands" / hand_id / "tracking"
+        ev_count = 0
+        rev_count = 0
+        try:
+            if ev_dir.is_dir():
+                ev_count = sum(1 for _ in ev_dir.iterdir())
+        except OSError:
+            pass
+        try:
+            if rev_dir.is_dir():
+                rev_count = sum(1 for _ in rev_dir.iterdir())
+        except OSError:
+            pass
+        return (
+            self._stat_sig(ep_dir),
+            self._stat_sig(ev_dir),
+            ev_count,
+            self._stat_sig(rev_dir),
+            rev_count,
+            self._stat_sig(ep_dir / "trigger_state.json"),
+            self._stat_sig(h_track / "live_settlement.json"),
+            self._stat_sig(h_track / "terminal.json"),
+            self._stat_sig(h_track / "trajectory_archive.json"),
+        )
+
+    @staticmethod
+    def _episode_era(episode: Mapping[str, Any]) -> str:
+        if episode.get("status") == "active":
+            return "v2"
+        le = episode.get("live_execution")
+        if isinstance(le, Mapping) and le.get("cashflow_settled") is not True:
+            return "v2"
+        ai_sh = episode.get("ai_shadow")
+        if isinstance(ai_sh, Mapping):
+            if ai_sh.get("plan_id") == "daily_r16@5":
+                return "v2"
+            sched = ai_sh.get("scheduled_at_ms")
+            if isinstance(sched, int) and not isinstance(sched, bool) and sched >= 1796227200000:
+                return "v2"
+        created = episode.get("created_at_ms")
+        if isinstance(created, int) and not isinstance(created, bool) and created >= 1796227200000:
+            return "v2"
+        return "v1"
+
     def locked_candidate_list(self) -> dict[str, Any]:
+        status_path = self.config.exec_status_path
+        list_sig = (
+            self._stat_sig(self.locked_candidates.index_path),
+            self._stat_sig(self.config.state_dir / "locked_settlements.json"),
+            self._stat_sig(self.config.state_dir / "decision_path" / "episode_links.json"),
+            self._stat_sig(status_path),
+            self._stat_sig(status_path.parent / "settled_ledger.json") if status_path is not None else (),
+            self._locked_refresh_error,
+        )
+        with self._locked_list_cache_lock:
+            cached = self._locked_list_cache
+        if cached is not None and cached[0] == list_sig:
+            # Verify no AI-shadow dossier directory changed before returning the cached list.
+            d_root = self.config.shadow_dossier_root
+            cached_payload, cached_dossier_sigs = cached[1]
+            if d_root is None or all(
+                self._ai_dossier_sig(d_root, *k) == v for k, v in cached_dossier_sigs.items()
+            ):
+                return deepcopy(cached_payload)
         try:
             episodes = self.locked_candidates.list()
             error = self._locked_refresh_error
@@ -4808,11 +4953,18 @@ class AstraWorkbench:
         except Exception:
             exec_status, by_hand_id, mainnet_filled = {}, {}, []
 
+        dossier_sigs: dict[tuple[str, str, str], tuple[Any, ...]] = {}
+        d_root = self.config.shadow_dossier_root
         matched_exec_ids: set[str] = set()
         for episode in episodes:
             if isinstance(episode, dict):
                 if episode.get("ai_shadow"):
                     episode["ai_shadow"].pop("counter_excerpt", None)
+                    sh = episode["ai_shadow"]
+                    if d_root is not None and isinstance(sh, Mapping):
+                        k = (sh.get("dossier_id"), sh.get("hand_id"), sh.get("dossier_episode_id"))
+                        if all(isinstance(x, str) and x for x in k):
+                            dossier_sigs[k] = self._ai_dossier_sig(d_root, *k)
                     episode["ai_dossier_management"] = self._ai_dossier_management(episode, detail=False)
                 live_summary = self._match_live_for_episode(episode, by_hand_id)
                 if live_summary is not None:
@@ -4829,6 +4981,7 @@ class AstraWorkbench:
                     except Exception:
                         episode["outcome"] = {"verdict": None, "basis": None}
                 episode["verification_id"] = verified.get(episode.get("episode_id"))
+                episode["era"] = self._episode_era(episode)
 
         for summary in mainnet_filled:
             eid = str(summary.get("exec_episode_id") or "")
@@ -4838,26 +4991,44 @@ class AstraWorkbench:
             stub_shadow = ({"ai_shadow": {"dossier_id": summary.get("dossier_id"), "hand_id": summary.get("hand_id")}}
                            if summary.get("dossier_id") and summary.get("hand_id") else None)
             ai_mgmt = self._ai_dossier_management(stub_shadow, detail=False) if stub_shadow else None
-            episodes.append(self._synthesize_exec_episode(summary, outcome, ai_mgmt=ai_mgmt))
+            synth = self._synthesize_exec_episode(summary, outcome, ai_mgmt=ai_mgmt)
+            synth["era"] = self._episode_era(synth)
+            episodes.append(synth)
 
-        return {"schema": "locked_candidate_list@1.0.0", "episodes": episodes,
-                "error": error, "sample_interval_ms": self.config.locked_sample_interval_ms,
-                "max_active": self.config.locked_max_active, "max_samples": self.config.locked_max_samples,
-                "max_bytes": self.config.locked_max_bytes, "llm_call_count": 0}
+        payload = {"schema": "locked_candidate_list@1.0.0", "episodes": episodes,
+                   "error": error, "sample_interval_ms": self.config.locked_sample_interval_ms,
+                   "max_active": self.config.locked_max_active, "max_samples": self.config.locked_max_samples,
+                   "max_bytes": self.config.locked_max_bytes, "llm_call_count": 0}
+        with self._locked_list_cache_lock:
+            self._locked_list_cache = (list_sig, (deepcopy(payload), dossier_sigs))
+        return payload
 
     def _ai_dossier_management(self, episode: Mapping[str, Any] | None, *, detail: bool = False) -> dict[str, Any] | None:
         root = self.config.shadow_dossier_root
         shadow = episode.get("ai_shadow") if isinstance(episode, Mapping) else None
         if root is None or not isinstance(shadow, Mapping):
             return None
+        d_id, h_id, ep_id = shadow.get("dossier_id"), shadow.get("hand_id"), shadow.get("dossier_episode_id")
+        cache_key = (d_id, h_id, ep_id) if (not detail and all(isinstance(x, str) and x for x in (d_id, h_id, ep_id))) else None
+        sig = self._ai_dossier_sig(root, d_id, h_id, ep_id) if cache_key is not None else None
+        if cache_key is not None:
+            with self._ai_mgmt_cache_lock:
+                hit = self._ai_mgmt_cache.get(cache_key)
+                if hit is not None and hit[0] == sig:
+                    return deepcopy(hit[1]) if hit[1] is not None else None
         try:
             reader = getattr(player_tracking, "episode_management_summary", None)
             if reader is None:
                 return None
-            return reader(root, shadow.get("dossier_id"), shadow.get("hand_id"),
-                          shadow.get("dossier_episode_id"), include_reply=detail)
+            result = reader(root, d_id, h_id, ep_id, include_reply=detail)
         except Exception:
             return None
+        if cache_key is not None:
+            with self._ai_mgmt_cache_lock:
+                if len(self._ai_mgmt_cache) > 128:
+                    self._ai_mgmt_cache.clear()
+                self._ai_mgmt_cache[cache_key] = (sig, deepcopy(result) if result is not None else None)
+        return result
 
     def locked_candidate_detail(self, episode_id: str, *, include_raw: bool = True,
                                 baseline_point_id: str | None = None,
@@ -5367,14 +5538,19 @@ class AstraWorkbench:
 
         # Only selected files are stat'ed; unchanged immutable points need not be
         # decompressed, replayed and projected for each reader/tab.
-        paths = [self.locked_candidates.index_path, self.config.state_path]
-        signature = []
+        paths = [self.locked_candidates.index_path]
+        signature: list[Any] = []
         for path in paths:
             try:
                 stat = path.stat()
                 signature.append((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
             except FileNotFoundError:
                 signature.append((str(path), None))
+        try:
+            hr = (self._read_state_cached().get("hold_review") or {}).get(episode_id)
+            signature.append(hr.get("updated_at_ms") if isinstance(hr, Mapping) else None)
+        except Exception:
+            signature.append(None)
         try:
             signature += [self.locked_candidates.point_read_signature(episode[key])
                           for key in ("t0_baseline_point_id", "latest_point_id")]
@@ -5978,27 +6154,32 @@ class AstraWorkbench:
                     state["readiness_status"] not in {"SOURCE_READY", "MARKET_SINGLE_SIDE_ONLY", "MARKET_NO_ELIGIBLE_CANDIDATES"}
                     and state["deribit_cooldown_remaining_ms"] == 0
                 ):
-                    if self.config.expiry_gamma_enabled:
-                        l3_ch = state["channels"]["l3_expiry_gamma"]
-                        l3_age = l3_ch.get("age_ms")
-                        force_eg = bool(
-                            not l3_ch["ok"]
-                            or (effective_profile == "p0_strict@1" and not state["channels"]["l4_realized_vol"]["ok"])
-                            or (isinstance(l3_age, int) and l3_age > 240_000)
-                        )
-                        try:
-                            self.refresh_expiry_gamma(now_ms=self.clock_ms(), force=force_eg)
-                        except Exception:
-                            pass
-                        refreshed = True
-                        state = _evaluate(self.clock_ms())
-                    if (
-                        state["readiness_status"] not in {"SOURCE_READY", "MARKET_SINGLE_SIDE_ONLY", "MARKET_NO_ELIGIBLE_CANDIDATES"}
-                        and state["deribit_cooldown_remaining_ms"] == 0
-                    ):
-                        self.refresh(now_ms=self.clock_ms(), record_daily=False)
-                        refreshed = True
-                        state = _evaluate(self.clock_ms())
+                    prev_prio = getattr(self._deribit_priority_local, "mode", "background")
+                    self._deribit_priority_local.mode = "foreground"
+                    try:
+                        if self.config.expiry_gamma_enabled:
+                            l3_ch = state["channels"]["l3_expiry_gamma"]
+                            l3_age = l3_ch.get("age_ms")
+                            force_eg = bool(
+                                not l3_ch["ok"]
+                                or (effective_profile == "p0_strict@1" and not state["channels"]["l4_realized_vol"]["ok"])
+                                or (isinstance(l3_age, int) and l3_age > 240_000)
+                            )
+                            try:
+                                self.refresh_expiry_gamma(now_ms=self.clock_ms(), force=force_eg)
+                            except Exception:
+                                pass
+                            refreshed = True
+                            state = _evaluate(self.clock_ms())
+                        if (
+                            state["readiness_status"] not in {"SOURCE_READY", "MARKET_SINGLE_SIDE_ONLY", "MARKET_NO_ELIGIBLE_CANDIDATES"}
+                            and state["deribit_cooldown_remaining_ms"] == 0
+                        ):
+                            self.refresh(now_ms=self.clock_ms(), record_daily=False)
+                            refreshed = True
+                            state = _evaluate(self.clock_ms())
+                    finally:
+                        self._deribit_priority_local.mode = prev_prio
 
         quote_hold_final = int(getattr(unsuitable, "QUOTE_HOLD_MS", 180_000))
         cases_out: dict[str, Any] | None = None
@@ -6198,7 +6379,7 @@ class AstraWorkbench:
                     return _record_unavailable("DERIBIT_HTTP_429", f"deribit cooldown active ({cooldown_ms}ms)")
 
                 # Pre-warm heavy caches BEFORE grabbing the live orderbook so total book age stays << 5000ms.
-                self._ledger_state()
+                self._ledger_review_index()
                 with self._view_lock:
                     view_projection = deepcopy((self._current_view or {}).get("btc_map_projection"))
                 fact = self.latest_fact(now)
@@ -6937,11 +7118,32 @@ class AstraWorkbench:
                 or self._deribit_pacer.stats().get("cooldown_remaining_s", 0.0) > 0.0
                 or self.data_engine.provider_cooldown("deribit", now_ms=now) is not None):
             return self._expiry_gamma
+        def _paced_expiry_gamma_get_json(url: str, params: Mapping[str, Any]) -> Any:
+            if self.expiry_gamma_get_json is cross_asset.default_get_json:
+                if deribit_cooldown.remaining_ms(now_ms=self.clock_ms()) > 0:
+                    raise discovery.DeribitPublicError("DERIBIT_HTTP_429", "deribit shared cooldown active", status=429)
+                prio = getattr(self._deribit_priority_local, "mode", "background")
+                deribit_cooldown.reserve_slot(
+                    min_interval_s=0.08 if prio == "foreground" else 1.05,
+                    priority=prio,
+                )
+            try:
+                return self.expiry_gamma_get_json(url, params)
+            except discovery.urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    now_cd = self.clock_ms()
+                    ra = discovery._parse_retry_after_ms(getattr(exc, "headers", None))
+                    wait_ms = max(30_000, ra if isinstance(ra, int) and ra > 0 else 30_000)
+                    self._deribit_pacer.record_rate_limit(wait_ms)
+                    self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + wait_ms, reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                    deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_expiry_gamma", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                raise
+
         sig = inspect.signature(expiry_gamma.collect)
         if "clock_ms" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            result = expiry_gamma.collect(self.expiry_gamma_get_json, now, clock_ms=self.clock_ms)
+            result = expiry_gamma.collect(_paced_expiry_gamma_get_json, now, clock_ms=self.clock_ms)
         else:
-            result = expiry_gamma.collect(self.expiry_gamma_get_json, now)
+            result = expiry_gamma.collect(_paced_expiry_gamma_get_json, now)
         try:
             json.dumps(result, allow_nan=False)
         except (TypeError, ValueError):
@@ -7541,7 +7743,8 @@ class AstraWorkbench:
                     "btc_map": deepcopy((warm_proj or {}).get("btc_map")) if warm_proj else None,
                     "btc_map_projection": deepcopy(warm_proj) if warm_proj else None,
                     "cross_asset": self.cross_asset_view([], now),
-                    "expiry_gamma": self.expiry_gamma_view([], now), "decision_path": self.decision_path_overview()}
+                    "expiry_gamma": self.expiry_gamma_view([], now), "decision_path": self.decision_path_overview(),
+                    "runtime_release": release_core.runtime_release_info()}
             self._attach_exogenous_events(warm, now)
             self._attach_session_layers(warm, now)
             warm["hold_reviews"] = self.hold_review_overview(warm["locked_candidates"])
@@ -7557,6 +7760,7 @@ class AstraWorkbench:
                      "cross_asset": self.cross_asset_view(view.get("candidates") or [], now),
                      "expiry_gamma": self.expiry_gamma_view(view.get("candidates") or [], now),
                      "decision_path": self.decision_path_overview(),
+                     "runtime_release": release_core.runtime_release_info(),
                      "runtime": {"memory": dict(self._memory), "threads": threading.active_count()}})
         for item in view.get("candidates") or []:
             held = item.get("held_capture")
@@ -7678,6 +7882,10 @@ class AstraWorkbench:
                 "changed_sources": sorted(set(changed)), "unusable_sources": sorted(set(unusable)),
                 "note_cn": "当前缓存重新核对，仅提示来源变更或失效；不覆盖冻结账，也不自动补发评审。"}
 
+    def _ledger_review_index(self) -> dict[str, dict[str, Any]]:
+        """Lightweight incremental review-only index avoiding pinning 800+ MB of unreviewed snapshots."""
+        return self.ledger.review_index()
+
     def _ledger_state(self) -> dict[str, Any]:
         """Replay the append-only ledger once per file change; callers only read it."""
         try:
@@ -7698,7 +7906,7 @@ class AstraWorkbench:
         receipt = review_state.get("last_result") or {}
         if receipt.get("candidate_id") != snapshot.get("candidate_id") or not receipt.get("snapshot_id"):
             return {}
-        reviewed = (self._ledger_state().get("snapshots", {}).get(receipt["snapshot_id"]) or {}).get("snapshot")
+        reviewed = (self._ledger_review_index().get(receipt["snapshot_id"]) or {}).get("snapshot")
         if not isinstance(reviewed, Mapping):
             return {"summary_cn": "最近回执的冻结资料未读回；不套用到当前保单。"}
         differences = []
@@ -8441,7 +8649,7 @@ class AstraWorkbench:
 
         def run() -> None:
             try:
-                self._ledger_state()
+                self._ledger_review_index()
             except Exception:
                 pass
             while not self._background_stop.is_set():
@@ -9276,14 +9484,16 @@ def make_handler(workbench: AstraWorkbench):
                 self._json(404, {"code": "shadow_dossiers_disabled"})
                 return
             try:
-                if path == player_tracking.AUDIT_PATH + "/current":
-                    self._shadow_json({"hand": player_tracking.current_scheduled(root, workbench.clock_ms(), exec_status_path=workbench.config.exec_status_path)})
-                    return
                 def _safe_tracker_ids() -> dict[str, Any]:
                     try:
                         return {e["episode_id"]: e["status"] for e in workbench.locked_candidates.list() if not e.get("index_error")}
                     except locked_store.LockedCandidateError:
                         return {}
+
+                if path == player_tracking.AUDIT_PATH + "/current":
+                    ids = _safe_tracker_ids()
+                    self._shadow_json({"hand": player_tracking.current_scheduled(root, workbench.clock_ms(), ids, exec_status_path=workbench.config.exec_status_path)})
+                    return
 
                 if path == player_tracking.AUDIT_PATH:
                     ids = _safe_tracker_ids()

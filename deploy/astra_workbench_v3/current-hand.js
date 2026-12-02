@@ -128,10 +128,14 @@ export async function loadCurrent() {
     const lockPart = isDecision && hand.tracking_state ? ` · 影子锁：${lockProgressText(hand)}` : "";
     const la = hand.live_execution_archive;
     const ar = !la ? hand.admission_reject : null;
+    const arReason = ar ? (admissionRejectReasonCn(ar.reason) || ar.reason || "原因未记录") : "";
+    const arPrior = (ar && ar.last_transient_reason && ar.last_transient_reason !== ar.reason)
+      ? `，主因：${admissionRejectReasonCn(ar.last_transient_reason) || ar.last_transient_reason}`
+      : "";
     const livePart = la
       ? ` · 实盘：${actualExitCn(la.actual_exit_reason || la.terminal_outcome, la.terminal_outcome || "已结清")}${isNum(la.revision_count) && la.revision_count > 0 ? `（已修订 ${la.revision_count} 次）` : ""}`
       : ar
-        ? ` · 执行拦截：${ar.kind === "TERMINAL" ? "终局未入场" : "暂态"}（${admissionRejectReasonCn(ar.reason) || ar.reason || "原因未记录"}）`
+        ? ` · 执行拦截：${ar.kind === "TERMINAL" ? "终局未入场" : "暂态"}（${arReason}${arPrior}）`
         : "";
     delete box.dataset.state;
     box.hidden = false;

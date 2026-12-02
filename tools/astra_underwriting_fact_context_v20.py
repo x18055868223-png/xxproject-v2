@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -941,16 +942,47 @@ def synthetic_preview_context(valuation_ts_ms: int) -> dict[str, Any]:
     return context
 
 
+_JSONL_TAIL_CACHE_LOCK = threading.Lock()
+# resolved_path -> (size, mtime_ns, max_seen_ts, overall_record, overall_hash)
+_JSONL_TAIL_CACHE: dict[str, tuple[int, int, int, dict[str, Any] | None, str | None]] = {}
+
+
 def latest_from_jsonl(path: str | Path, valuation_ts_ms: int,
                       *, max_age_ms: int = MAX_AGE_MS) -> dict[str, Any]:
     """Select the latest nonfuture producer row. Missing file is an explicit gap."""
     path = Path(path)
+    try:
+        st = path.stat()
+    except OSError:
+        return {"schema": SCHEMA, "status": "missing", "source_hash": None,
+                "snapshot_ts_ms": None, "valuation_ts_ms": valuation_ts_ms,
+                "market_facts": {}, "gap_reasons": ["fmz_snapshot_file_missing"]}
     if not path.is_file():
         return {"schema": SCHEMA, "status": "missing", "source_hash": None,
                 "snapshot_ts_ms": None, "valuation_ts_ms": valuation_ts_ms,
                 "market_facts": {}, "gap_reasons": ["fmz_snapshot_file_missing"]}
+    cache_key = str(path.resolve())
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    with _JSONL_TAIL_CACHE_LOCK:
+        hit = _JSONL_TAIL_CACHE.get(cache_key)
+    if hit is not None and hit[0] == size and hit[1] == mtime_ns and hit[2] <= valuation_ts_ms:
+        cached_rec, cached_hash = hit[3], hit[4]
+        if cached_rec is None or cached_hash is None:
+            return {"schema": SCHEMA, "status": "missing", "source_hash": None,
+                    "snapshot_ts_ms": None, "valuation_ts_ms": valuation_ts_ms,
+                    "market_facts": {}, "gap_reasons": ["fmz_nonfuture_snapshot_missing"]}
+        context = from_evaluation_snapshot(cached_rec, valuation_ts_ms,
+                                           source_hash=cached_hash, max_age_ms=max_age_ms)
+        context["bridge_read"] = {"file_bytes": size, "tail_limit_bytes": MAX_SOURCE_TAIL_BYTES,
+                                  "bounded_tail": True}
+        return context
+
     chosen = None
     chosen_ts = -1
+    max_seen_ts = -1
+    overall_chosen = None
+    overall_ts = -1
     with path.open("rb") as handle:
         handle.seek(0, 2)
         size = handle.tell()
@@ -969,9 +1001,25 @@ def latest_from_jsonl(path: str | Path, valuation_ts_ms: int,
                 continue
             decision = record.get("decision")
             timestamp = decision.get("ts_ms") if isinstance(decision, dict) else None
-            if isinstance(timestamp, int) and not isinstance(timestamp, bool) and chosen_ts < timestamp <= valuation_ts_ms:
-                chosen = (record, hashlib.sha256(raw.rstrip(b"\r\n")).hexdigest())
-                chosen_ts = timestamp
+            if isinstance(timestamp, int) and not isinstance(timestamp, bool):
+                if timestamp > max_seen_ts:
+                    max_seen_ts = timestamp
+                if timestamp > overall_ts:
+                    overall_chosen = (record, hashlib.sha256(raw.rstrip(b"\r\n")).hexdigest())
+                    overall_ts = timestamp
+                if chosen_ts < timestamp <= valuation_ts_ms:
+                    chosen = (record, hashlib.sha256(raw.rstrip(b"\r\n")).hexdigest())
+                    chosen_ts = timestamp
+    with _JSONL_TAIL_CACHE_LOCK:
+        if len(_JSONL_TAIL_CACHE) >= 8:
+            _JSONL_TAIL_CACHE.clear()
+        _JSONL_TAIL_CACHE[cache_key] = (
+            size,
+            mtime_ns,
+            max_seen_ts,
+            overall_chosen[0] if overall_chosen else None,
+            overall_chosen[1] if overall_chosen else None,
+        )
     if chosen is None:
         return {"schema": SCHEMA, "status": "missing", "source_hash": None,
                 "snapshot_ts_ms": None, "valuation_ts_ms": valuation_ts_ms,

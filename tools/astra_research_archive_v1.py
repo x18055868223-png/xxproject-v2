@@ -565,20 +565,21 @@ class Deribit:
             raise ValueError("deribit public " + path + " invalid result")
         return body["result"]
 
-    def book(self, name: str) -> dict[str, Any]:
+    def _call_public(self, path: str, params: dict[str, Any], *, allow_retry: bool = False) -> Any:
         if self._live_transport:
             rem_ms = deribit_cooldown.remaining_ms()
             if rem_ms > 0:
                 max_wait_ms = int(self.max_cooldown_wait_s * 1000)
-                if self.min_book_interval_s > 0 and max_wait_ms > 0 and rem_ms <= max_wait_ms:
+                if allow_retry and self.min_book_interval_s > 0 and max_wait_ms > 0 and rem_ms <= max_wait_ms:
                     self._sleep((rem_ms / 1000.0) + 0.25)
                     rem_ms = deribit_cooldown.remaining_ms()
                 if rem_ms > 0:
                     raise ValueError("DERIBIT_HTTP_429 cooldown active")
-        for attempt in range(2):
+        attempts = 2 if allow_retry else 1
+        for attempt in range(attempts):
             now_m = self._monotonic()
             if self._rate_limited_until_mono > now_m:
-                if self.min_book_interval_s > 0 and self._rate_limit_waits_used < self.max_rate_limit_waits:
+                if allow_retry and self.min_book_interval_s > 0 and self._rate_limit_waits_used < self.max_rate_limit_waits:
                     wait_cd = self._rate_limited_until_mono - now_m
                     self._rate_limit_waits_used += 1
                     self._sleep(wait_cd)
@@ -586,14 +587,18 @@ class Deribit:
                     now_m = self._monotonic()
                 else:
                     raise ValueError("DERIBIT_HTTP_429 cooldown active")
-            if self.min_book_interval_s > 0 and self._last_book_mono is not None:
-                wait_s = self._last_book_mono + self.min_book_interval_s - now_m
-                if wait_s > 0:
-                    self._sleep(wait_s)
+            if self.min_book_interval_s > 0:
+                if self._live_transport:
+                    deribit_cooldown.reserve_slot(min_interval_s=self.min_book_interval_s, sleep=self._sleep)
+                    if deribit_cooldown.remaining_ms() > 0:
+                        raise ValueError("DERIBIT_HTTP_429 cooldown active")
+                if self._last_book_mono is not None:
+                    wait_s = self._last_book_mono + self.min_book_interval_s - self._monotonic()
+                    if wait_s > 0:
+                        self._sleep(wait_s)
             self._last_book_mono = self._monotonic()
             try:
-                book = self.transport("public/get_order_book", {"instrument_name": name, "depth": 1})
-                break
+                return self.transport(path, params)
             except Exception as exc:
                 if "DERIBIT_HTTP_429" in str(exc) or getattr(exc, "code", None) in {429, "DERIBIT_HTTP_429"}:
                     self._rate_limited_until_mono = self._monotonic() + self.cooldown_default_s
@@ -604,34 +609,38 @@ class Deribit:
                         reason="DERIBIT_HTTP_429",
                         now_ms=now_cd_ms,
                     )
-                    if attempt == 0 and self.min_book_interval_s > 0 and self._rate_limit_waits_used < self.max_rate_limit_waits:
+                    if (allow_retry and attempt == 0 and self.min_book_interval_s > 0
+                            and self._rate_limit_waits_used < self.max_rate_limit_waits):
                         self._rate_limit_waits_used += 1
                         self._sleep(self.cooldown_default_s)
                         self._rate_limited_until_mono = 0.0
                         continue
                 raise
+
+    def book(self, name: str) -> dict[str, Any]:
+        book = self._call_public("public/get_order_book", {"instrument_name": name, "depth": 1}, allow_retry=True)
         if not isinstance(book, dict) or book.get("instrument_name") != name:
             raise ValueError("book mismatch " + name)
         return book
 
     def delivery(self, expiry_ms: int) -> float | None:
         day = _utc(expiry_ms).strftime("%Y-%m-%d")
-        for row in (self.transport("public/get_delivery_prices", {"index_name": "btc_usd", "count": 10}) or {}).get("data") or []:
+        for row in (self._call_public("public/get_delivery_prices", {"index_name": "btc_usd", "count": 10}) or {}).get("data") or []:
             if row.get("date") == day and _num(row.get("delivery_price")):
                 return float(row["delivery_price"])
         return None
 
     def index_path(self) -> list[list[float]]:
-        return list(self.transport("public/get_index_chart_data", {"index_name": "btc_usd", "range": "2d"}) or [])
+        return list(self._call_public("public/get_index_chart_data", {"index_name": "btc_usd", "range": "2d"}) or [])
 
     def book_summary(self) -> list[dict[str, Any]]:
-        rows = self.transport("public/get_book_summary_by_currency", {"currency": "BTC", "kind": "option"})
+        rows = self._call_public("public/get_book_summary_by_currency", {"currency": "BTC", "kind": "option"})
         if not isinstance(rows, list):
             raise ValueError("book summary malformed")
         return [r for r in rows if isinstance(r, dict)]
 
     def last_trades(self, start_ms: int, end_ms: int, count: int) -> Any:
-        return self.transport("public/get_last_trades_by_currency_and_time", {
+        return self._call_public("public/get_last_trades_by_currency_and_time", {
             "currency": "BTC", "kind": "option", "start_timestamp": start_ms, "end_timestamp": end_ms,
             "count": count, "sorting": "asc"})
 

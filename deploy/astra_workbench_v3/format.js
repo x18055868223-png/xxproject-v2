@@ -68,8 +68,14 @@ export function dur(ms) {
 const BJT = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
 });
+const BJT_FULL = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+});
 export function clock(ms) {
   return isNum(ms) ? BJT.format(new Date(ms)) : "—";
+}
+export function clockFull(ms) {
+  return isNum(ms) ? BJT_FULL.format(new Date(ms)) : "—";
 }
 
 export function get(obj, path, fallback = undefined) {

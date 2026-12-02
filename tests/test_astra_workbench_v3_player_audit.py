@@ -602,7 +602,8 @@ def test_player_audit_current_default_independent_lock_and_history_return():
 
         const cards = [p.d28, p.d27, p.d26];
         const currentRef = pa.selectDefaultPlayerRef(cards, `${{p.d28.dossier_id}}/${{p.d28.hand_id}}`, p.nowMs);
-        const blockedCurrentRef = pa.selectDefaultPlayerRef([p.d27, p.d26], null, p.nowMs);
+        const blockedCurrentRef = pa.selectDefaultPlayerRef([p.d27, p.d26], null, p.d27.scheduled_at_ms + 600_000);
+        const expiredBlockedRef = pa.selectDefaultPlayerRef([p.d27, p.d26], null, p.nowMs);
 
         const walk = (n, out = []) => {{
           if (n && n.attrs) {{
@@ -646,6 +647,7 @@ def test_player_audit_current_default_independent_lock_and_history_return():
           bannerText,
           currentRef,
           blockedCurrentRef,
+          expiredBlockedRef,
           curText,
           histText: histBox.textContent,
           backClicked,
@@ -660,6 +662,7 @@ def test_player_audit_current_default_independent_lock_and_history_return():
     assert "影子锁：影子锁待核实（已尝试 18 次 · HTTPError）" in out["bannerText"]
     assert out["currentRef"] == "Deribit_BTC_20261128T080000Z/hand_4d50e57d6ceb569a28738fbd"
     assert out["blockedCurrentRef"] == "Deribit_BTC_20261127T080000Z/hand_66a598b4790172fa3fd56276"
+    assert out["expiredBlockedRef"] is None
     assert "当前正式期次" in out["curText"]
     assert "已接受 · Accept / Call" in out["curText"]
     assert "请求 2026-11-27 16:02:14 UTC" in out["curText"]

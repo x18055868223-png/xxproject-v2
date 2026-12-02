@@ -119,6 +119,18 @@ export function isLiveEpisodeActive(e) {
   return isLiveFilledEpisode(e) && e.live_execution.cashflow_settled !== true;
 }
 
+const V2_ERA_CUTOFF_MS = 1796227200000; // 2026-12-02T16:00:00Z (daily_r16@5)
+
+export function isV1SettledEpisode(e) {
+  if (!e || typeof e !== "object" || isLiveEpisodeActive(e)) return false;
+  if (e.era === "v1") return true;
+  if (e.era === "v2") return false;
+  const planId = e.ai_shadow?.plan_id;
+  if (planId === "daily_r16@5") return false;
+  if (planId && planId !== "daily_r16@5") return true;
+  return isNum(e.created_at_ms) && e.created_at_ms < V2_ERA_CUTOFF_MS;
+}
+
 export function liveTrackingEpisodes(episodes) {
   return (Array.isArray(episodes) ? episodes : []).filter(isLiveFilledEpisode);
 }
