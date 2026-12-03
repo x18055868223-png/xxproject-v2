@@ -969,6 +969,38 @@ def test_weekly_and_monthly_contract_end_to_end_fee_review_and_settlement(
     assert df["account_basis"]["fee_btc"] == pytest.approx(0.00006, abs=1e-12)
     assert df["account_basis"]["net_credit_after_fee_btc"] == pytest.approx(0.00054, abs=1e-12)
 
+    # Map v2.4 liability row (would have caught NameError on week/month!), decision reduction, decision path, evidence routing
+    ref_itm = {
+        "reference_id": "ref_test_itm",
+        "revision_id": "rev1",
+        "family": "OPTION_STRUCTURE",
+        "role": "PUT_REFERENCE",
+        "coordinate_qualification": "COMPARABLE",
+        "eligible_for_display": True,
+        "geometry": "OBSERVED_ZONE",
+        "raw_low": 57000.0,
+        "raw_high": 59500.0,
+        "known_at_ms": val_ms,
+        "observation_end_ms": val_ms,
+        "limitations": [],
+    }
+    liab_row = map_v24._liability_row(ref_itm, snap, snap["contract"], 60000.0, allow_nominal=False)
+    assert liab_row["static_net_range"] is not None
+    # At 59500 (OTM): static_net = 0.00054; at 57000 (short ITM): 0.00054 - payout(57000) - 0.000015
+    assert liab_row["static_net_range"]["max_btc"] == pytest.approx(0.00054, abs=1e-12)
+    expected_min_57k = 0.00054 - underwriting.inverse_spread_payout("put", 59000.0, 57000.0, 57000.0, 0.1) - 0.000015
+    assert liab_row["static_net_range"]["min_btc"] == pytest.approx(expected_min_57k, abs=1e-12)
+
+    dr_out = decision_reduction.reduce(item)
+    assert dr_out["schema"].startswith("astra_decision_reduction")
+    assert decision_path._net_income({"candidate": item}) == pytest.approx(0.00054, abs=1e-12)
+
+    units: list[dict] = []
+    evidence_routing._snapshot_units(units, {"candidate_binding": "test"}, snap, {})
+    fee_unit = next(u for u in units if u.get("source_asset") == "fee")
+    assert fee_unit["qualification_status"] == "QUALIFIED"
+    assert fee_unit["source_ref"] == "snapshot.fee.entry_fee_btc"
+
     # 7. Joint shadow pre-expiry & post-expiry ITM vs OTM delivery fee (including single-missing-leg fail-closed!)
     js_df = joint_shadow._delivery_fee_status(meta_s, meta_l)
     assert js_df["status"] == "conditional_itm" and js_df["fee_btc"] is None

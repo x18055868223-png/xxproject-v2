@@ -764,7 +764,8 @@ def _liability_row(
                     credit,
                     payout,
                     fee_btc + underwriting_core.conditional_delivery_fee_btc(
-                        side, short_strike, long_strike, point, quantity,
+                        contract["side"], contract["short_strike_usd"], contract["long_strike_usd"],
+                        point, contract["quantity_btc"],
                         short_period=sp_s, long_period=sp_l, rate_btc_per_unit=df_rate, cap_payoff_ratio=df_cap,
                     ),
                 )["static_net_btc"]
