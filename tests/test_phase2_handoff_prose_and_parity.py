@@ -548,13 +548,15 @@ def test_f7_p0_strict_disk_quality_parity_mature_reuse_and_full_e2e(tmp_path: Pa
     finally:
         st.close()
 
-    # Budget insufficient still rejects legitimately (no bypassed capital gate)
+    # Real account funds insufficient still rejects legitimately (no bypassed real margin gate)
     venue_low = joint._new_venue_from_p5_contract(cond, now_ms=clk[0], spot_usd=60_476.0)
     st_low, _, coord_low = joint._new_armed_coord(tmp_path / "exec_low", venue_low, dos, budget_btc="0.0001", qty_btc="0.1", slice_btc="0.1")
+    venue_low.cash_balance_btc = joint.D("0.0001")
+    venue_low.balance_btc = joint.D("0.0001")
     try:
         res_low = coord_low.run_tick(now_ms=clk[0])
         assert st_low.get_active_episode() is None
-        assert res_low["capital_policy"]["last_reject_reason"] == "RISK_DEMAND_EXCEEDS_EFFECTIVE_BUDGET"
+        assert res_low["capital_policy"]["last_reject_reason"] == "AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ"
     finally:
         st_low.close()
 

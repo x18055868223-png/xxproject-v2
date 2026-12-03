@@ -307,7 +307,7 @@ def test_real_coordinator_public_status_contract_renders_honestly(tmp_path: Path
         m_tp = model(st_tp, fixture=False, nowMs=st_tp["generated_at_ms"])
         assert m_tp["stage"]["key"] == "hold"
         rendered_tp = render({"s": st_tp, "now": st_tp["generated_at_ms"]}, "(() => { const b = document.createElement('div'); E.renderExecution(b, {status: p.s}, {nowMs: p.now}); return b.textContent; })()")
-        assert "风险预算" in rendered_tp and "自动开仓已启用 · 等待当前局结清" in rendered_tp and "undefined" not in rendered_tp
+        assert "风险预算" not in rendered_tp and "单局上限 0.1 BTC" in rendered_tp and "自动开仓已启用 · 等待当前局结清" in rendered_tp and "undefined" not in rendered_tp
 
         # 2. Historical cleared 10009 alert with revoke.cash_wall_10009=False must NOT show stale cash-wall danger banner
         cleared_10009 = json.loads(json.dumps(st_tp))

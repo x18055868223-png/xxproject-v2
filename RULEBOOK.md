@@ -35,8 +35,9 @@ These boundaries execute in deterministic Python (`astra_exec_policy_v1.py`, `as
 
 1. **Authorization & Exposure (`CapitalAuthorization`)**:
    - Coordinator starts `SHADOW_ONLY` by default; `LIVE` mode requires explicit systemd override (`90-live-mainnet.conf`) and `entry_armed=True`.
-   - `budget_cap_btc` (production currently `0.004 BTC`) and `max_qty_btc` (`0.1 BTC`) cap risk; `effective_budget_btc = budget_cap_btc + (pnl_settled_btc - grant_baseline_pnl_btc)`.
-   - Single active slot (`max_active_episodes = 1`); overlapping admissions are rejected per hand (`hand_admission_rejects.json`).
+   - Exposure is governed by `entry_armed`, fixed lot size `max_qty_btc` (`0.1 BTC`), single active slot (`max_active_episodes = 1`), spread leg width, and real exchange account funds & margin constraints (`AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ`, `BALANCE_BELOW_CANDIDATE_MIN_CASH`, `MARGIN_BUFFER_BELOW_MINIMUM`, plus live Deribit PM/SM margin enforcement).
+   - Independent `budget_cap_btc` / `effective_budget_btc` hard admission caps and cumulative realized-loss throttling were retired in **V2.0.2**; historical settled PnL (`pnl_settled_btc`) and nonlinear `-30%` Put/Call `spread_stress_loss_btc` are preserved strictly for ledger accounting, risk observation, and research. Under Portfolio Margin (`PM`), internal initial margin pre-check uses the defined-risk spread `-15%` Put / `long_strike` Call scenario plus protection-leg outlay (decoupled from the retired `-30% × 1.25` budget stress formula).
+   - Overlapping admissions are rejected per hand (`hand_admission_rejects.json`).
 2. **Freshness & Entry Admission**:
    - `max_decision_age_ms = 180_000` (with `entry_revalidated_at_ms` + `30s` grace); `min_entry_dte_ms = 1_800_000` (30m); `max_book_fetch_age_ms = 3_000`, `max_leg_fetch_skew_ms = 1_500`.
    - `min_net_credit_per_btc = 0.0008 BTC`; `max_zero_rec_ep_unit_btc = 0.0060 BTC`.

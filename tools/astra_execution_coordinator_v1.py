@@ -3070,10 +3070,6 @@ class ExecutionCoordinator:
         if not auth.entry_armed:
             self._record_global_gate_rejects(candidates, "OPERATOR_PAUSE_ENTRY", t_now)
             return None, None
-        if b_eff <= ZERO:
-            self._last_reject_reason = "EFFECTIVE_BUDGET_EXHAUSTED"
-            self._record_global_gate_rejects(candidates, "EFFECTIVE_BUDGET_EXHAUSTED", t_now)
-            return None, None
 
         newest_reject_reason: str | None = None
         evaluated_current_candidate = False
@@ -3285,7 +3281,7 @@ class ExecutionCoordinator:
                 auth_epoch=auth_post.auth_epoch,
                 target_qty_btc=qty,
                 min_net_credit_per_btc=self.config.min_net_credit_per_btc,
-                max_zero_rec_ep_outlay_btc=min(b_eff_post, ceil_1e8(qty * self.config.max_zero_rec_ep_unit_btc)),
+                max_zero_rec_ep_outlay_btc=ceil_1e8(qty * self.config.max_zero_rec_ep_unit_btc),
                 effective_budget_at_entry_btc=b_eff_post,
                 margin_model_at_entry=facts.margin_model,
                 entry_spot_usd=facts.spot_usd if facts.spot_usd > ZERO else None,
@@ -3949,8 +3945,9 @@ class ExecutionCoordinator:
                 "entry_armed": auth.entry_armed,
                 "entry_paused": (not auth.entry_armed) or (not writes_en),
                 "auth_epoch": auth.auth_epoch,
-                "budget_cap_btc": dec_str(auth.budget_cap_btc),
-                "effective_budget_btc": dec_str(b_eff),
+                "budget_gate_enabled": False,
+                "budget_cap_btc": None,
+                "effective_budget_btc": None,
                 "pnl_settled_btc": dec_str(pnl_settled),
                 "grant_baseline_pnl_btc": dec_str(auth.grant_baseline_pnl_btc),
                 "max_qty_btc": dec_str(auth.max_qty_btc),
@@ -4165,8 +4162,6 @@ class ExecutionCoordinator:
                     if not self.writes_permitted_by_mode() or self._pending_exit_all > 0 or self._pending_disarm_entry > 0:
                         disabled, reason = self.store.writes_disabled()
                         raise ValueError(f"writes_not_permitted:mode={self.mode}:disabled={disabled}:{reason or ''}")
-                    if new_cap <= ZERO:
-                        raise ValueError("budget_cap_btc_must_be_positive_when_armed")
                     if new_qty != self.config.initial_qty_btc:
                         raise ValueError(f"initial_phase_fixed_qty_required:{dec_str(self.config.initial_qty_btc)}")
 
@@ -4186,11 +4181,16 @@ class ExecutionCoordinator:
                     if facts is None or facts.api_error is not None:
                         raise ValueError("venue_facts_unavailable_for_capital_authorization")
                     bal = facts.balance_btc if facts.balance_btc is not None else facts.equity_btc
-                    avail_too_low = (self.store.get_active_episode() is None) and (facts.available_funds_btc < new_cap)
-                    if avail_too_low or bal < new_cap:
+                    if bal <= ZERO or (self.store.get_active_episode() is None and facts.available_funds_btc <= ZERO):
                         raise ValueError(
-                            f"subaccount_funds_below_budget_cap:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}<{dec_str(new_cap)}"
+                            f"subaccount_funds_empty:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}"
                         )
+                    if body.get("budget_cap_btc") is not None and new_cap > ZERO:
+                        avail_too_low = (self.store.get_active_episode() is None) and (facts.available_funds_btc < new_cap)
+                        if avail_too_low or bal < new_cap:
+                            raise ValueError(
+                                f"subaccount_funds_below_budget_cap:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}<{dec_str(new_cap)}"
+                            )
                     if not self.writes_permitted_by_mode() or self._pending_exit_all > 0 or self._pending_disarm_entry > 0:
                         disabled, reason = self.store.writes_disabled()
                         raise ValueError(f"writes_not_permitted:mode={self.mode}:disabled={disabled}:{reason or ''}")
@@ -4416,8 +4416,8 @@ class ExecutionCoordinator:
                             self._last_idle_fast_scan_ms = 0
                         if (t_now - self._last_idle_fast_scan_ms) >= self._idle_fast_scan_interval_ms:
                             self._last_idle_fast_scan_ms = t_now
-                            auth, _pnl_s, b_eff = self.store.get_effective_budget_state()
-                            if auth.entry_armed and b_eff > ZERO:
+                            auth = self.store.get_capital_auth()
+                            if auth.entry_armed:
                                 c_map = self._scan_dossiers(now_ms=t_now)[0]
                                 if self.has_fast_poll_trigger(active, c_map, t_now):
                                     should_poll = True

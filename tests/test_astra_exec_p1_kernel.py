@@ -674,7 +674,7 @@ def test_math_stepped_ticks_split_fee_oracle_and_stress_property():
         apply_fixed_candidate_min_cash=False,
     )
     assert stress_dyn == D("0.00481084")
-    assert m_pm_dyn == D("0.00606980")
+    assert m_pm_dyn == D("0.00400687")
     assert cash_pm_dyn == m_pm_dyn and cash_pm_dyn < D("0.015")
 
 

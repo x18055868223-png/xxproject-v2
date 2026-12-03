@@ -368,11 +368,11 @@ def compute_ep_max_price(
     es_fee: Decimal,
     min_net_credit_per_btc: Decimal,
     max_zero_rec_ep_unit_btc: Decimal,
-    effective_budget_btc: Decimal,
     long_spec: InstrumentSpec,
     short_spec: InstrumentSpec,
+    effective_budget_btc: Decimal | None = None,
 ) -> Decimal:
-    """Dual-budget EP max buy price (Spec 3.1.2: basic net credit floor + zero-recovery cap & B_eff)."""
+    """Dual-budget EP max buy price (basic net credit floor + per-trade zero-recovery EP unit cap)."""
     if slice_qty <= ZERO or short_bid_sweep <= ZERO:
         return ZERO
     q_after = ep_qty + slice_qty
@@ -384,7 +384,7 @@ def compute_ep_max_price(
         unmatched_ep_outlay = ZERO
     est_es_net = conservative_split_sell_proceeds_btc(short_bid_sweep, slice_qty, short_spec)
     b_credit = (es_gross - es_fee) + est_es_net - (ep_gross + ep_fee) - ceil_1e8(q_after * min_net_credit_per_btc)
-    b_zero_rec = min(effective_budget_btc, ceil_1e8(q_unm_after * max_zero_rec_ep_unit_btc)) - unmatched_ep_outlay
+    b_zero_rec = ceil_1e8(q_unm_after * max_zero_rec_ep_unit_btc) - unmatched_ep_outlay
     return solve_max_buy_price(min(b_credit, b_zero_rec), slice_qty, long_spec)
 
 
@@ -565,7 +565,14 @@ def compute_margin_and_cash_requirements(
     candidate_min_cash_sm_per_btc: Decimal = Decimal("0.25"),
     apply_fixed_candidate_min_cash: bool = True,
 ) -> tuple[Decimal, Decimal, Decimal]:
-    """Return (stress_loss_btc, margin_req_btc, min_cash_req_btc) per Spec 4.2."""
+    """Return (stress_loss_btc, margin_req_btc, min_cash_req_btc).
+
+    ``stress_loss_btc`` preserves the nonlinear -30% Put / Call stress observation metric for
+    research & risk monitoring. Under Portfolio Margin (PM), ``margin_req_btc`` estimates
+    defined-risk vertical spread initial margin on Deribit's PM shock scale (-15% spot for Put,
+    long strike for Call) plus protection-leg outlay, avoiding the retired -30% x 1.25 redundancy
+    while preserving real funding & liquidation safety alongside Deribit's live venue PM engine.
+    """
     stress_loss = spread_stress_loss_btc(
         side=side,
         short_strike_usd=short_strike_usd,
@@ -576,7 +583,16 @@ def compute_margin_and_cash_requirements(
     )
     c_prot = max(ZERO, unpaid_prot_cost_btc)
     if portfolio_margining_enabled:
-        m_req = ceil_1e8(Decimal("1.25") * (stress_loss + c_prot))
+        width = abs(short_strike_usd - long_strike_usd)
+        if qty_btc <= ZERO or width <= ZERO:
+            pm_spread_loss = ZERO
+        elif side.lower() == "put":
+            s_pm = max(Decimal("1"), spot_usd * Decimal("0.85"))
+            pm_spread_loss = ceil_1e8(qty_btc * width / s_pm)
+        else:
+            denom = max(Decimal("1"), long_strike_usd)
+            pm_spread_loss = ceil_1e8(qty_btc * width / denom)
+        m_req = pm_spread_loss + c_prot
         cand_cash = ceil_1e8(qty_btc * candidate_min_cash_pm_per_btc) if apply_fixed_candidate_min_cash else ZERO
     else:
         s_clean = max(Decimal("1"), spot_usd)

@@ -240,8 +240,6 @@ def check_new_exposure_permission(
             "OPERATOR_PAUSE_ENTRY",
             halt_entry=(episode is not None and not episode.entry_closed),
         )
-    if effective_budget_btc is not None and effective_budget_btc <= ZERO:
-        return ExposurePermission(False, "EFFECTIVE_BUDGET_EXHAUSTED", halt_entry=False)
 
     if episode is not None:
         if episode.cashflow_settled or episode.entry_closed:
@@ -411,13 +409,11 @@ def _entry_capital_and_margin_ok(
     paid_ep_outlay_btc: Decimal,
     paid_unmatched_ep_outlay_btc: Decimal,
     unpaid_prot_cost_btc: Decimal,
-    effective_budget_btc: Decimal,
     config: ExecConfig,
+    effective_budget_btc: Decimal | None = None,
     apply_fixed_candidate_min_cash: bool = True,
 ) -> tuple[bool, str | None]:
-    """Hard safety pre-check for B_eff, SM/PM initial margin, candidate operational cash, and MM buffer."""
-    if effective_budget_btc <= ZERO:
-        return False, "EFFECTIVE_BUDGET_EXHAUSTED"
+    """Hard safety pre-check for real account funds, SM/PM initial margin, operational cash, and MM buffer."""
     if facts.spot_usd <= ZERO:
         return False, "SPOT_INDEX_UNAVAILABLE"
 
@@ -425,7 +421,7 @@ def _entry_capital_and_margin_ok(
     if not facts.portfolio_margining_enabled and short_mark <= ZERO:
         return False, "SHORT_MARK_UNAVAILABLE_FOR_SM"
 
-    stress_loss, m_req, min_cash = compute_margin_and_cash_requirements(
+    _stress_loss, m_req, min_cash = compute_margin_and_cash_requirements(
         side=episode.side,
         short_strike_usd=episode.short_strike_usd,
         long_strike_usd=episode.long_strike_usd,
@@ -439,10 +435,6 @@ def _entry_capital_and_margin_ok(
         candidate_min_cash_sm_per_btc=config.candidate_min_cash_sm_per_btc,
         apply_fixed_candidate_min_cash=apply_fixed_candidate_min_cash,
     )
-    # Non-self-locking episode risk demand <= B_eff (Spec 4.1.3)
-    episode_risk_demand = stress_loss + paid_ep_outlay_btc + unpaid_prot_cost_btc
-    if episode_risk_demand > effective_budget_btc:
-        return False, "RISK_DEMAND_EXCEEDS_EFFECTIVE_BUDGET"
     if facts.available_funds_btc < m_req:
         return False, "AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ"
     balance_val = facts.balance_btc if facts.balance_btc is not None else facts.equity_btc
@@ -1706,15 +1698,6 @@ def evaluate_step(
         # Branch 4: Pure Limit IOC Legged Entry (gated solely by unified entry_perm + live book/margin checks)
         if entry_sync_lagging and not entry_closed:
             notes.append("WAIT_ENTRY_FILL_SYNC")
-        elif (
-            not entry_closed
-            and not entry_halted
-            and not exit_latched
-            and not entry_perm.allowed
-            and entry_perm.reason == "EFFECTIVE_BUDGET_EXHAUSTED"
-        ):
-            alerts.append("ENTRY_GATE_WAIT:EFFECTIVE_BUDGET_EXHAUSTED")
-            notes.append(f"{next_entry_purpose or 'ENTRY'}_WAIT_EFFECTIVE_BUDGET_EXHAUSTED")
         if (
             not entry_closed
             and entry_perm.allowed

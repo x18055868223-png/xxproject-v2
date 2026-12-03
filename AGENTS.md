@@ -22,7 +22,7 @@ Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.m
 
 - **Independent Multi-Model Falsification**: Complex changes require independent diff/runtime review constructed from counterexamples rather than trusting implementer self-checks.
 - **Same-Root-Cause Closure**: When fixing a defect (e.g., `D-1/D-2`, plan identity, real-fill protection), trace and close every caller and consumer sharing the same assumption—not just the single failing test case.
-- **Preserve Working Flows**: Never break historical immutable objects (`daily_r16@2`, `daily_r16@3`), existing financial boundaries (`budget_cap_btc`, `max_qty_btc`, `180s` TTL, `85%` TP, M1/P5 independence), or read-only Workbench invariants when fixing adjacent bugs.
+- **Preserve Working Flows**: Never break historical immutable objects (`daily_r16@2`, `daily_r16@3`), active financial boundaries (`entry_armed`, `max_qty_btc`, real funds & margin checks, `180s` TTL, `85%` TP, M1/P5 independence), or read-only Workbench invariants when fixing adjacent bugs.
 - **Permanent Regression Assets**: Real production incidents and counterexamples are distilled into sanitized fixtures (`tests/fixtures/`) and non-relaxed automated tests (`tests/`), never left solely in ephemeral scratch logs.
 
 ## 3. Research vs. Production Boundary

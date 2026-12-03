@@ -296,16 +296,20 @@ def test_current_scheduled_uses_active_tracker_ids_no_false_unavailable(tmp_path
     assert card_with_ids["admission_reject"]["last_transient_reason"] == "RISK_DEMAND_EXCEEDS_EFFECTIVE_BUDGET"
 
 
-def test_dec03_real_incident_replay_proves_timely_handoff_and_exact_capital_gate():
-    """Replay the real 2026-12-03 formal Put hand through coordinator admission gates.
+def test_dec03_real_incident_replay_proves_timely_handoff_and_v202_admission_policy():
+    """Replay the real 2026-12-03 formal Put hand under V2.0.2 simplified capital admission.
 
     Proves:
     1. Decision (16:05:50.542Z) -> Link (16:05:58.054Z) -> Coordinator evaluation (16:05:59.598Z)
-       arrived in 9.06s (170.94s inside the 180s TTL), passing check_new_exposure_permission("ADMIT").
-    2. Under production effective_budget_btc=0.00349875 (0.004 - 0.00050125), Put 59000/57000 @ 0.1 BTC
-       with spot=59580.58 has nonlinear stress loss 0.00479543 BTC -> RISK_DEMAND_EXCEEDS_EFFECTIVE_BUDGET.
-    3. When effective_budget_btc covers the contract's true stress demand (0.0050 BTC), the exact same
-       Dec 3 hand passes ADMIT + capital/margin gate cleanly at +9.06s with zero TTL failure.
+       arrives in +9.06s (170.94s inside 180s TTL).
+    2. Under V2.0.2, independent budget_cap_btc / effective_budget_btc (even 0 BTC or depleted by
+       historical realized losses) no longer rejects valid trades, and PM initial margin uses the
+       defined-risk -15% Put spread scenario + protection outlay (~0.00403 BTC) instead of the
+       retired -30% x 1.25 formula (~0.00609 BTC). Thus Dec 3's exact real account (0.00604875 BTC
+       available funds) is ADMITTED cleanly while nonlinear -30% stress_loss (0.00479543 BTC) is
+       preserved for risk observation & research.
+    3. Real account underfunding, liquidation buffer breach, disarmed switch, and expired TTL
+       all continue to block admission strictly.
     """
     cfg = exec_contracts.ExecConfig()
     decided_at = 1796227550542
@@ -333,9 +337,11 @@ def test_dec03_real_incident_replay_proves_timely_handoff_and_exact_capital_gate
         input_sha256="0" * 64,
         raw_sha256="0" * 64,
     )
-    auth = exec_contracts.CapitalAuthorization(
+    # Even with budget_cap_btc=0 and effective_budget_btc=0 (simulating depleted legacy cap / losses),
+    # check_new_exposure_permission("ADMIT") passes when entry_armed=True.
+    auth_zero_cap = exec_contracts.CapitalAuthorization(
         entry_armed=True,
-        budget_cap_btc=Decimal("0.004"),
+        budget_cap_btc=Decimal("0"),
         max_qty_btc=Decimal("0.1"),
         grant_baseline_pnl_btc=Decimal("0"),
         auth_epoch=7,
@@ -344,15 +350,30 @@ def test_dec03_real_incident_replay_proves_timely_handoff_and_exact_capital_gate
         purpose="ADMIT",
         p5_contract=p5c,
         episode=None,
-        capital_auth=auth,
-        effective_budget_btc=Decimal("0.00349875"),
+        capital_auth=auth_zero_cap,
+        effective_budget_btc=Decimal("0"),
         writes_permitted=True,
         dcod_confirmed=True,
         now_ms=t_eval,
         venue_now_ms=t_eval,
         config=cfg,
     )
-    assert perm.allowed is True, f"expected timely ADMIT permission at +9.06s, got {perm}"
+    assert perm.allowed is True, f"expected timely V2.0.2 ADMIT permission at +9.06s, got {perm}"
+
+    # Disarmed switch & expired TTL MUST still block strictly.
+    perm_disarmed = exec_policy.check_new_exposure_permission(
+        purpose="ADMIT", p5_contract=p5c, episode=None,
+        capital_auth=exec_contracts.CapitalAuthorization(entry_armed=False, max_qty_btc=Decimal("0.1")),
+        effective_budget_btc=Decimal("0"), writes_permitted=True, dcod_confirmed=True,
+        now_ms=t_eval, venue_now_ms=t_eval, config=cfg,
+    )
+    assert perm_disarmed.allowed is False and perm_disarmed.reason == "OPERATOR_PAUSE_ENTRY"
+    perm_ttl = exec_policy.check_new_exposure_permission(
+        purpose="ADMIT", p5_contract=p5c, episode=None, capital_auth=auth_zero_cap,
+        effective_budget_btc=Decimal("0"), writes_permitted=True, dcod_confirmed=True,
+        now_ms=decided_at + 185_000, venue_now_ms=decided_at + 185_000, config=cfg,
+    )
+    assert perm_ttl.allowed is False and perm_ttl.reason == "DECISION_TIMESTAMP_OUT_OF_WINDOW"
 
     short_spec = exec_contracts.InstrumentSpec(
         instrument_name="BTC-3DEC26-59000-P", kind="option", settlement_period="day",
@@ -374,14 +395,15 @@ def test_dec03_real_incident_replay_proves_timely_handoff_and_exact_capital_gate
         ask_price=Decimal("0.0007"), ask_amount=Decimal("5"), mark_price=Decimal("0.00065"),
         min_price=Decimal("0.0001"), max_price=Decimal("0.1"), timestamp_ms=t_eval, status=exec_contracts.BookStatus.OK,
     )
-    facts = exec_contracts.ExchangeFacts(
+    # Exact Dec 3 real account balance (0.00604875 BTC) on S:PM
+    facts_dec03 = exec_contracts.ExchangeFacts(
         asof_ms=t_eval, server_time_ms=t_eval, spot_usd=Decimal("59580.58"),
         equity_btc=Decimal("0.00604875"), available_funds_btc=Decimal("0.00604875"),
         initial_margin_btc=exec_contracts.ZERO, maintenance_margin_btc=exec_contracts.ZERO,
         positions=(), open_orders=(), open_orders_complete=True, history_complete=True,
         recent_orders_by_label={}, recent_trades=(), tx_logs=(), tx_logs_complete=True,
         short_book=short_book, long_book=long_book, short_spec=short_spec, long_spec=long_spec,
-        portfolio_margining_enabled=True, margin_model="PM",
+        portfolio_margining_enabled=True, margin_model="segregated_pm",
     )
     temp_ep = exec_contracts.EpisodeState(
         episode_id="cand", env="prod", subaccount_id="main",
@@ -398,33 +420,122 @@ def test_dec03_real_incident_replay_proves_timely_handoff_and_exact_capital_gate
         short_mark_btc=Decimal("0.0040"), portfolio_margining_enabled=True,
         put_stress_spot_factor=cfg.put_stress_spot_factor, apply_fixed_candidate_min_cash=False,
     )
+    # 1. Nonlinear -30% Put stress preserved for observation (0.00479543 BTC); PM m_req uses -15% (~0.00403 BTC).
     assert stress == Decimal("0.00479543")
-    # Production effective_budget_btc=0.00349875 -> exact real rejection reason at +9.06s.
-    ok_prod, reason_prod = exec_policy._entry_capital_and_margin_ok(
-        episode=temp_ep, facts=facts, target_qty_btc=Decimal("0.1"),
+    assert Decimal("0.00395") < m_req < Decimal("0.00410")
+    # 2. Exact Dec 3 real account (0.00604875 BTC) + depleted effective_budget (0 BTC) -> ADMITTED cleanly!
+    ok_dec03, reason_dec03 = exec_policy._entry_capital_and_margin_ok(
+        episode=temp_ep, facts=facts_dec03, target_qty_btc=Decimal("0.1"),
         paid_ep_outlay_btc=exec_contracts.ZERO, paid_unmatched_ep_outlay_btc=exec_contracts.ZERO,
-        unpaid_prot_cost_btc=unpaid_prot, effective_budget_btc=Decimal("0.00349875"),
+        unpaid_prot_cost_btc=unpaid_prot, effective_budget_btc=Decimal("0"),
         config=cfg, apply_fixed_candidate_min_cash=False,
     )
-    assert ok_prod is False and reason_prod == "RISK_DEMAND_EXCEEDS_EFFECTIVE_BUDGET"
-    # With budget covering the Put spread's true stress demand (~0.00487 BTC) and PM margin (~0.0061 BTC),
-    # the identical Dec 3 hand is admitted cleanly at +9.06s.
-    facts_funded = exec_contracts.ExchangeFacts(
+    assert ok_dec03 is True and reason_dec03 is None
+    # EP max buy price must also NOT be choked by effective_budget_btc=0!
+    ep_cap = exec_contracts.compute_ep_max_price(
+        slice_qty=Decimal("0.1"), short_bid_sweep=Decimal("0.0039"),
+        ep_qty=exec_contracts.ZERO, ep_gross=exec_contracts.ZERO, ep_fee=exec_contracts.ZERO,
+        es_qty=exec_contracts.ZERO, es_gross=exec_contracts.ZERO, es_fee=exec_contracts.ZERO,
+        min_net_credit_per_btc=cfg.min_net_credit_per_btc,
+        max_zero_rec_ep_unit_btc=cfg.max_zero_rec_ep_unit_btc,
+        effective_budget_btc=Decimal("0"), long_spec=long_spec, short_spec=short_spec,
+    )
+    assert ep_cap >= Decimal("0.0007")
+    # 3. Genuine underfunding (available_funds_btc=0.0030 < m_req ~0.00403) MUST still reject!
+    facts_underfunded = exec_contracts.ExchangeFacts(
         asof_ms=t_eval, server_time_ms=t_eval, spot_usd=Decimal("59580.58"),
-        equity_btc=Decimal("0.010"), available_funds_btc=Decimal("0.010"),
+        equity_btc=Decimal("0.0030"), available_funds_btc=Decimal("0.0030"),
         initial_margin_btc=exec_contracts.ZERO, maintenance_margin_btc=exec_contracts.ZERO,
         positions=(), open_orders=(), open_orders_complete=True, history_complete=True,
         recent_orders_by_label={}, recent_trades=(), tx_logs=(), tx_logs_complete=True,
         short_book=short_book, long_book=long_book, short_spec=short_spec, long_spec=long_spec,
-        portfolio_margining_enabled=True, margin_model="PM",
+        portfolio_margining_enabled=True, margin_model="segregated_pm",
     )
-    ok_funded, reason_funded = exec_policy._entry_capital_and_margin_ok(
-        episode=temp_ep, facts=facts_funded, target_qty_btc=Decimal("0.1"),
+    ok_low, reason_low = exec_policy._entry_capital_and_margin_ok(
+        episode=temp_ep, facts=facts_underfunded, target_qty_btc=Decimal("0.1"),
         paid_ep_outlay_btc=exec_contracts.ZERO, paid_unmatched_ep_outlay_btc=exec_contracts.ZERO,
-        unpaid_prot_cost_btc=unpaid_prot, effective_budget_btc=Decimal("0.0055"),
+        unpaid_prot_cost_btc=unpaid_prot, effective_budget_btc=Decimal("0"),
         config=cfg, apply_fixed_candidate_min_cash=False,
     )
-    assert ok_funded is True and reason_funded is None and m_req > Decimal("0.0060")
+    assert ok_low is False and reason_low == "AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ"
+    # 4. Liquidation risk (MM buffer < 2.5x) MUST still reject!
+    facts_mm = exec_contracts.ExchangeFacts(
+        asof_ms=t_eval, server_time_ms=t_eval, spot_usd=Decimal("59580.58"),
+        equity_btc=Decimal("0.0060"), available_funds_btc=Decimal("0.0050"),
+        initial_margin_btc=Decimal("0.0030"), maintenance_margin_btc=Decimal("0.0030"),
+        positions=(), open_orders=(), open_orders_complete=True, history_complete=True,
+        recent_orders_by_label={}, recent_trades=(), tx_logs=(), tx_logs_complete=True,
+        short_book=short_book, long_book=long_book, short_spec=short_spec, long_spec=long_spec,
+        portfolio_margining_enabled=True, margin_model="segregated_pm",
+    )
+    ok_mm, reason_mm = exec_policy._entry_capital_and_margin_ok(
+        episode=temp_ep, facts=facts_mm, target_qty_btc=Decimal("0.1"),
+        paid_ep_outlay_btc=exec_contracts.ZERO, paid_unmatched_ep_outlay_btc=exec_contracts.ZERO,
+        unpaid_prot_cost_btc=unpaid_prot, effective_budget_btc=Decimal("0"),
+        config=cfg, apply_fixed_candidate_min_cash=False,
+    )
+    assert ok_mm is False and reason_mm == "MARGIN_BUFFER_BELOW_MINIMUM"
+
+
+def test_dec03_end_to_end_coordinator_admits_with_real_balance_and_ignores_historical_loss_throttle(tmp_path):
+    """Full ExecutionCoordinator E2E replay of Dec 3 Put 59000/57000 @ 0.1 BTC with real 0.00604875 BTC balance."""
+    import test_astra_exec_p2_integration as p2
+
+    v_ok, adp_ok, _ws_ok = p2._make_live_spm_wire_adapter(
+        balance_btc=Decimal("0.00604875"), subaccount_id="284895"
+    )
+    t0 = v_ok.server_time_ms  # Replay at exact +9.056s after decision with 16h DTE
+    decided_at_ms = t0 - 9_056
+    exp_ms = t0 + 16 * 3_600_000
+    # Re-seed exact Dec 3 Put 59000/57000 contract & spot 59580.58 on the simulated S:PM venue
+    v_ok.spot_usd = Decimal("59580.58")
+    v_ok._specs["BTC-3DEC26-59000-P"] = exec_contracts.InstrumentSpec(
+        instrument_name="BTC-3DEC26-59000-P", kind="option", settlement_period="day",
+        strike_usd=Decimal("59000"), option_type="put", expiry_ms=exp_ms,
+        tick_size=Decimal("0.0001"), min_trade_amount=Decimal("0.1"),
+    )
+    v_ok._specs["BTC-3DEC26-57000-P"] = exec_contracts.InstrumentSpec(
+        instrument_name="BTC-3DEC26-57000-P", kind="option", settlement_period="day",
+        strike_usd=Decimal("57000"), option_type="put", expiry_ms=exp_ms,
+        tick_size=Decimal("0.0001"), min_trade_amount=Decimal("0.1"),
+    )
+    v_ok.set_book("BTC-3DEC26-59000-P", bid=Decimal("0.0039"), bid_amount=Decimal("5"), ask=Decimal("0.0041"), ask_amount=Decimal("5"), mark_price=Decimal("0.0040"))
+    v_ok.set_book("BTC-3DEC26-57000-P", bid=Decimal("0.0006"), bid_amount=Decimal("5"), ask=Decimal("0.0007"), ask_amount=Decimal("5"), mark_price=Decimal("0.00065"))
+    dos = tmp_path / "dos_dec03"
+    dos.mkdir(parents=True)
+    p2._build_p5_dossier(
+        dos,
+        dossier_id="Deribit_BTC_20261203T080000Z",
+        short_inst="BTC-3DEC26-59000-P",
+        long_inst="BTC-3DEC26-57000-P",
+        short_strike=59000,
+        long_strike=57000,
+        expiry_ms=exp_ms,
+        decided_at_ms=decided_at_ms,
+        credit_btc=Decimal("0.0032"),
+    )
+    st = p2.store.ExecutionStore(tmp_path / "dec03.sqlite3")
+    try:
+        # Even with legacy budget_cap_btc=0.004 and heavy historical realized losses (-0.010 BTC -> legacy B_eff=0),
+        # V2.0.2 Coordinator MUST NOT throttle admission when real account balance (0.00604875 BTC) covers PM margin!
+        st.set_capital_policy(entry_armed=True, budget_cap_btc=Decimal("0.004"), max_qty_btc=Decimal("0.1"), operator="op", now_ms=t0 - 10_000)
+        st.get_settled_pnl_btc = lambda: Decimal("-0.01000000")
+        coord = p2.coord_mod.ExecutionCoordinator(
+            mode="LIVE", env_tag="live", subaccount_id="284895", allow_main_account=True,
+            store=st, adapter=adp_ok, status_path=tmp_path / "dec03_status.json", dossier_root=dos,
+        )
+        coord.startup_init(now_ms=t0)
+        pub = coord.run_tick(now_ms=t0)
+        ep = st.get_latest_episode()
+        assert ep is not None, f"expected admission, reject={pub['capital_policy'].get('last_reject_reason')}"
+        assert ep.phase == exec_contracts.LifecyclePhase.TP_MANAGED
+        assert [c.purpose for c in st.get_commands(ep.episode_id)] == ["EP", "ES", "TP"]
+        assert pub["capital_policy"]["budget_gate_enabled"] is False
+        assert pub["capital_policy"]["budget_cap_btc"] is None
+        assert pub["capital_policy"]["effective_budget_btc"] is None
+        assert pub["capital_policy"]["pnl_settled_btc"] == "-0.01"
+    finally:
+        st.close()
 
 
 def test_current_hand_banner_displays_primary_transient_reject_reason():

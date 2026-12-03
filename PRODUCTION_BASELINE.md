@@ -17,7 +17,7 @@
 ## 2. Preserved Capital Policy & Drop-In Overrides
 
 Do NOT edit or remove existing host systemd drop-ins or overwrite capital authorization during deployment:
-- **Capital Authorization** (`exec_store.sqlite` `capital_auth`, inherited): `entry_armed=True`, `budget_cap_btc=0.004`, `max_qty_btc=0.1`, `auth_epoch=7`, historical settled baseline preserved (`pnl_settled_btc=-0.00050125`).
+- **Capital Authorization** (`exec_store.sqlite` `capital_auth`, inherited): `entry_armed=True`, `max_qty_btc=0.1`, `auth_epoch=7`, historical settled ledger preserved (`pnl_settled_btc=-0.00050125`). Since V2.0.2, independent `budget_cap_btc` / `effective_budget_btc` hard budget throttling is disabled (`budget_gate_enabled=false`; historical V1/2026-12-03 records retain their original attribution).
 - **Systemd Drop-Ins Preserved Across Upgrades**:
   - `/etc/systemd/system/astra-execution-coordinator.service.d/90-live-mainnet.conf` (`--mode LIVE --subaccount-id ... --allow-main-account`)
   - `/etc/systemd/system/astra-player-deal.service.d/90-live-production.conf` (`ASTRA_PLAYER_EXECUTION_MODE=LIVE`)

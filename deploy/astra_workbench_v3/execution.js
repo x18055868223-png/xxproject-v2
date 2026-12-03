@@ -497,7 +497,7 @@ export function execModel(status, { fixture = false, nowMs = Date.now(), fetched
   const acct = status?.account && typeof status.account === "object" ? status.account : null;
   const buffer = decNum(acct?.margin_buffer_ratio);
   const auth = status ? authOf(status) : null;
-  const effBudget = auth?.effective_budget_btc ?? auth?.b_eff_btc;
+  const maxQty = auth?.max_qty_btc;
   const hist = Array.isArray(status?.history_episodes) ? status.history_episodes : [];
   const slotOccupied = Boolean(status?.slot_occupancy?.occupied ?? ep);
   const lockedUnfilled = Array.isArray(status?.locked_unfilled_hands) ? status.locked_unfilled_hands : [];
@@ -513,8 +513,7 @@ export function execModel(status, { fixture = false, nowMs = Date.now(), fetched
       available: acct.available_funds_btc, equity: acct.equity_btc, balance: acct.balance_btc,
       buffer, bufferTone: isNum(buffer) && buffer < 2.5 ? "bad" : isNum(buffer) && buffer < 4 ? "warn" : "",
     } : null,
-    budget: auth && (isDec(effBudget) || isDec(auth.budget_cap_btc))
-      ? { eff: effBudget, cap: auth.budget_cap_btc } : null,
+    maxQty: isDec(maxQty) ? maxQty : null,
     last: hist[0] || null,
   };
 }
@@ -568,8 +567,8 @@ function renderHead(m, opts) {
     meta.push(`可用 ${fmtDec(m.account.available, "BTC")}`);
     if (isNum(m.account.buffer)) meta.push(h("span", { class: m.account.bufferTone ? `${m.account.bufferTone}-text` : "", text: `维持缓冲 ${m.account.buffer.toFixed(1)} 倍` }));
   }
-  if (m.budget && isDec(m.budget.eff) && (!m.shadowMode || (decNum(m.budget.cap) || 0) > 0 || nonZero(m.budget.eff))) {
-    meta.push(`风险预算 ${fmtDec(m.budget.eff)}${isDec(m.budget.cap) ? ` / ${fmtDec(m.budget.cap, "BTC")}` : " BTC"}`);
+  if (isDec(m.maxQty) && !m.shadowMode) {
+    meta.push(`单局上限 ${fmtDec(m.maxQty, "BTC")}`);
   }
   meta.push(h("span", { class: m.fresh.stale ? "warn-text" : "", text: m.fresh.text }));
   const right = h("div", { class: "exec-meta num" });

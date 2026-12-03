@@ -3923,7 +3923,7 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         assert ep_ok is not None and ep_ok.phase == contracts.LifecyclePhase.TP_MANAGED
         assert ep_ok.margin_model_at_entry == "segregated_pm"
         assert st_tp["account"]["candidate_min_cash_fixed_floor_applied"] is False
-        assert st_tp["account"]["candidate_min_cash_btc"] == "0.00601355"
+        assert st_tp["account"]["candidate_min_cash_btc"] == "0.00396187"
         cmds_entry = st_ok.get_commands(ep_ok.episode_id)
         assert [c.purpose for c in cmds_entry] == ["EP", "ES", "TP"]
         assert cmds_entry[0].filled_amount == D("0.1") and cmds_entry[1].filled_amount == D("0.1")
@@ -3948,8 +3948,8 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
     finally:
         st_ok.close()
 
-    # 2a. Negative 1: Dynamic M_req insufficient (0.0055 < 0.00606980 -> rejected at ADMIT, 0 orders)
-    v_low, adp_low, _ = _make_live_spm_wire_adapter(balance_btc=D("0.0055"))
+    # 2a. Negative 1: Dynamic M_req insufficient (0.0035 < 0.00400687 -> rejected at ADMIT, 0 orders)
+    v_low, adp_low, _ = _make_live_spm_wire_adapter(balance_btc=D("0.0035"))
     dos_low = tmp_path / "dos_low"
     _build_nov29_dossier(dos_low, v_low)
     st_low = store.ExecutionStore(tmp_path / "low.sqlite3")
@@ -3960,7 +3960,7 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         )
         c_low.startup_init(now_ms=v_low.server_time_ms)
         c_low.handle_capital_policy(
-            {"entry_armed": True, "budget_cap_btc": "0.0055", "max_qty_btc": "0.1", "operator": "op"},
+            {"entry_armed": True, "budget_cap_btc": "0.0035", "max_qty_btc": "0.1", "operator": "op"},
             now_ms=v_low.server_time_ms,
             run_tick_after=False,
         )
@@ -3968,7 +3968,7 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         assert c_low._last_reject_reason == "AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ"
         assert st_low.get_active_episode() is None
         assert st_low_tick["account"]["candidate_min_cash_fixed_floor_applied"] is False
-        assert st_low_tick["account"]["candidate_min_cash_btc"] == "0.0060698"
+        assert st_low_tick["account"]["candidate_min_cash_btc"] == "0.00400687"
         assert len(v_low.export_raw_trades()) == 0 and len(v_low.get_open_orders()) == 0
     finally:
         st_low.close()
