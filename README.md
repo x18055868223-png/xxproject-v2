@@ -1,6 +1,6 @@
 # xxproject V2
 
-**Local Market Dynamics Observatory + Conditional Underwriting Selection System (Deribit BTC Inverse Daily Credit Spreads).**
+**Local Market Dynamics Observatory + Conditional Underwriting Selection System (Deribit BTC Inverse Next-08:00-UTC Credit Spreads).**
 
 V2 establishes a clean, authoritative repository baseline distilled from V1 (`xxproject` @ V1 Final Frozen SHA `16c50238df32a87e4e356a12aed2c19275a4b756`), consolidating runtime code, release packaging, permanent regression fixtures, and eight authoritative documents without inheriting retired scripts or historical worktrees.
 

@@ -769,12 +769,18 @@ def archive_hand_admission_rejects(d, *, exec_status_path=None, rejects_path=Non
                 continue
         arch_path = hand / 'tracking' / 'admission_reject.json'
         existing = _valid_admission_reject_archive(hand)
+        # Write-once seal: once a hand has an archived TERMINAL admission reject (and no real live fill),
+        # never overwrite its primary terminal attribution with later post-TTL shadow events (e.g. M1/REVOKE).
+        if isinstance(existing, dict) and existing.get('kind') == 'TERMINAL':
+            continue
+        first_transient = entry.get('first_transient_reason') or last_transient
         payload = {
             'schema': 'hand_admission_reject_archive@1',
             'dossier_id': dossier_id,
             'hand_id': hand_id,
             'kind': eff_kind,
             'reason': eff_reason,
+            'first_transient_reason': first_transient,
             'last_transient_reason': last_transient,
             'final_unentered': True,
             'archived_basis': basis,
@@ -1358,7 +1364,8 @@ def link(d, hand, service, plan=None, *, _failure_hint=None, _proof_cache=None):
     return dict(state='LINK_UNVERIFIED', reason=reason)
 
 
-def _merge_index_points(archive_root, expiry_ms, at, *, public_fn=None):
+def _merge_index_points(archive_root, expiry_ms, at, *, public_fn=None,
+                        priority: str = 'background', allow_retry: bool = False):
     by_ts = {}
     closed_limit = min(at - dossier.MINUTE, expiry_ms)
     if archive_root is not None:
@@ -1378,7 +1385,11 @@ def _merge_index_points(archive_root, expiry_ms, at, *, public_fn=None):
                 except Exception:
                     pass
     try:
-        points = public_fn() if public_fn is not None else dossier.archive.Deribit().index_path()
+        if public_fn is not None:
+            points = public_fn()
+        else:
+            client = dossier.archive.Deribit()
+            points = _call_with_supported_kwargs(client.index_path, priority=priority, allow_retry=allow_retry)
         for item in points or ():
             if isinstance(item, (list, tuple)) and len(item) == 2:
                 t, v = item
@@ -1749,8 +1760,83 @@ def _episode_ard_state(frozen, episode, archive_root, index_path, tick, *, entry
         return None
 
 
+def _scan_check_tick_state(episode):
+    """Return (done_ticks, unknown_state) from existing events/check_*.json files.
+
+    `unknown_state[tick]` tracks `(count, latest_available_ms, max_points_len)` so transient
+    bar-publish lag retries once after 60s while permanent chart gaps throttle to the 5m grid
+    and avoid duplicate CONDITION_UNKNOWN file spam.
+    """
+    done_ticks: set[int] = set()
+    unknown_state: dict[int, tuple[int, int, int]] = {}
+    for p in (episode / 'events').glob('check_*.json'):
+        ev = optional(p)
+        if not isinstance(ev, dict):
+            continue
+        tick = ev.get('observed_at_ms')
+        if not isinstance(tick, int):
+            continue
+        kind = ev.get('kind')
+        if kind in {'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED'}:
+            done_ticks.add(tick)
+        elif kind == 'CONDITION_UNKNOWN':
+            avail = ev.get('available_at_ms') if isinstance(ev.get('available_at_ms'), int) else (
+                ev.get('recorded_at_ms') if isinstance(ev.get('recorded_at_ms'), int) else 0
+            )
+            pts = ((ev.get('body') or {}).get('path_used') or {}).get('points')
+            n_pts = len(pts) if isinstance(pts, list) else 0
+            prev = unknown_state.get(tick)
+            if prev is None:
+                unknown_state[tick] = (1, avail, n_pts)
+            else:
+                unknown_state[tick] = (prev[0] + 1, max(prev[1], avail), max(prev[2], n_pts))
+    return done_ticks, unknown_state
+
+
+def _tick_retry_due(tick: int, at: int, unknown_state: Mapping[int, tuple[int, int, int]], interval_ms: int) -> bool:
+    info = unknown_state.get(tick)
+    if info is None:
+        return True
+    count, last_avail, _max_pts = info
+    if (at - last_avail) < dossier.MINUTE:
+        return False
+    # One quick 60s retry only within the first 3m after tick (transient bar-publish lag).
+    if count == 1 and (at - tick) < 3 * dossier.MINUTE:
+        return True
+    # Thereafter retry strictly on the episode's 5m grid minute (0 extra Deribit calls on non-due minutes).
+    step_min = max(5, interval_ms // dossier.MINUTE)
+    elapsed_min = ((at - dossier.MINUTE) // dossier.MINUTE) - (tick // dossier.MINUTE)
+    return elapsed_min >= step_min and (elapsed_min % step_min) == 0
+
+
+def _episode_has_unchecked_due_tick(episode, at, *, respect_shadow_exit=True, throttle_unknown=False):
+    """Pure local check for whether an episode has at least one matured, due 5m grid tick."""
+    if respect_shadow_exit and _episode_has_shadow_exit(episode):
+        return False
+    frozen = optional(episode / 'condition.json')
+    if not isinstance(frozen, dict):
+        return False
+    contract = frozen.get('contract')
+    clock_cfg = frozen.get('check_clock')
+    if not isinstance(contract, dict) or not isinstance(clock_cfg, dict):
+        return False
+    expiry_ms = contract.get('expiry_ms')
+    first_at_ms = clock_cfg.get('first_at_ms')
+    interval_ms = clock_cfg.get('interval_ms')
+    if not (isinstance(expiry_ms, int) and isinstance(first_at_ms, int) and isinstance(interval_ms, int) and interval_ms > 0):
+        return False
+    limit = min(at - dossier.MINUTE, expiry_ms - 1)
+    if limit < first_at_ms:
+        return False
+    done_ticks, unknown_state = _scan_check_tick_state(episode)
+    return any(
+        tick not in done_ticks and (not throttle_unknown or _tick_retry_due(tick, at, unknown_state, interval_ms))
+        for tick in range(first_at_ms, limit + 1, interval_ms)
+    )
+
+
 def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive_root=None,
-                    series_rows=None, latest_point=None, respect_shadow_exit=True):
+                    series_rows=None, latest_point=None, respect_shadow_exit=True, throttle_unknown=False):
     """Run due grid condition checks idempotently without duplicating existing ticks."""
     if respect_shadow_exit and _episode_has_shadow_exit(episode):
         return [], None
@@ -1759,10 +1845,15 @@ def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive
     frozen = optional(episode / 'condition.json')
     if frozen is None:
         return [], None
+    if not _episode_has_unchecked_due_tick(
+        episode, at, respect_shadow_exit=respect_shadow_exit, throttle_unknown=throttle_unknown
+    ):
+        return [], None
     if index_path is None:
         try:
             expiry = frozen['contract']['expiry_ms']
-            index_path = _merge_index_points(archive_root, expiry, at)
+            index_path = _merge_index_points(
+                archive_root, expiry, at, priority='foreground', allow_retry=True)
             if not index_path['points']:
                 return [], 'index_path_unavailable'
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1774,21 +1865,31 @@ def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive
         with dossier.writer(episode):
             if respect_shadow_exit and _episode_has_shadow_exit(episode):
                 return [], None
-            done_ticks = {
-                ev.get('observed_at_ms')
-                for p in (episode / 'events').glob('check_*.json')
-                if (ev := optional(p)) and ev.get('kind') in {'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED'}
-            }
+            done_ticks, unknown_state = _scan_check_tick_state(episode)
             checked_events = []
+            need_ard = bool(frozen.get('ard_basis'))
+            entry_ms = frozen.get('entry_at_ms')
+            raw_pts = index_path.get('points') if isinstance(index_path, dict) else []
             for tick in range(clock_cfg['first_at_ms'], limit + 1, clock_cfg['interval_ms']):
                 if tick in done_ticks:
                     continue
-                ard_state = _episode_ard_state(
-                    frozen, episode, archive_root, index_path, tick,
-                    series_rows=series_rows, latest_point=latest_point,
+                if throttle_unknown and not _tick_retry_due(tick, at, unknown_state, clock_cfg['interval_ms']):
+                    continue
+                unk_info = unknown_state.get(tick)
+                if unk_info is not None and isinstance(entry_ms, int) and isinstance(raw_pts, list):
+                    cur_pts_cnt = sum(1 for pt in raw_pts if isinstance(pt, (list, tuple)) and len(pt) == 2 and isinstance(pt[0], int) and entry_ms < pt[0] <= tick)
+                    # If a prior CONDITION_UNKNOWN already observed >= cur_pts_cnt points, no missing bar arrived: skip writing duplicate file.
+                    if cur_pts_cnt <= unk_info[2]:
+                        continue
+                ard_state = (
+                    _episode_ard_state(
+                        frozen, episode, archive_root, index_path, tick,
+                        series_rows=series_rows, latest_point=latest_point,
+                    )
+                    if need_ard else None
                 )
                 ev = d.check(episode, index_path, tick, available=at,
-                             ard=(ard_state['facts'] if frozen.get('ard_basis') and ard_state and ard_state['comparison'].get('same_measure') else None))
+                             ard=(ard_state['facts'] if need_ard and ard_state and ard_state['comparison'].get('same_measure') else None))
                 checked_events.append(dict(event_id=ev['event_id'], kind=ev['kind'], observed_at_ms=tick))
             return checked_events, None
     except BlockingIOError:
@@ -1818,11 +1919,17 @@ def check_open(d, archive_root, *, exec_status_path=None):
             if origin['hand_id'] != hand.name or origin['dossier_id'] != hand.parent.parent.name:
                 raise Blocked('condition_check_link_identity_mismatch')
             episode = hand.parent.parent / 'episodes' / dossier.key(origin['dossier_episode_id'])
+            if not _episode_has_unchecked_due_tick(
+                episode, at, respect_shadow_exit=respect_shadow_exit, throttle_unknown=True
+            ):
+                rows.append(dict(hand_id=hand.name, checks=[], error=None))
+                continue
             if expiry not in paths:
-                paths[expiry] = _merge_index_points(archive_root, expiry, at)
+                paths[expiry] = _merge_index_points(
+                    archive_root, expiry, at, priority='foreground', allow_retry=True)
             checks, error = _run_due_checks(
                 d, episode, at, index_path=paths[expiry], archive_root=archive_root,
-                respect_shadow_exit=respect_shadow_exit)
+                respect_shadow_exit=respect_shadow_exit, throttle_unknown=True)
             rows.append(dict(hand_id=hand.name, checks=checks, error=error))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             rows.append(dict(hand_id=hand.name, checks=[], error=getattr(exc, 'code', type(exc).__name__)))

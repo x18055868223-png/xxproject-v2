@@ -241,12 +241,25 @@ def _validate_snapshot(snapshot: Mapping[str, Any]) -> None:
 def _financial_replay(snapshot: Mapping[str, Any], raw_payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
     contract, economics, fee = snapshot["contract"], snapshot["economics"], snapshot["fee"]
     credit = snapshot["market"]["quote"]["credit_btc"]
-    expected = credit - fee["amount_btc"] if credit is not None and fee["amount_btc"] is not None else None
-    # Older genuine freezes have loss_budget_btc only. Validate that native
-    # field without backfilling or upgrading the historical snapshot.
-    for name in ("loss_budget_btc", "net_credit_after_fee_btc"):
-        if name in economics and economics[name] != expected:
+    is_cond = fee.get("delivery_fee_status") == "conditional_itm"
+    if is_cond:
+        entry_fee = fee.get("entry_fee_btc")
+        expected_entry = credit - entry_fee if credit is not None and entry_fee is not None else None
+        if fee.get("amount_btc") is not None or fee.get("delivery_fee_btc") is not None:
+            raise ValueError("replay_conditional_fee_must_be_null")
+        if economics.get("net_credit_after_entry_fee_btc") != expected_entry:
             raise ValueError("replay_credit_fee_mismatch")
+        for name in ("loss_budget_btc", "net_credit_after_fee_btc"):
+            if name in economics and economics[name] is not None:
+                raise ValueError("replay_credit_fee_mismatch")
+        expected = None
+    else:
+        expected = credit - fee["amount_btc"] if credit is not None and fee["amount_btc"] is not None else None
+        # Older genuine freezes have loss_budget_btc only. Validate that native
+        # field without backfilling or upgrading the historical snapshot.
+        for name in ("loss_budget_btc", "net_credit_after_fee_btc"):
+            if name in economics and economics[name] != expected:
+                raise ValueError("replay_credit_fee_mismatch")
     if economics["visible_credit_btc"] != credit:
         raise ValueError("replay_visible_credit_mismatch")
     mu = snapshot["risk"].get("mu_btc")
@@ -255,12 +268,21 @@ def _financial_replay(snapshot: Mapping[str, Any], raw_payload: Mapping[str, Any
         raise ValueError("replay_risk_mismatch")
     if margin is not None and not math.isclose(margin, economics["reference_margin_btc"], abs_tol=1e-12):
         raise ValueError("replay_margin_mismatch")
+    sp_s, sp_l, df_rate, df_cap = core.snapshot_delivery_periods(snapshot)
     for row in snapshot["liability"]["payout_table"]:
         payout = core.inverse_spread_payout(contract["side"], contract["short_strike_usd"],
             contract["long_strike_usd"], row["settlement_usd"], contract["quantity_btc"])
         if not math.isclose(payout, row["payout_btc"], rel_tol=1e-12, abs_tol=1e-12):
             raise ValueError("replay_native_payout_mismatch")
-        net = core.static_cashflow(credit, payout, fee["amount_btc"])["static_net_btc"]
+        if is_cond and fee.get("entry_fee_btc") is not None:
+            sc_deliv = core.conditional_delivery_fee_btc(
+                contract["side"], contract["short_strike_usd"], contract["long_strike_usd"],
+                row["settlement_usd"], contract["quantity_btc"],
+                short_period=sp_s, long_period=sp_l, rate_btc_per_unit=df_rate, cap_payoff_ratio=df_cap,
+            )
+            net = core.static_cashflow(credit, payout, fee["entry_fee_btc"] + sc_deliv)["static_net_btc"]
+        else:
+            net = core.static_cashflow(credit, payout, fee["amount_btc"])["static_net_btc"]
         if (net is None) != (row["static_net_btc"] is None) or (net is not None and not math.isclose(
                 net, row["static_net_btc"], abs_tol=1e-12)):
             raise ValueError("replay_static_cashflow_mismatch")

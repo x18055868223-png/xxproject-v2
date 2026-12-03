@@ -22,6 +22,7 @@ try:
     from . import astra_level_behaviour_v1 as levels
     from . import astra_player_condition_v1 as condition, astra_player_input_v1 as player
     from . import astra_research_archive_v1 as archive
+    from . import astra_underwriting_v20 as underwriting
 except ImportError:
     import astra_commercial_math_v17 as cash
     import astra_evidence_qual_v1 as evidence_qual
@@ -29,6 +30,7 @@ except ImportError:
     import astra_player_condition_v1 as condition
     import astra_player_input_v1 as player
     import astra_research_archive_v1 as archive
+    import astra_underwriting_v20 as underwriting
 
 
 DAY, MINUTE = 86_400_000, 60_000
@@ -1555,8 +1557,24 @@ class Dossiers:
                                    max_depth_usd=max((x['depth_usd'] for x in trace['episodes']), default=0))
                 payout = cash.inverse_spread_payout(side, c['short_strike_usd'], c['long_strike_usd'], delivery,
                                                    c['quantity_btc']) if delivery else None
+                fee_vals = player.values(case, 'L2.fee') or {}
+                fee_rule = fee_vals.get('delivery_fee_rule') if isinstance(fee_vals.get('delivery_fee_rule'), Mapping) else {}
+                sp_map = fee_rule.get('settlement_periods') if isinstance(fee_rule.get('settlement_periods'), Mapping) else {}
+                c_sps = c.get('settlement_periods') if isinstance(c.get('settlement_periods'), Mapping) else {}
+                sp_s = sp_map.get('short') or c_sps.get('short') or c.get('settlement_period')
+                sp_l = sp_map.get('long') or c_sps.get('long') or c.get('settlement_period')
+                delivery_fee_btc = (
+                    underwriting.conditional_delivery_fee_btc(
+                        side, c['short_strike_usd'], c['long_strike_usd'], delivery, c['quantity_btc'],
+                        short_period=sp_s, long_period=sp_l,
+                        rate_btc_per_unit=float(fee_rule.get('rate_btc_per_unit') or underwriting.DEFAULT_DELIVERY_FEE_RATE_BTC),
+                        cap_payoff_ratio=float(fee_rule.get('cap_payoff_ratio') or underwriting.DEFAULT_DELIVERY_FEE_CAP_RATIO),
+                    )
+                    if delivery else None
+                )
                 pair[side] = dict(contract=c, initial_margin_usd=abs(card['index_usd'] - c['short_strike_usd']),
                                   remaining_ms=expiry - start, path=summary, delivery_payout_btc=payout,
+                                  delivery_fee_btc=delivery_fee_btc,
                                   quote=player.entry(case, 'L2.quote'), economics_estimate=player.entry(case, 'L1.economics'),
                                   executable_net_return_btc=None)
             put = pair['put']['delivery_payout_btc'] if 'put' in pair else None
@@ -1601,7 +1619,8 @@ class Dossiers:
                 if player.number(raw_credit) is not None:
                     t0_credit = raw_credit
                     if chosen in pair and pair[chosen]['delivery_payout_btc'] is not None:
-                        shadow_net = round(t0_credit - pair[chosen]['delivery_payout_btc'], 8)
+                        deliv_fee = pair[chosen].get('delivery_fee_btc') or 0.0
+                        shadow_net = round(t0_credit - pair[chosen]['delivery_payout_btc'] - deliv_fee, 8)
                 ep_id = (link_rec.get('origin') or {}).get('dossier_episode_id')
                 ep_dir = (folder / 'episodes' / key(ep_id)) if ep_id else None
                 if not fixture and ep_dir is not None and (ep_dir / 'condition.json').is_file():

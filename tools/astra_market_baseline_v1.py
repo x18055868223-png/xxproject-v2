@@ -171,6 +171,10 @@ def from_capture(snapshot: Mapping[str, Any], raw_market: Mapping[str, Any]) -> 
         return {"schema": SCHEMA, "basis_cn": BASIS_CN, "status": "unknown",
                 "reasons": [name + "_missing" for name in missing], "probabilities": None}
     economics = snapshot.get("economics") or {}
+    fee = snapshot.get("fee") or {}
+    net_credit_val = economics.get("net_credit_after_fee_btc")
+    if net_credit_val is None and fee.get("delivery_fee_status") == "conditional_itm":
+        net_credit_val = economics.get("net_credit_after_entry_fee_btc")
     short_book = raw_market.get("short_book") or {}
     long_book = raw_market.get("long_book") or {}
     forward = _num(short_book.get("underlying_price")) or _num(long_book.get("underlying_price"))
@@ -182,5 +186,5 @@ def from_capture(snapshot: Mapping[str, Any], raw_market: Mapping[str, Any]) -> 
         short_delta=(short_book.get("greeks") or {}).get("delta"),
         long_delta=(long_book.get("greeks") or {}).get("delta"),
         short_mark_btc=short_book.get("mark_price"), long_mark_btc=long_book.get("mark_price"),
-        net_credit_btc=economics.get("net_credit_after_fee_btc"), width_usd=contract.get("width_usd"),
+        net_credit_btc=net_credit_val, width_usd=contract.get("width_usd"),
     )

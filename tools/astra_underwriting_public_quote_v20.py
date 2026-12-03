@@ -121,50 +121,93 @@ def _pair_sync_reasons(books: dict[str, Any], receipts: dict[str, int], now_ms: 
 
 FEE_FROM_BOOKS = "public_taker_capped_daily_delivery_zero"
 FEE_FROM_MARKS = "public_taker_capped_daily_delivery_zero_at_mark"
+FEE_FROM_BOOKS_CONDITIONAL = "public_taker_capped_conditional_itm_delivery"
+FEE_FROM_MARKS_CONDITIONAL = "public_taker_capped_conditional_itm_delivery_at_mark"
 
 
 def configured_fee(metadata: dict[str, Any], books: dict[str, Any], short_instrument: str,
                    long_instrument: str, quantity_btc: float) -> dict[str, Any]:
-    """Configured daily-option fee: per entry leg min(taker_commission, 12.5% x price) x qty, delivery 0.
+    """Configured option fee for next-08:00-UTC day/week/month contracts.
 
-    Priced on the displayed depth the entry would consume; when a book cannot fill the
-    quantity, on each leg's mark price instead (said so in assumption_basis). Raises
-    ValueError when neither is available or the expiry is not daily.
+    Entry leg fee is always priced deterministically on displayed depth (or mark price fallback):
+    min(taker_commission, 12.5% x price) x qty.
+    - Daily options (`day`): delivery fee is explicitly 0 (`covers: ["entry", "delivery"]`).
+    - Weekly/monthly options (`week`/`month`): expiry delivery fee is conditional on ITM settlement
+      (`delivery_fee_btc: None`, `amount_btc: None`, `delivery_fee_status: "conditional_itm"`,
+      `covers: ["entry"]`) — never hardcoded as certain delivery fee and never disguised as 0.
     """
     candidate = {"short_metadata": metadata["short"], "long_metadata": metadata["long"],
                  "short_name": short_instrument, "long_name": long_instrument}
     if not books.get("short") or not books.get("long"):
         raise ValueError("both leg books are required for the configured fee")
+    used_marks = False
     try:
         detail = fee_math._entry_fee(candidate, {short_instrument: books["short"],
                                                  long_instrument: books["long"]}, quantity_btc)
-        basis = FEE_FROM_BOOKS
     except ValueError:
         detail = _entry_fee_at_mark(metadata, books, quantity_btc)
-        basis = FEE_FROM_MARKS
-    if detail["total_fee_btc"] < 0:
+        used_marks = True
+    if detail["entry_fee_btc"] < 0 or (detail["total_fee_btc"] is not None and detail["total_fee_btc"] < 0):
         raise ValueError("negative configured fee")
-    return {"basis": "configured_assumption", "assumption_basis": basis,
-            "amount_btc": detail["total_fee_btc"], "entry_fee_btc": detail["entry_fee_btc"],
-            "delivery_fee_btc": detail["delivery_fee_btc"], "covers": ["entry", "delivery"],
-            "detail": detail}
+    is_cond = detail.get("delivery_fee_status") == "conditional_itm"
+    basis = (
+        (FEE_FROM_MARKS_CONDITIONAL if used_marks else FEE_FROM_BOOKS_CONDITIONAL)
+        if is_cond
+        else (FEE_FROM_MARKS if used_marks else FEE_FROM_BOOKS)
+    )
+    out = {
+        "basis": "configured_assumption",
+        "assumption_basis": basis,
+        "amount_btc": detail["total_fee_btc"],
+        "entry_fee_btc": detail["entry_fee_btc"],
+        "delivery_fee_btc": detail["delivery_fee_btc"],
+        "covers": list(detail.get("covers") or ["entry", "delivery"]),
+        "detail": detail,
+    }
+    if is_cond:
+        out["delivery_fee_status"] = "conditional_itm"
+        out["delivery_fee_rule"] = detail["delivery_fee_rule"]
+    return out
 
 
 def _entry_fee_at_mark(metadata: dict[str, Any], books: dict[str, Any], quantity_btc: float) -> dict[str, Any]:
     legs = {}
+    periods: dict[str, str] = {}
     for leg, action in (("short", "sell_bid"), ("long", "buy_ask")):
         meta = metadata[leg]
-        if meta.get("settlement_period") != "day":
-            raise ValueError("only explicit daily-option zero-delivery-fee replay is supported")
+        sp = str(meta.get("settlement_period") or "").strip().lower()
+        if sp not in core.SUPPORTED_SETTLEMENT_PERIODS:
+            raise ValueError("unsupported settlement_period for configured fee replay")
+        periods[leg] = sp
         taker = fee_math._number(f"{leg} taker_commission", meta.get("taker_commission"))
         mark = fee_math._number(f"{leg} mark_price", (books.get(leg) or {}).get("mark_price"), positive=True)
         rate = min(taker, 0.125 * mark)
         legs[leg] = {"action": action, "price_source": "mark_price", "mark_price_btc": mark,
                      "fee_rate_btc": rate, "fee_btc": rate * quantity_btc}
     total = legs["short"]["fee_btc"] + legs["long"]["fee_btc"]
-    return {"entry_fee_btc": total, "delivery_fee_btc": 0.0, "total_fee_btc": total,
-            "delivery_fee_rule": "daily_option_expiry_delivery_fee_zero_explicit", "legs": legs,
-            "formula": "sum(min(taker_commission, 12.5% * mark_price) * quantity) per entry leg; daily delivery fee = 0"}
+    if periods["short"] == "day" and periods["long"] == "day":
+        return {"entry_fee_btc": total, "delivery_fee_btc": 0.0, "delivery_fee_status": "exempt_daily_option",
+                "total_fee_btc": total, "covers": ["entry", "delivery"],
+                "delivery_fee_rule": "daily_option_expiry_delivery_fee_zero_explicit", "legs": legs,
+                "formula": "sum(min(taker_commission, 12.5% * mark_price) * quantity) per entry leg; daily delivery fee = 0"}
+    rate = float(metadata["short"].get("delivery_fee_rate") or metadata["long"].get("delivery_fee_rate") or core.DEFAULT_DELIVERY_FEE_RATE_BTC)
+    return {
+        "entry_fee_btc": total,
+        "delivery_fee_btc": None,
+        "delivery_fee_status": "conditional_itm",
+        "total_fee_btc": None,
+        "covers": ["entry"],
+        "delivery_fee_rule": {
+            "status": "conditional_itm",
+            "rate_btc_per_unit": rate,
+            "cap_payoff_ratio": core.DEFAULT_DELIVERY_FEE_CAP_RATIO,
+            "charged_only_if_itm": True,
+            "max_per_leg_btc": round(rate * quantity_btc, 8),
+            "settlement_periods": periods,
+        },
+        "legs": legs,
+        "formula": "entry = sum(min(taker_commission, 12.5% * mark_price) * quantity); expiry delivery fee is conditional on ITM settlement (min(0.00015, 12.5% * unit_payoff) * qty per ITM leg; 0 if OTM)",
+    }
 
 
 def capture_candidate(short_instrument: str, long_instrument: str, quantity_btc: float,

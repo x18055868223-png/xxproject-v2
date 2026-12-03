@@ -333,12 +333,8 @@ def test_f7_persisted_per_hand_rejects_workbench_unfilled_no_smear_and_audit_sep
     db_path = st.db_path
     status_path = coord.status_path
     try:
-        # Force effective budget / min-cash failure cleanly on hand1
-        coord.handle_capital_policy(
-            {"entry_armed": True, "budget_cap_btc": "0.0010", "max_qty_btc": "0.1", "operator": "op"},
-            now_ms=t_now,
-            run_tick_after=False,
-        )
+        # Force tight real account funds / min-cash failure cleanly on hand1
+        venue.cash_balance_btc = p2_int.D("0.0010")
         p2_int._build_p5_dossier(
             dos_root, dossier_id="Deribit_BTC_20261124T080000Z", hand_id="hand_a" + "0" * 19,
             ep_id="ep_f7_1", expiry_ms=exp_ms, decided_at_ms=t_now - 10_000,
@@ -349,12 +345,8 @@ def test_f7_persisted_per_hand_rejects_workbench_unfilled_no_smear_and_audit_sep
         assert rej1["kind"] == "TRANSIENT"
         assert rej1["last_transient_reason"] == rej1["reason"]
 
-        # Advance past 180s window while budget recovers -> transitions TRANSIENT -> TERMINAL preserving last_transient_reason
-        coord.handle_capital_policy(
-            {"entry_armed": True, "budget_cap_btc": "0.5000", "max_qty_btc": "0.1", "operator": "op"},
-            now_ms=t_now + 1000,
-            run_tick_after=False,
-        )
+        # Advance past 180s window while funds recover -> transitions TRANSIENT -> TERMINAL preserving last_transient_reason
+        venue.cash_balance_btc = p2_int.D("0.5000")
         t_late = t_now + 200_000
         venue.set_server_time(t_late)
         res2 = coord.run_tick(now_ms=t_late)
@@ -363,12 +355,8 @@ def test_f7_persisted_per_hand_rejects_workbench_unfilled_no_smear_and_audit_sep
         assert rej1_term["kind"] == "TERMINAL"
         assert rej1_term["last_transient_reason"] == rej1["reason"]
 
-        # Add a fresh 2nd hand rejected under tight budget -> hand1 stays preserved, separate per-hand entry for hand2
-        coord.handle_capital_policy(
-            {"entry_armed": True, "budget_cap_btc": "0.0010", "max_qty_btc": "0.1", "operator": "op"},
-            now_ms=t_late,
-            run_tick_after=False,
-        )
+        # Add a fresh 2nd hand rejected under tight funds -> hand1 stays preserved, separate per-hand entry for hand2
+        venue.cash_balance_btc = p2_int.D("0.0010")
         hid2 = "hand_b" + "0" * 19
         p2_int._build_p5_dossier(
             dos_root, dossier_id="Deribit_BTC_20261125T080000Z", hand_id=hid2,
@@ -394,12 +382,8 @@ def test_f7_persisted_per_hand_rejects_workbench_unfilled_no_smear_and_audit_sep
         )
         coord_re.startup_init(now_ms=t_late + 1_500)
         assert coord_re._hand_rejects[hid1]["last_transient_reason"] == rej1["reason"]
-        # Restoring budget admits hid2 and clears hid2's reject while keeping hid1's terminal reject
-        coord_re.handle_capital_policy(
-            {"entry_armed": True, "budget_cap_btc": "0.5000", "max_qty_btc": "0.1", "operator": "op"},
-            now_ms=t_late + 2_000,
-            run_tick_after=False,
-        )
+        # Restoring real account funds admits hid2 and clears hid2's reject while keeping hid1's terminal reject
+        venue.cash_balance_btc = p2_int.D("0.5000")
         res_admit = coord_re.run_tick(now_ms=t_late + 3_000)
         assert st_re.get_active_episode() is not None and st_re.get_active_episode().hand_id == hid2
         assert hid2 not in res_admit["hand_admission_rejects"]

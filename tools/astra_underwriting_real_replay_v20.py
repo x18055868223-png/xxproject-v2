@@ -147,18 +147,45 @@ def _entry_fee(candidate: Mapping[str, Any], books: Mapping[str, Mapping[str, An
         _number("long taker_commission", long_meta.get("taker_commission")),
         bid=False,
     )
-    if short_meta.get("settlement_period") != "day" or long_meta.get("settlement_period") != "day":
-        raise ValueError("only explicit daily-option zero-delivery-fee replay is supported")
+    short_sp = str(short_meta.get("settlement_period") or "").strip().lower()
+    long_sp = str(long_meta.get("settlement_period") or "").strip().lower()
+    if short_sp not in core.SUPPORTED_SETTLEMENT_PERIODS or long_sp not in core.SUPPORTED_SETTLEMENT_PERIODS:
+        raise ValueError("unsupported settlement_period for configured fee replay")
+    entry_fee = short_fee + long_fee
+    if short_sp == "day" and long_sp == "day":
+        return {
+            "entry_fee_btc": entry_fee,
+            "delivery_fee_btc": 0.0,
+            "delivery_fee_status": "exempt_daily_option",
+            "total_fee_btc": entry_fee,
+            "covers": ["entry", "delivery"],
+            "delivery_fee_rule": "daily_option_expiry_delivery_fee_zero_explicit",
+            "legs": {
+                "short": {"action": "sell_bid", "fills": short_fills, "fee_btc": short_fee},
+                "long": {"action": "buy_ask", "fills": long_fills, "fee_btc": long_fee},
+            },
+            "formula": "sum(min(taker_commission, 12.5% * option_price) * consumed_quantity) per entry leg; daily delivery fee = 0",
+        }
+    rate = float(short_meta.get("delivery_fee_rate") or long_meta.get("delivery_fee_rate") or core.DEFAULT_DELIVERY_FEE_RATE_BTC)
     return {
-        "entry_fee_btc": short_fee + long_fee,
-        "delivery_fee_btc": 0.0,
-        "total_fee_btc": short_fee + long_fee,
-        "delivery_fee_rule": "daily_option_expiry_delivery_fee_zero_explicit",
+        "entry_fee_btc": entry_fee,
+        "delivery_fee_btc": None,
+        "delivery_fee_status": "conditional_itm",
+        "total_fee_btc": None,
+        "covers": ["entry"],
+        "delivery_fee_rule": {
+            "status": "conditional_itm",
+            "rate_btc_per_unit": rate,
+            "cap_payoff_ratio": core.DEFAULT_DELIVERY_FEE_CAP_RATIO,
+            "charged_only_if_itm": True,
+            "max_per_leg_btc": round(rate * quantity_btc, 8),
+            "settlement_periods": {"short": short_sp, "long": long_sp},
+        },
         "legs": {
             "short": {"action": "sell_bid", "fills": short_fills, "fee_btc": short_fee},
             "long": {"action": "buy_ask", "fills": long_fills, "fee_btc": long_fee},
         },
-        "formula": "sum(min(taker_commission, 12.5% * option_price) * consumed_quantity) per entry leg; daily delivery fee = 0",
+        "formula": "entry = sum(min(taker_commission, 12.5% * option_price) * consumed_quantity); expiry delivery fee is conditional on ITM settlement (min(0.00015, 12.5% * unit_payoff) * qty per ITM leg; 0 if OTM)",
     }
 
 
@@ -213,9 +240,12 @@ def build_payload(
             "amount_btc": fee_detail["total_fee_btc"],
             "entry_fee_btc": fee_detail["entry_fee_btc"],
             "delivery_fee_btc": fee_detail["delivery_fee_btc"],
-            "covers": ["entry", "delivery"],
+            "covers": list(fee_detail.get("covers") or ["entry", "delivery"]),
             "detail": fee_detail,
         }
+        if fee_detail.get("delivery_fee_status") == "conditional_itm":
+            fee["delivery_fee_status"] = "conditional_itm"
+            fee["delivery_fee_rule"] = deepcopy(fee_detail["delivery_fee_rule"])
     else:
         raise ValueError("unsupported fee_basis")
 

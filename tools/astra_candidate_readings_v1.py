@@ -186,6 +186,10 @@ def _fee_basis_cn(fee: Mapping[str, Any]) -> str:
         return "按公开 taker 费率估算（按两腿标记价，入场两腿；日期权交割费为 0），非账户实际费用"
     if assumption == "public_taker_capped_daily_delivery_zero":
         return "按公开 taker 费率估算（含入场两腿；日期权交割费为 0），非账户实际费用"
+    if assumption == "public_taker_capped_conditional_itm_delivery_at_mark":
+        return "按公开 taker 费率估算入场两腿（按标记价）；周/月合约实值到期另计条件性交割费（每腿≤0.00015 BTC 且≤赔付12.5%，虚值到期为 0），非账户实际费用"
+    if assumption == "public_taker_capped_conditional_itm_delivery":
+        return "按公开 taker 费率估算入场两腿；周/月合约实值到期另计条件性交割费（每腿≤0.00015 BTC 且≤赔付12.5%，虚值到期为 0），非账户实际费用"
     if basis == "configured_assumption" or assumption:
         return f"配置假设（{assumption or basis}），非账户实际费用"
     return "费用未知"
@@ -205,15 +209,27 @@ def pricing(item: Mapping[str, Any], *, move: Mapping[str, Any], by_expiry_row: 
     usd = (lambda v: v * spot if v is not None and spot else None)
     qty = _num(contract.get("quantity_btc")) or 1.0
     credit = _num(eco.get("visible_credit_btc"))
+    is_cond_delivery = fee.get("delivery_fee_status") == "conditional_itm"
     net = _num(eco.get("net_credit_after_fee_btc"))
-    # the fee is what the net credit deducted (all hold fees; equals snapshot.fee.amount_btc)
-    # never the entry fee alone: a snapshot with an incomplete fee says the total is unknown
-    fee_btc = credit - net if credit is not None and net is not None else _num(fee.get("amount_btc"))
-    if net is None and credit is not None and fee_btc is not None:
-        net = credit - fee_btc
-    net_usd = _num(eco.get("net_credit_after_fee_usd_at_spot"))
-    if net_usd is None:
-        net_usd = usd(net)
+    # Fixed hold fees use net_credit_after_fee_btc / fee.amount_btc.
+    # Weekly/monthly next-08:00-UTC contracts have a known entry fee + conditional ITM delivery fee:
+    # use net_credit_after_entry_fee_btc / entry_fee_btc and flag delivery_fee_conditional=True.
+    # Truly unknown / incomplete fees remain None (fail closed).
+    if net is None and is_cond_delivery:
+        fee_btc = _num(fee.get("entry_fee_btc"))
+        net = _num(eco.get("net_credit_after_entry_fee_btc"))
+        if net is None and credit is not None and fee_btc is not None:
+            net = credit - fee_btc
+        net_usd = _num(eco.get("net_credit_after_entry_fee_usd_at_spot"))
+        if net_usd is None:
+            net_usd = usd(net)
+    else:
+        fee_btc = credit - net if credit is not None and net is not None else _num(fee.get("amount_btc"))
+        if net is None and credit is not None and fee_btc is not None:
+            net = credit - fee_btc
+        net_usd = _num(eco.get("net_credit_after_fee_usd_at_spot"))
+        if net_usd is None:
+            net_usd = usd(net)
     short_mark, long_mark = _num(marks.get("short_mark_btc")), _num(marks.get("long_mark_btc"))
     # the market's own price of the spread (the same definition as decision_reduction R1)
     mark_spread = (short_mark - long_mark) * qty if short_mark is not None and long_mark is not None else None
@@ -245,6 +261,7 @@ def pricing(item: Mapping[str, Any], *, move: Mapping[str, Any], by_expiry_row: 
     reserve = unsuitable.reservation(mark_spread, fee_btc, credit, books.get("short"), books.get("long"), qty, spot)
     return {"credit_btc": credit, "credit_usd": usd(credit), "fee_btc": fee_btc, "fee_usd": usd(fee_btc),
             "fee_assumed": assumed, "fee_basis_cn": _fee_basis_cn(fee),
+            "delivery_fee_conditional": is_cond_delivery,
             "net_credit_btc": net, "net_credit_usd": net_usd,
             "mark_spread_btc": mark_spread, "mark_spread_usd": mark_spread_usd,
             "edge_usd": usd(edge_btc), "spread_cost_usd": usd(spread_cost_btc),

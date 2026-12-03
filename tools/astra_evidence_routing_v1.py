@@ -491,8 +491,17 @@ def _snapshot_units(units: list[dict[str, Any]], binding: Mapping[str, Any], sna
          reason_cn=f"两腿可见权利金{_fmt_btc(economics.get('visible_credit_btc')) or '缺失'}，是Q2补偿账入口。",
          trace_refs=["snapshot.market.quote.exchange_times_ms", "quote_fee_deterministic_responsibility.visible_credit_btc"])
 
-    fee_ok = fee.get("amount_btc") is not None
-    _add(units, binding, source_asset="fee", source_ref="snapshot.fee.amount_btc",
+    is_cond_fee = fee.get("delivery_fee_status") == "conditional_itm"
+    eff_fee_val = fee.get("amount_btc") if fee.get("amount_btc") is not None else (
+        fee.get("entry_fee_btc") if is_cond_fee else None
+    )
+    fee_ok = eff_fee_val is not None
+    fee_reason_cn = (
+        f"入场两腿费用{_fmt_btc(eff_fee_val)}，周/月合约实值到期另计条件性交割费（虚值为0），修正Q2净补偿。"
+        if is_cond_fee and fee_ok else
+        f"持有到期费用{_fmt_btc(eff_fee_val) or '缺失'}，覆盖{_fee_covers_cn(fee.get('covers'))}，修正Q2净补偿。"
+    )
+    _add(units, binding, source_asset="fee", source_ref="snapshot.fee.entry_fee_btc" if is_cond_fee else "snapshot.fee.amount_btc",
          asof=market.get("valuation_ts_ms"), problem_domains=["COMPENSATION", "QUALIFICATION_DATA"],
          primary_problem_domain="COMPENSATION", system_role="COMPENSATION",
          loop_relations=[_rel("OBSERVATION_ONLY", "INCONCLUSIVE", "fee_cost_not_direction")],
@@ -501,7 +510,7 @@ def _snapshot_units(units: list[dict[str, Any]], binding: Mapping[str, Any], sna
          candidate_relevance="DIRECT", information_increment="NOVEL" if fee_ok else "MISSING",
          q1_role="NONE" if fee_ok else "LIMITATION", q2_role="PRIMARY" if fee_ok else "LIMITATION",
          qualification_status="QUALIFIED" if fee_ok else "MISSING", freshness_status="CURRENT" if fee_ok else "MISSING",
-         wpem_binding=_wpem(evidence, "level"), reason_cn=f"持有到期费用{_fmt_btc(fee.get('amount_btc')) or '缺失'}，覆盖{_fee_covers_cn(fee.get('covers'))}，修正Q2净补偿。",
+         wpem_binding=_wpem(evidence, "level"), reason_cn=fee_reason_cn,
          trace_refs=["snapshot.fee", "quote_fee_deterministic_responsibility.fee_btc"])
 
     risk_ok = _up(risk.get("status")) == "SUPPORTED" and economics.get("mu_ref_btc") is not None and economics.get("reference_margin_btc") is not None

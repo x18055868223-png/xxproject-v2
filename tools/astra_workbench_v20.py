@@ -3128,21 +3128,28 @@ class AstraWorkbench:
         # arrives, a non-positive M_ref still closes the gate below.
         mu_missing = economics.get("mu_ref_btc") is None
         status = snapshot.get("status")
-        mu_only_gap = (status == "information_gap" and mu_missing
-                       and economics.get("net_credit_after_fee_btc") is not None)
+        eff_fee, eff_net, _cond_deliv = underwriting_core.effective_entry_fee_and_net(snapshot)
+        mu_only_gap = (status == "information_gap" and mu_missing and eff_net is not None)
         if status != "reviewable" and not mu_only_gap:
             reasons.append("snapshot_not_reviewable")
         if quote.get("credit_btc") is None:
             reasons.append("quote_invalid_or_stale")
-        if (snapshot.get("fee") or {}).get("amount_btc") is None:
+        if eff_fee is None:
             reasons.append("fee_missing_or_incomplete")
         margin = economics.get("reference_margin_btc")
-        if not mu_missing and margin is not None:
-            try:
-                if float(margin) <= 0:
-                    reasons.append("m_ref_non_positive")
-            except (TypeError, ValueError):
-                reasons.append("m_ref_invalid")
+        if not mu_missing:
+            if margin is not None:
+                try:
+                    if float(margin) <= 0:
+                        reasons.append("m_ref_non_positive")
+                except (TypeError, ValueError):
+                    reasons.append("m_ref_invalid")
+            elif eff_net is not None:
+                try:
+                    if float(eff_net) - float(economics["mu_ref_btc"]) <= 0:
+                        reasons.append("m_ref_non_positive")
+                except (TypeError, ValueError):
+                    reasons.append("m_ref_invalid")
         return {"enabled": not reasons, "reasons": sorted(set(reasons))}
 
     def _capture_candidate(
@@ -5434,15 +5441,32 @@ class AstraWorkbench:
                 payout = underwriting_core.inverse_spread_payout(contract["side"], contract["short_strike_usd"],
                                                           contract["long_strike_usd"], delivery["delivery_price_usd"], quantity)
                 entry = None
+                delivery_fee = 0.0
+                cond_deliv = False
                 found = next(self.locked_candidates.iter_points([episode["t0_baseline_point_id"]]), (None, None, None))
                 if found[1] is not None:
                     snapshot = locked_compare._point_snapshot(found[1])
                     entry = locked_compare._number(((snapshot.get("economics") or {}).get("net_credit_after_entry_fee_btc")))
+                    sp_s, sp_l, df_rate, df_cap = underwriting_core.snapshot_delivery_periods(snapshot)
+                    if sp_s in underwriting_core.CONDITIONAL_DELIVERY_PERIODS or sp_l in underwriting_core.CONDITIONAL_DELIVERY_PERIODS:
+                        cond_deliv = True
+                        delivery_fee = underwriting_core.conditional_delivery_fee_btc(
+                            contract["side"], contract["short_strike_usd"], contract["long_strike_usd"],
+                            delivery["delivery_price_usd"], quantity,
+                            short_period=sp_s, long_period=sp_l,
+                            rate_btc_per_unit=df_rate, cap_payoff_ratio=df_cap,
+                        )
+                net_res = None if entry is None else entry - payout - delivery_fee
                 row.update(status="settled", delivery=delivery, payout_btc=payout,
+                           delivery_fee_btc=delivery_fee,
                            entry_after_fee_btc=entry,
-                           settlement_result_btc=None if entry is None else entry - payout,
-                           settlement_result_usd=None if entry is None else (entry - payout) * delivery["delivery_price_usd"],
-                           meaning_cn="按交易所交割价计算的到期静态结果：锁定时扣入场费后信用减去到期赔付（币本位）；交割费按 0；不是实际成交记录。")
+                           settlement_result_btc=net_res,
+                           settlement_result_usd=None if net_res is None else net_res * delivery["delivery_price_usd"],
+                           meaning_cn=(
+                               "按交易所交割价计算的到期静态结果：锁定时扣入场费后信用减去到期赔付与实值条件性交割费（币本位；虚值交割费为 0）；不是实际成交记录。"
+                               if cond_deliv else
+                               "按交易所交割价计算的到期静态结果：锁定时扣入场费后信用减去到期赔付（币本位）；日度期权交割费按 0；不是实际成交记录。"
+                           ))
                 if previous:
                     row["prior_unavailable"] = previous
             settled[episode_id] = row
@@ -8737,8 +8761,9 @@ class AstraWorkbench:
             "entry_armed": False,
             "entry_paused": True,
             "auth_epoch": 0,
-            "budget_cap_btc": "0",
-            "effective_budget_btc": "0",
+            "budget_gate_enabled": False,
+            "budget_cap_btc": None,
+            "effective_budget_btc": None,
             "pnl_settled_btc": "0",
             "grant_baseline_pnl_btc": "0",
             "max_qty_btc": "0.1",
@@ -8967,13 +8992,19 @@ class AstraWorkbench:
             decided_at_ms = self._exec_int(shadow.get("decided_at_ms")) or (
                 self._exec_int(live_ep.get("decided_at_ms")) if live_ep else None
             )
-            hand_rej = hand_rejects.get(hid) if isinstance(hand_rejects.get(hid), Mapping) else None
-            if hand_rej is None and dossier_root is not None and did:
+            archived_rej = None
+            if dossier_root is not None and did:
                 try:
                     hand_dir = player_tracking.hand_path(dossier_root, did, hid)
-                    hand_rej = player_tracking._valid_admission_reject_archive(hand_dir)
+                    archived_rej = player_tracking._valid_admission_reject_archive(hand_dir)
                 except Exception:
-                    hand_rej = None
+                    archived_rej = None
+            proj_rej = hand_rejects.get(hid) if isinstance(hand_rejects.get(hid), Mapping) else None
+            # Prefer a sealed TERMINAL dossier archive over mutable coordinator projections (matches audit_record).
+            if isinstance(archived_rej, Mapping) and archived_rej.get("kind") == "TERMINAL":
+                hand_rej = archived_rej
+            else:
+                hand_rej = proj_rej or archived_rej
             if live_ep is not None:
                 if live_ep.get("cashflow_settled") is not True and active_ep and live_ep.get("exec_episode_id") == active_ep.get("episode_id"):
                     stage_label = "建仓尝试中 · 0 成交"

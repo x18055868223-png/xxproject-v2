@@ -1255,6 +1255,7 @@ def capture_public_deribit_discovery(
     fields = ("instrument_name", "kind", "base_currency", "settlement_currency",
               "quote_currency", "counter_currency", "price_index", "instrument_type",
               "state", "option_type", "expiration_timestamp", "contract_size", "strike",
+              "settlement_period", "taker_commission", "maker_commission", "delivery_fee_rate",
               "min_trade_amount", "greeks", "delta_observed_at_ms", "delta_source", "delta_book_received_ms")
     selection_inputs = [{key: row[key] for key in fields if key in row}
                         for row in enriched if isinstance(row, Mapping)]

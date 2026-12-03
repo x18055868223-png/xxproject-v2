@@ -7,7 +7,7 @@
 `xxproject` is NOT a general BTC price forecaster and NOT an actuarial pricer attempting to out-compute Deribit option implied volatility. It is the integration of:
 
 1. **Local Market Dynamics Observatory**: Synchronously captures structural levels, intraday price paths, spot orderflow, and executable two-leg option books at frozen timestamps without look-ahead.
-2. **Conditional Underwriting Selection System**: Evaluates finite-horizon vertical credit spreads (short 16-hour daily BTC options hedged by a fixed USD-width protective wing) and participates selectively only when structural conditions support holding short-strike risk.
+2. **Conditional Underwriting Selection System**: Evaluates finite-horizon vertical credit spreads (short ~16-hour next-08:00-UTC BTC options—covering Deribit `day`, Friday `week`, and month-end `month` listings—hedged by a fixed USD-width protective wing) and participates selectively only when structural conditions support holding short-strike risk.
 
 ## 2. Paradigm: State-Conditioned Decision Factors (`State → Decision → Path → Outcome`)
 

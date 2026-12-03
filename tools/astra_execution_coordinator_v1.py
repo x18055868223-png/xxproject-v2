@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from decimal import Decimal, DecimalException
 import hashlib
 import hmac
@@ -12,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
 import socket
 import socketserver
 import ssl
@@ -140,11 +143,237 @@ _BACKOFF_SCHEDULE_S = (2, 4, 8, 15)
 class VenueTransportError(RuntimeError):
     """Raised on exchange transport / API / rate-limit failure."""
 
-    def __init__(self, code: str | int, message: str, *, retry_after_ms: int | None = None) -> None:
+    def __init__(
+        self,
+        code: str | int,
+        message: str,
+        *,
+        retry_after_ms: int | None = None,
+        raw_error: Mapping[str, Any] | None = None,
+    ) -> None:
         super().__init__(f"{code}: {message}")
         self.code = str(code)
         self.message = message
         self.retry_after_ms = retry_after_ms
+        self.raw_error = dict(raw_error) if isinstance(raw_error, Mapping) else None
+
+
+EVIDENCE_SCHEMA = "astra_exec_critical_evidence@1.0.0"
+
+
+def _serialize_book_evidence(book: BookQuote | None) -> dict[str, Any] | None:
+    if book is None:
+        return None
+    return {
+        "instrument_name": book.instrument_name,
+        "status": book.status.value,
+        "bid_price": dec_str(book.bid_price) if book.bid_price is not None else None,
+        "bid_amount": dec_str(book.bid_amount),
+        "ask_price": dec_str(book.ask_price) if book.ask_price is not None else None,
+        "ask_amount": dec_str(book.ask_amount),
+        "mark_price": dec_str(book.mark_price) if book.mark_price is not None else None,
+        "min_price": dec_str(book.min_price) if book.min_price is not None else None,
+        "max_price": dec_str(book.max_price) if book.max_price is not None else None,
+        "timestamp_ms": book.timestamp_ms,
+        "fetched_at_ms": book.fetched_at_ms,
+        "bids": [[dec_str(px), dec_str(sz)] for px, sz in book.bids],
+        "asks": [[dec_str(px), dec_str(sz)] for px, sz in book.asks],
+    }
+
+
+def _snapshot_facts_evidence(facts: ExchangeFacts | None) -> dict[str, Any]:
+    missing: list[str] = []
+    if facts is None:
+        return {
+            "asof_ms": None,
+            "server_time_ms": None,
+            "api_error": None,
+            "books": {"short": None, "long": None},
+            "account": None,
+            "positions": None,
+            "open_orders": None,
+            "evidence_missing": ["facts", "short_book", "long_book", "account", "positions", "open_orders"],
+        }
+    short_book = _serialize_book_evidence(facts.short_book)
+    long_book = _serialize_book_evidence(facts.long_book)
+    if short_book is None:
+        missing.append("short_book")
+    if long_book is None:
+        missing.append("long_book")
+    account = {
+        "margin_model": facts.margin_model,
+        "portfolio_margining_enabled": facts.portfolio_margining_enabled,
+        "balance_btc": dec_str(facts.balance_btc) if facts.balance_btc is not None else None,
+        "equity_btc": dec_str(facts.equity_btc),
+        "available_funds_btc": dec_str(facts.available_funds_btc),
+        "initial_margin_btc": dec_str(facts.initial_margin_btc),
+        "maintenance_margin_btc": dec_str(facts.maintenance_margin_btc),
+        "spot_usd": dec_str(facts.spot_usd),
+    }
+    positions = [
+        {
+            "instrument_name": p.instrument_name,
+            "kind": p.kind,
+            "size": dec_str(p.size),
+            "average_price": dec_str(p.average_price) if p.average_price is not None else None,
+            "mark_price": dec_str(p.mark_price) if p.mark_price is not None else None,
+        }
+        for p in facts.positions
+        if p.size != ZERO
+    ]
+    open_orders = [
+        {
+            "order_id": o.order_id,
+            "label": o.label,
+            "instrument_name": o.instrument_name,
+            "direction": o.direction,
+            "amount": dec_str(o.amount),
+            "filled_amount": dec_str(o.filled_amount),
+            "price": dec_str(o.price),
+            "order_state": o.order_state,
+            "time_in_force": o.time_in_force,
+        }
+        for o in facts.open_orders
+    ]
+    return {
+        "asof_ms": facts.asof_ms,
+        "server_time_ms": facts.server_time_ms,
+        "api_error": facts.api_error,
+        "books": {"short": short_book, "long": long_book},
+        "account": account,
+        "positions": positions,
+        "open_orders": open_orders,
+        "evidence_missing": missing,
+    }
+
+
+class CriticalEventEvidenceRecorder:
+    """Best-effort, non-blocking append-only JSONL recorder for critical execution evidence.
+
+    Writes monthly files under `<execution_dir>/evidence/exec_evidence-YYYY-MM.jsonl` outside routine
+    log retention so entry, M1/P5 triggers, TP/RX/LX submits/fills, and abnormal exits retain raw
+    orderbook and account receipts without ever blocking or raising into the live trading path.
+    """
+
+    def __init__(
+        self,
+        evidence_dir: Path,
+        *,
+        max_queue: int = 512,
+        min_free_bytes: int = 256 * 1024 * 1024,
+    ) -> None:
+        self.evidence_dir = Path(evidence_dir)
+        self.min_free_bytes = max(0, int(min_free_bytes))
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=max(16, int(max_queue)))
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+        self._written_count = 0
+        self._dropped_count = 0
+        self._last_error: str | None = None
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None or self._closed:
+            return
+        with self._lock:
+            if self._thread is not None or self._closed:
+                return
+            t = threading.Thread(target=self._worker_loop, name="astra-exec-evidence", daemon=True)
+            self._thread = t
+            t.start()
+
+    def record(self, payload: Mapping[str, Any]) -> None:
+        if self._closed:
+            return
+        try:
+            self._ensure_started()
+            self._queue.put_nowait(dict(payload))
+        except queue.Full:
+            with self._lock:
+                self._dropped_count += 1
+                self._last_error = "evidence_queue_full"
+        except Exception as exc:
+            with self._lock:
+                self._dropped_count += 1
+                self._last_error = f"enqueue:{type(exc).__name__}"
+
+    def _write_one(self, item: Mapping[str, Any]) -> None:
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(self.evidence_dir, 0o755)
+            except OSError:
+                pass
+        if self.min_free_bytes > 0:
+            try:
+                usage = shutil.disk_usage(self.evidence_dir)
+                if usage.free < self.min_free_bytes:
+                    with self._lock:
+                        self._dropped_count += 1
+                        self._last_error = f"low_disk_free:{usage.free}"
+                    return
+            except OSError:
+                pass
+        ts_ms = item.get("recorded_at_ms")
+        dt = datetime.fromtimestamp((int(ts_ms) / 1000.0) if isinstance(ts_ms, int) and ts_ms > 0 else time.time(), tz=timezone.utc)
+        target = self.evidence_dir / f"exec_evidence-{dt.strftime('%Y-%m')}.jsonl"
+        line = (json.dumps(dict(item), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        is_new = not target.exists()
+        with target.open("ab") as fh:
+            fh.write(line)
+            fh.flush()
+        if is_new and os.name != "nt":
+            try:
+                os.chmod(target, 0o644)
+            except OSError:
+                pass
+        with self._lock:
+            self._written_count += 1
+
+    def _worker_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                try:
+                    self._write_one(item)
+                except Exception as exc:
+                    with self._lock:
+                        self._dropped_count += 1
+                        self._last_error = f"write:{type(exc).__name__}:{str(exc)[:120]}"
+            finally:
+                self._queue.task_done()
+
+    def flush(self, timeout_s: float = 2.0) -> None:
+        if self._thread is None:
+            return
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while getattr(self._queue, "unfinished_tasks", 0) > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def close(self, timeout_s: float = 2.0) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            t = self._thread
+        if t is None:
+            return
+        try:
+            self._queue.put(None, timeout=0.5)
+        except Exception:
+            pass
+        t.join(timeout=max(0.1, float(timeout_s)))
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "evidence_dir": str(self.evidence_dir),
+                "written_count": self._written_count,
+                "dropped_count": self._dropped_count,
+                "last_error": self._last_error,
+            }
 
 
 class WriteBlockedByModeError(PermissionError):
@@ -571,9 +800,14 @@ class DeribitRestAdapter:
                     err_obj = (json.loads(body_txt).get("error") or {})
                     code = err_obj.get("code", resp.status)
                     msg = str(err_obj.get("message") or body_txt[:240])
-                    raise VenueTransportError(code, msg, retry_after_ms=retry_ms if code in {429, 10028} else None)
+                    raise VenueTransportError(
+                        code,
+                        msg,
+                        retry_after_ms=retry_ms if code in {429, 10028} else None,
+                        raw_error=err_obj if isinstance(err_obj, Mapping) else {"http_status": resp.status, "body": body_txt[:512]},
+                    )
                 except (json.JSONDecodeError, AttributeError):
-                    raise VenueTransportError(resp.status, body_txt[:240])
+                    raise VenueTransportError(resp.status, body_txt[:240], raw_error={"http_status": resp.status, "body": body_txt[:512]})
 
             try:
                 data = json.loads(body_txt)
@@ -587,7 +821,12 @@ class DeribitRestAdapter:
                     err = data["error"]
                     code = err.get("code", "rpc_error")
                     msg = str(err.get("message") or err)
-                    raise VenueTransportError(code, msg, retry_after_ms=None)
+                    raise VenueTransportError(
+                        code,
+                        msg,
+                        retry_after_ms=None,
+                        raw_error=err if isinstance(err, Mapping) else {"error": str(err)[:512]},
+                    )
                 return data.get("result")
             self.last_rpc_rtt_ms = max(0, t1_ms - t0_ms)
             return data
@@ -2236,6 +2475,55 @@ class ExecutionCoordinator:
         self._tx_log_synced_episodes: set[str] = set()
         self._last_idle_fast_scan_ms: int = 0
         self._idle_fast_scan_interval_ms: int = 5_000
+        self._events_dir_fast_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], bool]] = {}
+        self._evidence = CriticalEventEvidenceRecorder(self.status_path.parent / "evidence")
+
+    def _terminal_reject_revalidated_open(self, p5c: P5DecisionContract, prev_rej: Mapping[str, Any], now_ms: int) -> bool:
+        """Allow explicit U6 operator ENTRY_REVALIDATED to reopen only a prior TTL-expired TERMINAL reject."""
+        if prev_rej.get("reason") not in {"DECISION_TIMESTAMP_OUT_OF_WINDOW", "LINK_TIMESTAMP_OUT_OF_WINDOW"}:
+            return False
+        reval_ts = getattr(p5c, "entry_revalidated_at_ms", None)
+        if not isinstance(reval_ts, int) or reval_ts <= 0:
+            return False
+        prev_reval = prev_rej.get("entry_revalidated_at_ms")
+        prev_reval_int = int(prev_reval) if isinstance(prev_reval, int) and prev_reval > 0 else 0
+        if reval_ts <= prev_reval_int:
+            return False
+        return -5_000 <= (now_ms - reval_ts) <= self.config.max_decision_age_ms
+
+    def _emit_critical_evidence(
+        self,
+        event_type: str,
+        *,
+        now_ms: int,
+        episode_id: str | None = None,
+        hand_id: str | None = None,
+        dossier_id: str | None = None,
+        facts: ExchangeFacts | None = None,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        try:
+            self._evidence.record({
+                "schema": EVIDENCE_SCHEMA,
+                "event_type": str(event_type),
+                "recorded_at_ms": int(now_ms),
+                "mode": self.mode,
+                "env": self.env_tag,
+                "subaccount_id": self.subaccount_id,
+                "episode_id": episode_id,
+                "hand_id": hand_id,
+                "dossier_id": dossier_id,
+                "detail": dict(detail or {}),
+                "venue_snapshot": _snapshot_facts_evidence(facts),
+            })
+        except Exception:
+            pass
+
+    def flush_evidence(self, timeout_s: float = 2.0) -> None:
+        self._evidence.flush(timeout_s=timeout_s)
+
+    def close_evidence(self, timeout_s: float = 2.0) -> None:
+        self._evidence.close(timeout_s=timeout_s)
 
     def _should_abort_reads(self) -> bool:
         return self._control_interrupt.is_set() or self._pending_control_ops > 0
@@ -2362,20 +2650,22 @@ class ExecutionCoordinator:
             want_qty = cur_auth.max_qty_btc if initial_max_qty_btc is None else initial_max_qty_btc
             if (
                 want_armed != cur_auth.entry_armed
-                or want_cap != cur_auth.budget_cap_btc
+                or (initial_budget_cap_btc is not None and want_cap != cur_auth.budget_cap_btc)
                 or want_qty != cur_auth.max_qty_btc
                 or reset_grant_baseline
             ):
                 try:
+                    cap_body: dict[str, Any] = {
+                        "entry_armed": want_armed,
+                        "max_qty_btc": dec_str(want_qty),
+                        "reset_grant_baseline": reset_grant_baseline,
+                        "operator": "startup_env",
+                        "note": "startup_config_sync",
+                    }
+                    if initial_budget_cap_btc is not None:
+                        cap_body["budget_cap_btc"] = dec_str(want_cap)
                     self.handle_capital_policy(
-                        {
-                            "entry_armed": want_armed,
-                            "budget_cap_btc": dec_str(want_cap),
-                            "max_qty_btc": dec_str(want_qty),
-                            "reset_grant_baseline": reset_grant_baseline,
-                            "operator": "startup_env",
-                            "note": "startup_config_sync",
-                        },
+                        cap_body,
                         now_ms=now_ms,
                         run_tick_after=False,
                     )
@@ -2858,39 +3148,111 @@ class ExecutionCoordinator:
                         filled_amount=vo.filled_amount,
                         now_ms=now_ms,
                     )
+                    self._emit_critical_evidence(
+                        "CMD_SUBMIT_RESULT",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=ep_cur.hand_id,
+                        dossier_id=ep_cur.dossier_id,
+                        facts=facts,
+                        detail={
+                            "cmd_id": cmd.cmd_id,
+                            "purpose": purpose,
+                            "label": cmd.label,
+                            "instrument_name": cmd.instrument_name,
+                            "direction": cmd.direction,
+                            "amount": dec_str(cmd.amount),
+                            "limit_price": dec_str(cmd.limit_price),
+                            "time_in_force": cmd.time_in_force,
+                            "reduce_only": cmd.reduce_only,
+                            "post_only": cmd.post_only,
+                            "venue_order_id": vo.order_id,
+                            "order_state": vo.order_state,
+                            "effective_status": effective_status.value,
+                            "filled_amount": dec_str(vo.filled_amount),
+                            "average_price": dec_str(vo.average_price) if vo.average_price is not None else None,
+                            "trades": [dataclass_to_jsonable(t) for t in vo_trades],
+                        },
+                    )
                     if effective_status in {CommandStatus.FILLED, CommandStatus.CANCELLED} or purpose in {"EP", "ES", "RX", "LX"}:
                         did_sync_venue_op = True
                 except VenueTransportError as exc:
+                    err_status = CommandStatus.REJECTED
                     if exc.code in {"429", "10028"}:
                         self._rate_limited_until_ms = now_ms + self._next_backoff_ms(exc.retry_after_ms)
+                        err_status = CommandStatus.SUBMIT_UNKNOWN
                         self.store.update_command_state(
-                            cmd.cmd_id, status=CommandStatus.SUBMIT_UNKNOWN, last_error=str(exc), now_ms=now_ms
+                            cmd.cmd_id, status=err_status, last_error=str(exc), now_ms=now_ms
                         )
                     elif (
                         exc.code in {"network_unknown", "network_error", "timeout", "submit_ack", "408", "10040", "13028", "-32603"}
                         or exc.code.startswith("network")
                     ):
+                        err_status = CommandStatus.SUBMIT_UNKNOWN
                         self.store.update_command_state(
-                            cmd.cmd_id, status=CommandStatus.SUBMIT_UNKNOWN, last_error=str(exc), now_ms=now_ms
+                            cmd.cmd_id, status=err_status, last_error=str(exc), now_ms=now_ms
                         )
                     elif exc.code == "13888":
+                        err_status = CommandStatus.EXPIRED_UNFILLED
                         self.store.update_command_state(
-                            cmd.cmd_id, status=CommandStatus.EXPIRED_UNFILLED, last_error=str(exc), now_ms=now_ms
+                            cmd.cmd_id, status=err_status, last_error=str(exc), now_ms=now_ms
                         )
                     else:
                         self.store.update_command_state(
-                            cmd.cmd_id, status=CommandStatus.REJECTED, last_error=str(exc), now_ms=now_ms
+                            cmd.cmd_id, status=err_status, last_error=str(exc), now_ms=now_ms
                         )
                         if exc.code == "10009" and purpose == "RX":
                             did_sync_venue_op = True
+                    self._emit_critical_evidence(
+                        "CMD_SUBMIT_ERROR",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=ep_cur.hand_id,
+                        dossier_id=ep_cur.dossier_id,
+                        facts=facts,
+                        detail={
+                            "cmd_id": cmd.cmd_id,
+                            "purpose": purpose,
+                            "label": cmd.label,
+                            "instrument_name": cmd.instrument_name,
+                            "direction": cmd.direction,
+                            "amount": dec_str(cmd.amount),
+                            "limit_price": dec_str(cmd.limit_price),
+                            "time_in_force": cmd.time_in_force,
+                            "effective_status": err_status.value,
+                            "error_code": exc.code,
+                            "error_message": exc.message,
+                            "raw_error": exc.raw_error,
+                        },
+                    )
                 except Exception as exc:
                     self.store.update_command_state(
                         cmd.cmd_id, status=CommandStatus.SUBMIT_UNKNOWN, last_error=str(exc), now_ms=now_ms
+                    )
+                    self._emit_critical_evidence(
+                        "CMD_SUBMIT_ERROR",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=ep_cur.hand_id,
+                        dossier_id=ep_cur.dossier_id,
+                        facts=facts,
+                        detail={
+                            "cmd_id": cmd.cmd_id,
+                            "purpose": purpose,
+                            "label": cmd.label,
+                            "instrument_name": cmd.instrument_name,
+                            "effective_status": CommandStatus.SUBMIT_UNKNOWN.value,
+                            "error_code": type(exc).__name__,
+                            "error_message": str(exc),
+                        },
                     )
 
             elif act.action_type == ActionType.CANCEL_BY_LABEL and act.target_cmd_id and act.target_label:
                 if not self.writes_permitted_by_mode():
                     break
+                ep_cancel = self.store.get_episode(ep_id)
+                cancel_hand_id = ep_cancel.hand_id if ep_cancel is not None else None
+                cancel_dossier_id = ep_cancel.dossier_id if ep_cancel is not None else None
                 self.store.update_command_state(
                     act.target_cmd_id,
                     status=CommandStatus.CANCEL_UNKNOWN,
@@ -2898,8 +3260,21 @@ class ExecutionCoordinator:
                     now_ms=now_ms,
                 )
                 try:
-                    self.adapter.cancel_by_label(act.target_label)
+                    cancelled_n = self.adapter.cancel_by_label(act.target_label)
                     did_sync_venue_op = True
+                    self._emit_critical_evidence(
+                        "CMD_CANCEL_RESULT",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=cancel_hand_id,
+                        dossier_id=cancel_dossier_id,
+                        facts=facts,
+                        detail={
+                            "target_cmd_id": act.target_cmd_id,
+                            "target_label": act.target_label,
+                            "cancelled_count": cancelled_n,
+                        },
+                    )
                 except VenueTransportError as exc:
                     if exc.code in {"429", "10028"}:
                         self._rate_limited_until_ms = now_ms + self._next_backoff_ms(exc.retry_after_ms)
@@ -2909,6 +3284,21 @@ class ExecutionCoordinator:
                         last_error=str(exc),
                         now_ms=now_ms,
                     )
+                    self._emit_critical_evidence(
+                        "CMD_CANCEL_ERROR",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=cancel_hand_id,
+                        dossier_id=cancel_dossier_id,
+                        facts=facts,
+                        detail={
+                            "target_cmd_id": act.target_cmd_id,
+                            "target_label": act.target_label,
+                            "error_code": exc.code,
+                            "error_message": exc.message,
+                            "raw_error": exc.raw_error,
+                        },
+                    )
                 except Exception as exc:
                     self.store.update_command_state(
                         act.target_cmd_id,
@@ -2916,24 +3306,57 @@ class ExecutionCoordinator:
                         last_error=str(exc),
                         now_ms=now_ms,
                     )
+                    self._emit_critical_evidence(
+                        "CMD_CANCEL_ERROR",
+                        now_ms=now_ms,
+                        episode_id=ep_id,
+                        hand_id=cancel_hand_id,
+                        dossier_id=cancel_dossier_id,
+                        facts=facts,
+                        detail={
+                            "target_cmd_id": act.target_cmd_id,
+                            "target_label": act.target_label,
+                            "error_code": type(exc).__name__,
+                            "error_message": str(exc),
+                        },
+                    )
         return did_sync_venue_op
 
-    def _record_hand_reject(self, p5c: P5DecisionContract, reason: str, now_ms: int) -> None:
+    def _record_hand_reject(
+        self,
+        p5c: P5DecisionContract,
+        reason: str,
+        now_ms: int,
+        *,
+        facts: ExchangeFacts | None = None,
+    ) -> None:
         hid = str(getattr(p5c, "hand_id", "") or "").strip()
         if not hid or not reason:
             return
-        kind = _classify_reject_kind(reason)
         prev = self._hand_rejects.get(hid)
+        # Write-once immutability: once a hand's admission reject is TERMINAL, never overwrite
+        # its primary denial/TTL attribution with later post-TTL shadow events (M1/REVOKE/pause).
+        if isinstance(prev, Mapping) and prev.get("kind") == "TERMINAL":
+            return
+        kind = _classify_reject_kind(reason)
+        first_transient = prev.get("first_transient_reason") if isinstance(prev, Mapping) else None
         last_transient = prev.get("last_transient_reason") if isinstance(prev, Mapping) else None
         if kind == "TRANSIENT":
+            if not first_transient:
+                first_transient = last_transient or reason
             last_transient = reason
         elif last_transient is None and isinstance(prev, Mapping) and prev.get("kind") == "TRANSIENT":
             last_transient = prev.get("reason")
+            if not first_transient:
+                first_transient = last_transient
+        elif not first_transient and last_transient:
+            first_transient = last_transient
         reval_raw = getattr(p5c, "entry_revalidated_at_ms", None)
         entry_reval_ms = int(reval_raw) if isinstance(reval_raw, int) and reval_raw > 0 else None
         if (isinstance(prev, Mapping)
                 and prev.get("reason") == reason
                 and prev.get("kind") == kind
+                and prev.get("first_transient_reason") == first_transient
                 and prev.get("last_transient_reason") == last_transient
                 and prev.get("entry_revalidated_at_ms") == entry_reval_ms):
             return
@@ -2942,6 +3365,7 @@ class ExecutionCoordinator:
             "hand_id": hid,
             "reason": reason,
             "kind": kind,
+            "first_transient_reason": first_transient,
             "last_transient_reason": last_transient,
             "decided_at_ms": getattr(p5c, "decided_at_ms", None),
             "entry_revalidated_at_ms": entry_reval_ms,
@@ -2953,6 +3377,14 @@ class ExecutionCoordinator:
         self._hand_rejects = updated
         self._hand_rejects_ver += 1
         self.store.set_hand_admission_rejects(self._hand_rejects)
+        self._emit_critical_evidence(
+            "ADMIT_REJECT_TRANSITION",
+            now_ms=now_ms,
+            hand_id=hid,
+            dossier_id=getattr(p5c, "dossier_id", None),
+            facts=facts,
+            detail=entry,
+        )
 
     def _clear_hand_reject(self, hand_id: str) -> None:
         if hand_id in self._hand_rejects:
@@ -2989,6 +3421,13 @@ class ExecutionCoordinator:
                 contract_hash=cand_chash,
                 decision_id=p5c.decision_id,
                 decision_sha256=p5c.decision_sha256,
+            ):
+                continue
+            prev_rej = self._hand_rejects.get(p5c.hand_id)
+            if (
+                isinstance(prev_rej, Mapping)
+                and prev_rej.get("kind") == "TERMINAL"
+                and not self._terminal_reject_revalidated_open(p5c, prev_rej, t_now)
             ):
                 continue
             reval_ts = getattr(p5c, "entry_revalidated_at_ms", None)
@@ -3096,6 +3535,17 @@ class ExecutionCoordinator:
                 decision_sha256=p5c.decision_sha256,
             ):
                 continue
+            prev_rej = self._hand_rejects.get(p5c.hand_id)
+            if (
+                isinstance(prev_rej, Mapping)
+                and prev_rej.get("kind") == "TERMINAL"
+                and not self._terminal_reject_revalidated_open(p5c, prev_rej, t_now)
+            ):
+                # Never re-activate, re-evaluate, or overwrite an already-TERMINAL hand reject.
+                evaluated_current_candidate = True
+                if newest_reject_reason is None and prev_rej.get("reason"):
+                    newest_reject_reason = str(prev_rej.get("reason"))
+                continue
             evaluated_current_candidate = True
             pre_perm = check_new_exposure_permission(
                 purpose="ADMIT",
@@ -3159,7 +3609,7 @@ class ExecutionCoordinator:
                 has_external_pos=has_existing_pos,
             )
             if not post_perm.allowed:
-                self._record_hand_reject(p5c, post_perm.reason, t_post)
+                self._record_hand_reject(p5c, post_perm.reason, t_post, facts=facts)
                 if newest_reject_reason is None:
                     newest_reject_reason = post_perm.reason
                 self._last_reject_reason = newest_reject_reason
@@ -3169,10 +3619,10 @@ class ExecutionCoordinator:
             assert p5c_post is not None
             if not facts.open_orders_complete or len(facts.open_orders) > 0:
                 self._last_reject_reason = "NON_ZERO_EXISTING_OPEN_ORDERS"
-                self._record_hand_reject(p5c, "NON_ZERO_EXISTING_OPEN_ORDERS", t_post)
+                self._record_hand_reject(p5c, "NON_ZERO_EXISTING_OPEN_ORDERS", t_post, facts=facts)
                 return None, facts
             if facts.short_spec is None or facts.long_spec is None:
-                self._record_hand_reject(p5c, "INSTRUMENT_SPEC_MISSING", t_post)
+                self._record_hand_reject(p5c, "INSTRUMENT_SPEC_MISSING", t_post, facts=facts)
                 if newest_reject_reason is None:
                     newest_reject_reason = "INSTRUMENT_SPEC_MISSING"
                 continue
@@ -3180,7 +3630,7 @@ class ExecutionCoordinator:
             qty = quant_qty(min(auth_post.max_qty_btc, self.config.initial_qty_btc), facts.short_spec.min_trade_amount)
             if qty < facts.short_spec.min_trade_amount:
                 self._last_reject_reason = "AUTHORIZED_QTY_BELOW_MIN_TRADE_AMOUNT"
-                self._record_hand_reject(p5c, "AUTHORIZED_QTY_BELOW_MIN_TRADE_AMOUNT", t_post)
+                self._record_hand_reject(p5c, "AUTHORIZED_QTY_BELOW_MIN_TRADE_AMOUNT", t_post, facts=facts)
                 return None, facts
 
             ask_est = sweep_ask_price(facts.long_book, qty) or ZERO
@@ -3244,7 +3694,7 @@ class ExecutionCoordinator:
                 apply_fixed_candidate_min_cash=apply_fixed,
             )
             if not gate_ok:
-                self._record_hand_reject(p5c, gate_reason, t_post)
+                self._record_hand_reject(p5c, gate_reason, t_post, facts=facts)
                 if newest_reject_reason is None:
                     newest_reject_reason = gate_reason
                 continue
@@ -3294,6 +3744,26 @@ class ExecutionCoordinator:
             self.store.create_episode(ep)
             self._clear_hand_reject(ep.hand_id)
             self._last_reject_reason = None
+            self._emit_critical_evidence(
+                "ADMIT_OK",
+                now_ms=t_post,
+                episode_id=ep.episode_id,
+                hand_id=ep.hand_id,
+                dossier_id=ep.dossier_id,
+                facts=facts,
+                detail={
+                    "side": ep.side,
+                    "short_instrument": ep.short_instrument,
+                    "long_instrument": ep.long_instrument,
+                    "target_qty_btc": dec_str(ep.target_qty_btc),
+                    "entry_spot_usd": dec_str(ep.entry_spot_usd) if ep.entry_spot_usd is not None else None,
+                    "c_decision_ref_btc": dec_str(ep.c_decision_ref_btc) if ep.c_decision_ref_btc is not None else None,
+                    "candidate_min_cash_btc": dec_str(self._last_evaluated_min_cash_btc) if self._last_evaluated_min_cash_btc is not None else None,
+                    "margin_model": ep.margin_model_at_entry,
+                    "decided_at_ms": ep.decided_at_ms,
+                    "link_recorded_at_ms": ep.link_recorded_at_ms,
+                },
+            )
             return ep, facts
 
         if newest_reject_reason is not None:
@@ -3341,7 +3811,10 @@ class ExecutionCoordinator:
                     tx_trade_ids.add(str(raw["trade_id"]))
         if user_trade_ids - tx_trade_ids:
             return True
-        if any(c.is_blocking_unknown for c in cmds_pre):
+        if any(
+            c.is_blocking_unknown and not (c.status == CommandStatus.CANCEL_UNKNOWN and c.venue_order_id)
+            for c in cmds_pre
+        ):
             return True
         cmd_filled = sum((c.filled_amount for c in cmds_pre), ZERO)
         if cmd_filled > trade_filled:
@@ -3527,9 +4000,71 @@ class ExecutionCoordinator:
                 foreign_order_ids=foreign_oids,
             )
             self._last_step_notes = list(res.notes)
+            cmds_by_id = {c.cmd_id: c for c in cmds}
             for cid, (nst, nf, noid) in res.command_resolutions.items():
+                prev_c = cmds_by_id.get(cid)
                 self.store.update_command_state(cid, status=nst, filled_amount=nf, venue_order_id=noid, now_ms=t_now)
+                if prev_c is not None and (prev_c.status != nst or prev_c.filled_amount != nf):
+                    self._emit_critical_evidence(
+                        "CMD_RESOLUTION",
+                        now_ms=t_now,
+                        episode_id=ep.episode_id,
+                        hand_id=ep.hand_id,
+                        dossier_id=ep.dossier_id,
+                        facts=facts,
+                        detail={
+                            "cmd_id": cid,
+                            "purpose": prev_c.purpose,
+                            "label": prev_c.label,
+                            "instrument_name": prev_c.instrument_name,
+                            "prev_status": prev_c.status.value,
+                            "new_status": nst.value,
+                            "prev_filled_amount": dec_str(prev_c.filled_amount),
+                            "new_filled_amount": dec_str(nf),
+                            "venue_order_id": noid or prev_c.venue_order_id,
+                        },
+                    )
             self.store.apply_episode_patch(ep.episode_id, res.episode_patch, now_ms=t_now)
+            patch = res.episode_patch
+            milestone_changes: dict[str, Any] = {}
+            if patch.exit_latched and not ep.exit_latched:
+                milestone_changes["exit_latched"] = patch.exit_latch_reason or "EXIT_LATCHED"
+            if patch.entry_halted and not ep.entry_halted:
+                milestone_changes["entry_halted"] = patch.entry_halt_reason or "ENTRY_HALTED"
+            if patch.entry_closed and not ep.entry_closed:
+                milestone_changes["entry_closed"] = patch.entry_closure_reason or "ENTRY_CLOSED"
+            if patch.rx_cash_wall_10009 != ep.rx_cash_wall_10009:
+                milestone_changes["rx_cash_wall_10009"] = bool(patch.rx_cash_wall_10009)
+            if patch.short_liability_cleared and not ep.short_liability_cleared:
+                milestone_changes["short_liability_cleared"] = True
+            if patch.cashflow_settled and not ep.cashflow_settled:
+                milestone_changes["cashflow_settled"] = patch.terminal_outcome or "SETTLED"
+            if milestone_changes:
+                detail_ms: dict[str, Any] = {
+                    "changes": milestone_changes,
+                    "phase_before": ep.phase.value,
+                    "phase_after": patch.phase.value if patch.phase is not None else ep.phase.value,
+                    "exit_latch_reason": patch.exit_latch_reason,
+                    "entry_halt_reason": patch.entry_halt_reason,
+                    "entry_closure_reason": patch.entry_closure_reason,
+                    "terminal_outcome": patch.terminal_outcome,
+                    "alerts": list(patch.alerts),
+                    "step_notes": list(res.notes),
+                }
+                if patch.cashflow_settled:
+                    try:
+                        detail_ms["settled_ledger"] = self.store.rebuild_episode_ledger(ep.episode_id)
+                    except Exception:
+                        pass
+                self._emit_critical_evidence(
+                    "EPISODE_MILESTONE",
+                    now_ms=t_now,
+                    episode_id=ep.episode_id,
+                    hand_id=ep.hand_id,
+                    dossier_id=ep.dossier_id,
+                    facts=facts,
+                    detail=detail_ms,
+                )
             if res.episode_patch.cashflow_settled:
                 self._tx_log_synced_episodes.discard(ep.episode_id)
                 self._post_settle_tx_checked_ms[ep.episode_id] = t_now
@@ -3961,6 +4496,7 @@ class ExecutionCoordinator:
                 "recommended_poll_ms": rec_poll_ms,
                 "last_tick_duration_ms": self._last_tick_duration_ms,
                 "last_rpc_rtt_ms": rpc_rtt,
+                "evidence": self._evidence.stats(),
             },
             "account": acct_block,
             "active_episode": active_block,
@@ -4153,7 +4689,7 @@ class ExecutionCoordinator:
                     want_armed_raw
                     and (
                         not cur_auth.entry_armed
-                        or new_cap > cur_auth.budget_cap_btc
+                        or (body.get("budget_cap_btc") is not None and new_cap > cur_auth.budget_cap_btc)
                         or new_qty > cur_auth.max_qty_btc
                         or reset_base
                     )
@@ -4219,9 +4755,23 @@ class ExecutionCoordinator:
                     "action": "SET_CAPITAL_POLICY",
                     "auth_epoch": updated_auth.auth_epoch,
                     "entry_armed": updated_auth.entry_armed,
+                    "budget_gate_enabled": False,
                     "budget_cap_btc": dec_str(updated_auth.budget_cap_btc),
                     "status": status,
                 }
+                self._emit_critical_evidence(
+                    "CONTROL_OP",
+                    now_ms=t_now,
+                    facts=self._last_facts,
+                    detail={
+                        "action": "SET_CAPITAL_POLICY",
+                        "operator": operator,
+                        "note": note,
+                        "entry_armed": updated_auth.entry_armed,
+                        "max_qty_btc": dec_str(updated_auth.max_qty_btc),
+                        "auth_epoch": updated_auth.auth_epoch,
+                    },
+                )
                 if tick_error is not None:
                     res["tick_error"] = tick_error
                 return res
@@ -4269,6 +4819,13 @@ class ExecutionCoordinator:
             with self._lock:
                 t_now = int(now_ms if now_ms is not None else time.time() * 1000)
                 active_ep_id = self.store.latch_exit_all(now_ms=t_now, operator=operator, reason=reason)
+                self._emit_critical_evidence(
+                    "CONTROL_OP",
+                    now_ms=t_now,
+                    episode_id=active_ep_id,
+                    facts=self._last_facts,
+                    detail={"action": "EXIT_ALL", "operator": operator, "reason": reason},
+                )
                 self._leave_control_op(exit_all=True)
                 left = True
                 self._wake_event.set()
@@ -4302,6 +4859,12 @@ class ExecutionCoordinator:
             with self._lock:
                 t_now = int(now_ms if now_ms is not None else time.time() * 1000)
                 self.store.set_writes_disabled(reason or "OPERATOR_DISABLE_WRITES", now_ms=t_now, operator=operator)
+                self._emit_critical_evidence(
+                    "CONTROL_OP",
+                    now_ms=t_now,
+                    facts=self._last_facts,
+                    detail={"action": "DISABLE_WRITES", "operator": operator, "reason": reason or "OPERATOR_DISABLE_WRITES"},
+                )
                 self._leave_control_op()
                 left = True
                 self._wake_event.set()
@@ -4360,6 +4923,13 @@ class ExecutionCoordinator:
                     decision_sha256=c.decision_sha256,
                 ):
                     continue
+                prev_rej = self._hand_rejects.get(c.hand_id)
+                if (
+                    isinstance(prev_rej, Mapping)
+                    and prev_rej.get("kind") == "TERMINAL"
+                    and not self._terminal_reject_revalidated_open(c, prev_rej, now_ms)
+                ):
+                    continue
                 perm = check_new_exposure_permission(
                     purpose="ADMIT",
                     p5_contract=c,
@@ -4377,25 +4947,76 @@ class ExecutionCoordinator:
                 if perm.allowed:
                     return True
             return False
+        ev_cache_key: tuple[Any, ...] | None = None
+        ev_dir_sig: tuple[Any, ...] | None = None
+        if not c_map.get(active.hand_id) and self.dossier_root is not None:
+            ep_dir = self.dossier_root / "dossiers" / active.dossier_id / "episodes" / active.p5_episode_id
+            ev_dir = ep_dir / "events"
+            ev_cache_key = (
+                str(ev_dir),
+                active.episode_id,
+                active.exit_latched,
+                active.entry_closed,
+                active.entry_halted,
+                active.entry_halt_reason,
+            )
+            try:
+                st_dir = ev_dir.stat()
+                entries: list[tuple[str, int, int]] = []
+                with os.scandir(ev_dir) as it:
+                    for de in it:
+                        try:
+                            dst = de.stat()
+                            entries.append((de.name, dst.st_mtime_ns, dst.st_size))
+                        except OSError:
+                            entries.append((de.name, -1, -1))
+                entries.sort()
+                cond_sig: tuple[int, int] | None = None
+                if not active.entry_closed:
+                    try:
+                        cst = (ep_dir / "condition.json").stat()
+                        cond_sig = (cst.st_mtime_ns, cst.st_size)
+                    except OSError:
+                        cond_sig = (-1, -1)
+                ev_dir_sig = (st_dir.st_mtime_ns, tuple(entries), cond_sig)
+                cached = self._events_dir_fast_cache.get(ev_cache_key)
+                if cached is not None and cached[0] == ev_dir_sig and not cached[1]:
+                    return False
+            except OSError:
+                ev_dir_sig = None
         p5c = c_map.get(active.hand_id) or read_hand_p5_state(
             self.dossier_root,
             dossier_id=active.dossier_id,
             hand_id=active.hand_id,
             p5_episode_id=active.p5_episode_id,
         )
+        triggered = False
         if p5c is not None:
             revoke_kind, _ = classify_p5_revoke_for_episode(p5c, active)
             verified_revoke = revoke_kind == "EXIT"
             if (not active.exit_latched and active.entry_halt_reason != "M1_MECHANICAL"
                     and mechanical_condition_active(active, p5c, now_ms)):
-                return True
-            if (verified_revoke and not active.exit_latched) or (
+                triggered = True
+            elif (verified_revoke and not active.exit_latched) or (
                 (p5c.condition_triggered or p5c.revoked or not p5c.facts_readable)
                 and not active.entry_closed
                 and not active.entry_halted
             ):
-                return True
-        return False
+                triggered = True
+        # Never negative-cache if any trigger/revoke/readability signal is present (e.g. slight clock skew).
+        can_cache_false = (
+            not triggered
+            and p5c is not None
+            and p5c.facts_readable
+            and not p5c.condition_triggered
+            and not p5c.revoked
+        )
+        if ev_cache_key is not None and ev_dir_sig is not None:
+            if len(self._events_dir_fast_cache) > 16:
+                self._events_dir_fast_cache.clear()
+            if can_cache_false or triggered:
+                self._events_dir_fast_cache[ev_cache_key] = (ev_dir_sig, triggered)
+        return triggered
 
     def should_poll_now(self, *, now_ms: int | None = None) -> bool:
         """Thread-safe daemon poll check holding _lock around shared SQLite connection and P5 reader."""
@@ -4730,7 +5351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             allowed_peer_uids=allowed_uids,
         )
         try:
-            # Target 0.5s local watcher cadence + adaptive 1s / 5s / 30s venue polling (Spec 5.2)
+            # Target 0.25s active / 0.5s idle local watcher cadence + adaptive 1s / 5s / 30s venue polling
             while True:
                 try:
                     if coord.should_poll_now():
@@ -4739,11 +5360,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise
                 except Exception as exc:
                     coord.record_daemon_loop_error(exc)
-                coord._wake_event.wait(timeout=0.5)
+                has_active = False
+                try:
+                    with coord._lock:
+                        has_active = coord.store.get_active_episode() is not None
+                except Exception:
+                    pass
+                coord._wake_event.wait(timeout=0.25 if has_active else 0.5)
         finally:
             srv.shutdown()
             srv.server_close()
     finally:
+        coord.close_evidence()
         adapter.close()
         store.close()
     return 0

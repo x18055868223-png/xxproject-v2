@@ -730,7 +730,17 @@ function renderLockedUnfilled(m) {
       const isTerm = ar?.kind === "TERMINAL" || it.stage_label === "零成交中止";
       const kindChip = ar?.kind ? (ar.kind === "TERMINAL" ? "终局未入场" : "暂态拦截") : null;
       const cnReason = ar?.reason ? admissionRejectReasonCn(ar.reason) : "";
-      const reasonLine = [it.reason_text, cnReason && !(it.reason_text || "").includes(cnReason) ? `中文释义：${cnReason}` : null].filter(Boolean).join(" · ");
+      const firstTr = ar?.first_transient_reason && ar.first_transient_reason !== ar.reason ? ar.first_transient_reason : null;
+      const lastTr = ar?.last_transient_reason && ar.last_transient_reason !== ar.reason ? ar.last_transient_reason : null;
+      const trParts = [];
+      if (firstTr) trParts.push(`首因：${admissionRejectReasonCn(firstTr)}`);
+      if (lastTr && lastTr !== firstTr) trParts.push(`末次暂态：${admissionRejectReasonCn(lastTr)}`);
+      const trText = trParts.length ? trParts.join("；") : null;
+      const reasonLine = [
+        it.reason_text,
+        cnReason && !(it.reason_text || "").includes(cnReason) ? `中文释义：${cnReason}` : null,
+        trText,
+      ].filter(Boolean).join(" · ");
       return h("li", { class: "exec-unfilled-item" },
         h("div", { class: "exec-unfilled-head" },
           h("b", { text: `${sideCn(it.side)} · 卖 ${shortLeg} / 买 ${longLeg}` }),

@@ -743,8 +743,6 @@ class ExecutionStore:
             before = _parse_capital_auth(self.get_meta("capital_auth"))
             new_cap = budget_cap_btc if budget_cap_btc is not None else before.budget_cap_btc
             new_qty = max_qty_btc if max_qty_btc is not None else before.max_qty_btc
-            if entry_armed and new_cap <= ZERO:
-                raise ValueError("cannot_arm_with_zero_budget_cap")
             new_baseline = pnl_settled if reset_grant_baseline else before.grant_baseline_pnl_btc
             after = CapitalAuthorization(
                 entry_armed=bool(entry_armed),

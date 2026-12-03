@@ -240,8 +240,9 @@ def reduce(candidate: Mapping[str, Any]) -> dict[str, Any]:
     deepest = min(payout, key=lambda r: _num(r.get("settlement_usd")) or float("inf")) if payout else None
     m_ref = _num(economics.get("reference_margin_btc"))
     credit = _num(economics.get("visible_credit_btc"))
-    net_all_fees = _num(economics.get("net_credit_after_fee_btc"))
-    fees = (credit - net_all_fees) if credit is not None and net_all_fees is not None else None
+    eff_fee, eff_net, _cond_deliv = core.effective_entry_fee_and_net(snapshot)
+    net_all_fees = _num(eff_net)
+    fees = _num(eff_fee) if eff_fee is not None else ((credit - net_all_fees) if credit is not None and net_all_fees is not None else None)
     marks = _m(candidate.get("market_marks"))
     short_mark, long_mark = _num(marks.get("short_mark_btc")), _num(marks.get("long_mark_btc"))
     # The spread's mark value is the market's own estimate of what it pays at expiry.

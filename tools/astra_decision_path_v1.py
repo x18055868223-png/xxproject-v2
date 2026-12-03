@@ -682,10 +682,14 @@ def _reservation(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, An
     marks) plus the fee (credit minus net, as readings.pricing), against the capture's books."""
     cand = frame.get("candidate") or {}
     eco = _get(cand, "snapshot.economics") or {}
+    fee_doc = _get(cand, "snapshot.fee") or {}
     credit = _num(eco.get("visible_credit_btc"))
+    is_cond = fee_doc.get("delivery_fee_status") == "conditional_itm"
     net = _num(eco.get("net_credit_after_fee_btc"))
-    # all hold fees, never the entry fee alone (readings.pricing): an incomplete fee is unknown
-    fee = credit - net if credit is not None and net is not None else _num(_get(cand, "snapshot.fee.amount_btc"))
+    if net is None and is_cond:
+        fee = _num(fee_doc.get("entry_fee_btc"))
+    else:
+        fee = credit - net if credit is not None and net is not None else _num(fee_doc.get("amount_btc"))
     questions = {q.get("key"): q for q in _get(cand, "decision_reduction.questions") or [] if isinstance(q, Mapping)}
     mark = _num(((questions.get("market_price") or {}).get("numbers") or {}).get("market_payout_btc"))
     qty = g["contract"]["quantity_btc"]
@@ -697,8 +701,12 @@ def _reservation(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, An
 
 
 def _net_income(frame: Mapping[str, Any]) -> float | None:
-    """Gross credit minus every hold fee (snapshot economics; None when the fee is incomplete)."""
-    return _num(_get(frame.get("candidate") or {}, "snapshot.economics.net_credit_after_fee_btc"))
+    """Gross credit minus known entry/hold fee (None when fee is unknown or incomplete)."""
+    cand = frame.get("candidate") or {}
+    net = _num(_get(cand, "snapshot.economics.net_credit_after_fee_btc"))
+    if net is None and _get(cand, "snapshot.fee.delivery_fee_status") == "conditional_itm":
+        net = _num(_get(cand, "snapshot.economics.net_credit_after_entry_fee_btc"))
+    return net
 
 
 def _mid_status(res: Mapping[str, Any]) -> str:

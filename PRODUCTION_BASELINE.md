@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | `/opt/xxproject/{current,previous,releases}` | `root:root` | Release symlinks + extracted release directories (`deploy_release.py`) |
 | `/opt/signal-audit/workbench-v3` | `root:root` symlink | Points to `/opt/xxproject/current/deploy/astra_workbench_v3` for Nginx static serving |
-| `/var/lib/xxproject/execution/` | `astra-exec:astra-exec` (`0o600` DB, `0o644` projections) | Single-writer `exec_store.sqlite`, `public_status.json`, `settled_ledger.json`, `hand_admission_rejects.json` (**inherit intact**) |
+| `/var/lib/xxproject/execution/` | `astra-exec:astra-exec` (`0o600` DB, `0o644` projections & evidence) | Single-writer `exec_store.sqlite`, `public_status.json`, `settled_ledger.json`, `hand_admission_rejects.json`, `evidence/exec_evidence-YYYY-MM.jsonl` (**inherit intact; exempt from routine log pruning**) |
 | `/var/lib/xxproject/workbench/shadow_dossiers/` | `bitnami:research` (`2750`/`0640`) | Historical dossiers (`11/24..12/01+`), `outcomes/`, and frozen plans (**inherit intact**) |
 | `/var/lib/xxproject/workbench/shadow_dossiers/plans/` | `bitnami:research` | Immutable historical records: `daily_r16@2.json`, `daily_r16@3.json` (canonical SHA-256 `bdd2a0eb8a45a754f8f34e11c51f9ee89b703a04b42d6fbcaad0bfb800d3aed9`) |
 | `/var/lib/xxproject/workbench/locked_candidates/` | `astra-workbench:research` (`2750`) | Hot & cold-archived candidate trajectory store (**inherit intact**) |
@@ -17,7 +17,7 @@
 ## 2. Preserved Capital Policy & Drop-In Overrides
 
 Do NOT edit or remove existing host systemd drop-ins or overwrite capital authorization during deployment:
-- **Capital Authorization** (`exec_store.sqlite` `capital_auth`, inherited): `entry_armed=True`, `max_qty_btc=0.1`, `auth_epoch=7`, historical settled ledger preserved (`pnl_settled_btc=-0.00050125`). Since V2.0.2, independent `budget_cap_btc` / `effective_budget_btc` hard budget throttling is disabled (`budget_gate_enabled=false`; historical V1/2026-12-03 records retain their original attribution).
+- **Capital Authorization** (`exec_store.sqlite` `capital_auth`, inherited): `entry_armed=True`, `max_qty_btc=0.1`, `auth_epoch=7`, historical settled ledger preserved (`pnl_settled_btc=-0.00050125`). Since V2.0.2, independent `budget_cap_btc` / `effective_budget_btc` hard budget throttling is disabled (`budget_gate_enabled=false`; V2.0.3 also removes residual `cannot_arm_with_zero_budget_cap` initialization checks so fresh DBs and zero legacy budget values arm cleanly while preserving real funds/margin enforcement and historical attribution).
 - **Systemd Drop-Ins Preserved Across Upgrades**:
   - `/etc/systemd/system/astra-execution-coordinator.service.d/90-live-mainnet.conf` (`--mode LIVE --subaccount-id ... --allow-main-account`)
   - `/etc/systemd/system/astra-player-deal.service.d/90-live-production.conf` (`ASTRA_PLAYER_EXECUTION_MODE=LIVE`)

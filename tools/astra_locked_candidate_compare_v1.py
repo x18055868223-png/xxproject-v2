@@ -569,8 +569,10 @@ def _close_fee(point: Mapping[str, Any]) -> dict[str, Any]:
         )
         detail = deepcopy(fee_detail)
         detail.pop("delivery_fee_btc", None)
+        detail.pop("delivery_fee_status", None)
         detail.pop("delivery_fee_rule", None)
         detail.pop("total_fee_btc", None)
+        detail.pop("covers", None)
         detail["meaning"] = "same configured taker-fee support range, applied to close legs: sell long bid and buy short ask"
         return {
             "basis": "configured_assumption",

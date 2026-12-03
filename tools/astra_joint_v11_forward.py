@@ -230,7 +230,7 @@ def _collect(choice, *, clock, transport):
             reasons.append("short_no_longer_otm")
         if quote.get("status")!="available":reasons.append("side_quote_unavailable")
         elif not quote.get("credit_eligible"):reasons.append("non_positive_credit")
-        if (quote.get("delivery_fee_status") or {}).get("status")!="exempt_daily_option":
+        if (quote.get("delivery_fee_status") or {}).get("status") not in {"exempt_daily_option", "conditional_itm"}:
             reasons.append("delivery_fee_unknown")
         expected=choice["sides"][side].get("expected_payout_btc")
         if quote.get("status")=="available" and isinstance(expected,(int,float)):

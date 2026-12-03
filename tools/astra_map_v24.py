@@ -17,9 +17,11 @@ from typing import Any, Mapping
 if __package__:
     from .astra_commercial_math_v17 import inverse_spread_payout, static_cashflow
     from .astra_map_presentation_v241 import build_presentation
+    from . import astra_underwriting_v20 as underwriting_core
 else:  # pragma: no cover - direct CLI execution from tools/
     from astra_commercial_math_v17 import inverse_spread_payout, static_cashflow
     from astra_map_presentation_v241 import build_presentation
+    import astra_underwriting_v20 as underwriting_core
 
 
 SCHEMA = "btc_map@1"
@@ -752,9 +754,24 @@ def _liability_row(
     fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
     econ = snapshot.get("economics") if isinstance(snapshot.get("economics"), Mapping) else {}
     credit = _finite(econ.get("visible_credit_btc", econ.get("premium_spread_btc")))
-    fee_btc = _finite(fee.get("amount_btc"))
+    eff_fee, _eff_net, is_cond = underwriting_core.effective_entry_fee_and_net(snapshot)
+    fee_btc = _finite(eff_fee)
     if credit is not None and fee_btc is not None:
-        static_values = [static_cashflow(credit, payout, fee_btc)["static_net_btc"] for payout in payout_values]
+        if is_cond:
+            sp_s, sp_l, df_rate, df_cap = underwriting_core.snapshot_delivery_periods(snapshot)
+            static_values = [
+                static_cashflow(
+                    credit,
+                    payout,
+                    fee_btc + underwriting_core.conditional_delivery_fee_btc(
+                        side, short_strike, long_strike, point, quantity,
+                        short_period=sp_s, long_period=sp_l, rate_btc_per_unit=df_rate, cap_payoff_ratio=df_cap,
+                    ),
+                )["static_net_btc"]
+                for point, payout in zip(points, payout_values)
+            ]
+        else:
+            static_values = [static_cashflow(credit, payout, fee_btc)["static_net_btc"] for payout in payout_values]
         row["static_net_range"] = _range([item for item in static_values if item is not None])
     else:
         row["limitations"].append("static_net_unavailable_fee_or_credit_missing")

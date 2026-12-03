@@ -294,10 +294,16 @@ def build(*, snapshot: Mapping[str, Any], raw_market: Mapping[str, Any], asof_ms
              source="astra_release_identity_v1")
 
     # L1 contract and liability
-    case.add("L1.contract", "合约", _pick(contract, ("side", "venue", "underlying", "short_instrument",
-                                                     "long_instrument", "short_strike_usd", "long_strike_usd",
-                                                     "width_usd", "quantity_btc", "expiry_ms", "exit_policy",
-                                                     "settlement_currency")),
+    l1_contract = _pick(contract, ("side", "venue", "underlying", "short_instrument",
+                                   "long_instrument", "short_strike_usd", "long_strike_usd",
+                                   "width_usd", "quantity_btc", "expiry_ms", "exit_policy",
+                                   "settlement_currency"))
+    short_sp = (contract.get("short") or {}).get("settlement_period") if isinstance(contract.get("short"), Mapping) else None
+    long_sp = (contract.get("long") or {}).get("settlement_period") if isinstance(contract.get("long"), Mapping) else None
+    if short_sp or long_sp:
+        l1_contract["settlement_period"] = short_sp or long_sp
+        l1_contract["settlement_periods"] = {"short": short_sp, "long": long_sp}
+    case.add("L1.contract", "合约", l1_contract,
              lineage=["deribit.instrument"], source="snapshot.contract", asof_ms=asof_ms)
     liability = snapshot.get("liability") or {}
     case.add("L1.payout_table", "到期赔付表（BTC；static_net_btc = 净信用 − 赔付）", liability.get("payout_table"),

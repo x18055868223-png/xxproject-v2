@@ -538,8 +538,8 @@ def test_blocker4_160_rejects_unbounded_restart_outage_60d_cleanup_and_6_3_6_4(t
         link_doc = json.loads((hd / "tracking" / "link.json").read_text(encoding="utf-8"))
         link_doc.setdefault("t0", {})["tracker_episode_id"] = f"lce_b4_{i:04d}"
         (hd / "tracking" / "link.json").write_text(json.dumps(link_doc, sort_keys=True), encoding="utf-8")
-    # Tight budget -> oldest >180s get DECISION_TIMESTAMP_OUT_OF_WINDOW (TERMINAL), newest get BUDGET (TRANSIENT)
-    coord.handle_capital_policy({"entry_armed": True, "budget_cap_btc": "0.0010", "max_qty_btc": "0.1", "operator": "op"}, now_ms=t_now, run_tick_after=False)
+    # Tight real account funds -> oldest >180s get DECISION_TIMESTAMP_OUT_OF_WINDOW (TERMINAL), newest get funds/margin (TRANSIENT)
+    venue.cash_balance_btc = D("0.0010")
     pub = coord.run_tick(now_ms=t_now)
     assert len(pub["hand_admission_rejects"]) == 128
 

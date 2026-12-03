@@ -219,6 +219,13 @@ export function sideModel(view, candidate) {
   const served = get(view, "served_at_ms");
   const remainingMs = isNum(c.expiry_ms) && isNum(served) ? c.expiry_ms - served
     : isNum(candidate.remaining_to_expiry_ms) ? candidate.remaining_to_expiry_ms : null;
+  const isCondDelivery = get(snap, "fee.delivery_fee_status") === "conditional_itm";
+  const effNetCredit = isNum(eco.net_credit_after_fee_btc) ? eco.net_credit_after_fee_btc
+    : (isCondDelivery ? eco.net_credit_after_entry_fee_btc : null);
+  const effNetCreditUsd = isNum(eco.net_credit_after_fee_usd_at_spot) ? eco.net_credit_after_fee_usd_at_spot
+    : (isCondDelivery ? eco.net_credit_after_entry_fee_usd_at_spot : null);
+  const effFee = isNum(get(snap, "fee.amount_btc")) ? get(snap, "fee.amount_btc")
+    : (isCondDelivery ? get(snap, "fee.entry_fee_btc") : null);
   return {
     ...base,
     snap, spot, hours,
@@ -228,8 +235,9 @@ export function sideModel(view, candidate) {
     breakeven: be,
     // [] means net credit <= 0 (no breakeven exists); null means it could not be computed.
     breakevenState: Array.isArray(liab.breakeven_usd) ? (isNum(be) ? "ok" : "none") : "unknown",
-    netCredit: eco.net_credit_after_fee_btc, netCreditUsd: eco.net_credit_after_fee_usd_at_spot,
-    fee: get(snap, "fee.amount_btc"), feeAssumed: get(snap, "fee.basis") === "configured_assumption",
+    netCredit: effNetCredit, netCreditUsd: effNetCreditUsd,
+    fee: effFee, feeAssumed: get(snap, "fee.basis") === "configured_assumption",
+    deliveryFeeConditional: isCondDelivery,
     mu: eco.mu_ref_btc,
     shortOutsidePct: outside(c.short_strike_usd), beOutsidePct: outside(be),
     iv, sigmaPct,
@@ -446,6 +454,9 @@ export function deckRows(m) {
         subs.push({ text: p.skew_cost_usd > 0
           ? `市场估价已含偏斜：${pts}，约 ${usd(p.skew_cost_usd)} 美元（结构性，执行收不回，不在上面的差额里）`
           : `市场估价已含偏斜：${pts}，没有带来额外的保护成本` });
+      }
+      if (p.delivery_fee_conditional) {
+        subs.push({ text: "已扣入场两腿费用；周/月合约实值到期另计条件性交割费（每实值腿 ≤ 0.00015 BTC 且 ≤ 赔付 12.5%，虚值到期为 0）" });
       }
       rows.push({ key: "compensation", label: "补偿", big: `净信用 ${usd(p.net_credit_usd)} 美元`, subs,
         title: p.fee_basis_cn || null });

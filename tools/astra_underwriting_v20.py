@@ -26,9 +26,105 @@ ORIGINS = {"manual", "fixed_round", "natural_nr", "state_refresh"}
 DATA_KINDS = {"live_public_capture", "historical_replay", "synthetic_fixture", "manual_input"}
 FEE_COVERAGE = {"entry", "delivery", "early_exit", "slippage", "hedge"}
 REQUIRED_HOLD_COVERAGE = {"entry", "delivery"}
+SUPPORTED_SETTLEMENT_PERIODS = {"day", "week", "month"}
+CONDITIONAL_DELIVERY_PERIODS = {"week", "month"}
+DEFAULT_DELIVERY_FEE_RATE_BTC = 0.00015
+DEFAULT_DELIVERY_FEE_CAP_RATIO = 0.125
 MAX_BOOK_AGE_MS = 5_000
 MAX_BOOK_SKEW_MS = 2_000
 MAX_FMZ_AGE_MS = 600_000  # FMZ exports every ~300-330s; matches the fact layer
+
+
+def leg_unit_payoff_btc(side: str, strike_usd: float, settlement_usd: float) -> float:
+    """Single-leg inverse BTC option unit payoff at a concrete settlement price."""
+    if settlement_usd <= 0:
+        return 0.0
+    intrinsic = max(0.0, strike_usd - settlement_usd) if side == "put" else max(0.0, settlement_usd - strike_usd)
+    return intrinsic / settlement_usd
+
+
+def conditional_delivery_fee_btc(
+    side: str,
+    short_strike_usd: float,
+    long_strike_usd: float,
+    settlement_usd: float,
+    quantity_btc: float,
+    *,
+    short_period: str | None = None,
+    long_period: str | None = None,
+    rate_btc_per_unit: float = DEFAULT_DELIVERY_FEE_RATE_BTC,
+    cap_payoff_ratio: float = DEFAULT_DELIVERY_FEE_CAP_RATIO,
+) -> float:
+    """Deribit expiry delivery fee for a two-leg inverse vertical at a concrete settlement price.
+
+    Daily options (`day`) are exempt (0.0). Weekly/monthly options charge
+    `min(rate, 12.5% * unit_payoff) * qty` per ITM leg (0.0 when OTM).
+    """
+    total = 0.0
+    for strike, period in ((short_strike_usd, short_period), (long_strike_usd, long_period)):
+        sp = str(period or "").strip().lower()
+        if sp in CONDITIONAL_DELIVERY_PERIODS:
+            up = leg_unit_payoff_btc(side, float(strike), float(settlement_usd))
+            if up > 0:
+                total += min(float(rate_btc_per_unit), float(cap_payoff_ratio) * up) * float(quantity_btc)
+    return total
+
+
+def snapshot_delivery_periods(snapshot: Mapping[str, Any]) -> tuple[str | None, str | None, float, float]:
+    """Extract (short_period, long_period, rate_btc_per_unit, cap_payoff_ratio) from a snapshot."""
+    contract = snapshot.get("contract") if isinstance(snapshot.get("contract"), Mapping) else {}
+    fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
+    rule = fee.get("delivery_fee_rule") if isinstance(fee.get("delivery_fee_rule"), Mapping) else {}
+    periods = rule.get("settlement_periods") if isinstance(rule.get("settlement_periods"), Mapping) else {}
+    short_sp = periods.get("short") or (contract.get("short") or {}).get("settlement_period")
+    long_sp = periods.get("long") or (contract.get("long") or {}).get("settlement_period")
+    try:
+        rate = float(rule.get("rate_btc_per_unit") or DEFAULT_DELIVERY_FEE_RATE_BTC)
+    except (TypeError, ValueError):
+        rate = DEFAULT_DELIVERY_FEE_RATE_BTC
+    try:
+        cap_ratio = float(rule.get("cap_payoff_ratio") or DEFAULT_DELIVERY_FEE_CAP_RATIO)
+    except (TypeError, ValueError):
+        cap_ratio = DEFAULT_DELIVERY_FEE_CAP_RATIO
+    return (
+        str(short_sp).strip().lower() if isinstance(short_sp, str) and short_sp.strip() else None,
+        str(long_sp).strip().lower() if isinstance(long_sp, str) and long_sp.strip() else None,
+        rate,
+        cap_ratio,
+    )
+
+
+def effective_entry_fee_and_net(snapshot: Mapping[str, Any]) -> tuple[float | None, float | None, bool]:
+    """Return (fee_btc, net_credit_btc, is_conditional_delivery) for decision/display consumers.
+
+    - Daily / fixed-hold-fee snapshots use `fee.amount_btc` and `economics.net_credit_after_fee_btc`.
+    - Weekly/monthly snapshots (`delivery_fee_status == 'conditional_itm'`) use known `entry_fee_btc`
+      and `net_credit_after_entry_fee_btc` with `is_conditional_delivery=True` (never disguising
+      conditional ITM delivery fee as 0 or fixed).
+    - Truly unknown / incomplete fees return `(None, None, False)` (fail closed).
+    """
+    fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
+    econ = snapshot.get("economics") if isinstance(snapshot.get("economics"), Mapping) else {}
+    credit = econ.get("visible_credit_btc")
+    if fee.get("amount_btc") is not None:
+        try:
+            f_val = float(fee["amount_btc"])
+            n_val = float(econ["net_credit_after_fee_btc"]) if econ.get("net_credit_after_fee_btc") is not None else (
+                float(credit) - f_val if credit is not None else None
+            )
+            return f_val, n_val, False
+        except (TypeError, ValueError):
+            return None, None, False
+    if fee.get("delivery_fee_status") == "conditional_itm" and fee.get("entry_fee_btc") is not None:
+        try:
+            f_val = float(fee["entry_fee_btc"])
+            n_val = float(econ["net_credit_after_entry_fee_btc"]) if econ.get("net_credit_after_entry_fee_btc") is not None else (
+                float(credit) - f_val if credit is not None else None
+            )
+            return f_val, n_val, True
+        except (TypeError, ValueError):
+            return None, None, False
+    return None, None, False
 
 
 def _hash(value: Any) -> str:
@@ -94,7 +190,7 @@ def _meta(meta: Mapping[str, Any], name: str, valuation_ms: int) -> dict[str, An
     multiplier = _number("contract_size", meta.get("contract_size"), positive=True)
     if not math.isclose(multiplier, 1.0, rel_tol=0, abs_tol=1e-12):
         raise ValueError("unsupported contract multiplier")
-    return {
+    out = {
         "instrument_name": name,
         "strike_usd": _number("strike", meta.get("strike"), positive=True),
         "option_type": meta["option_type"],
@@ -102,6 +198,10 @@ def _meta(meta: Mapping[str, Any], name: str, valuation_ms: int) -> dict[str, An
         "contract_size": multiplier,
         "quantity_unit": "BTC",
     }
+    sp = str(meta.get("settlement_period") or "").strip().lower()
+    if sp in CONDITIONAL_DELIVERY_PERIODS:
+        out["settlement_period"] = sp
+    return out
 
 
 def candidate_identity(candidate: Mapping[str, Any], metadata: Mapping[str, Any], valuation_ms: int) -> dict[str, Any]:
@@ -626,36 +726,82 @@ def evaluate(payload: Mapping[str, Any]) -> dict[str, Any]:
     fee_covers: list[str] = []
     entry_fee_btc = None
     delivery_fee_btc = None
+    delivery_fee_status: str | None = None
+    delivery_fee_rule: dict[str, Any] | None = None
+    is_conditional_delivery = False
     if isinstance(fee, Mapping):
         fee_basis = str(fee.get("basis") or "unknown")
         if fee_basis not in {"actual", "configured_assumption", "unknown"}:
             raise ValueError("unsupported fee basis")
         if fee_basis != "unknown":
-            fee_btc = _number("fee amount_btc", fee.get("amount_btc"))
-            if fee_btc < 0:
-                raise ValueError("fee amount_btc must be nonnegative")
+            raw_dfs = str(fee.get("delivery_fee_status") or "").strip().lower()
             covers = fee.get("covers")
-            if not isinstance(covers, list) or not all(isinstance(item, str) for item in covers) or set(covers) - FEE_COVERAGE:
-                fee_reasons.append("fee_coverage_invalid")
-                fee_btc = None
-            else:
-                fee_covers = sorted(set(covers))
-                if not REQUIRED_HOLD_COVERAGE.issubset(fee_covers):
-                    fee_reasons.append("fee_coverage_incomplete")
-                    fee_btc = None
-            if fee.get("entry_fee_btc") is not None or fee.get("delivery_fee_btc") is not None:
+            if raw_dfs == "conditional_itm":
+                # Weekly/monthly next-08:00-UTC contracts: entry fee is known deterministically while
+                # future expiry delivery fee is strictly conditional on ITM settlement (never faked as 0 or fixed).
+                if not isinstance(covers, list) or not all(isinstance(item, str) for item in covers) or set(covers) - FEE_COVERAGE:
+                    fee_reasons.append("fee_coverage_invalid")
+                else:
+                    fee_covers = sorted(set(covers))
+                    if "entry" not in fee_covers:
+                        fee_reasons.append("fee_coverage_incomplete")
                 try:
                     entry_fee_btc = _number("entry_fee_btc", fee.get("entry_fee_btc"))
-                    delivery_fee_btc = _number("delivery_fee_btc", fee.get("delivery_fee_btc"))
-                    if entry_fee_btc < 0 or delivery_fee_btc < 0 or not math.isclose(
-                        entry_fee_btc + delivery_fee_btc, _number("fee amount_btc", fee.get("amount_btc")),
-                        rel_tol=0, abs_tol=1e-10):
-                        raise ValueError("fee components disagree with total")
+                    if entry_fee_btc < 0:
+                        raise ValueError("entry_fee_btc must be nonnegative")
+                    if fee.get("delivery_fee_btc") is not None or fee.get("amount_btc") is not None:
+                        raise ValueError("conditional delivery fee must remain null before expiry")
+                    raw_rule = fee.get("delivery_fee_rule")
+                    if not isinstance(raw_rule, Mapping):
+                        raise ValueError("conditional delivery_fee_rule missing")
+                    rate_r = _number("delivery_fee_rule.rate_btc_per_unit", raw_rule.get("rate_btc_per_unit"), positive=True)
+                    cap_r = _number("delivery_fee_rule.cap_payoff_ratio", raw_rule.get("cap_payoff_ratio"), positive=True)
+                    if cap_r > 1.0:
+                        raise ValueError("delivery_fee_rule.cap_payoff_ratio invalid")
+                    raw_sp = raw_rule.get("settlement_periods")
+                    if not isinstance(raw_sp, Mapping):
+                        raise ValueError("conditional delivery_fee_rule.settlement_periods missing")
+                    sp_s_val = str(raw_sp.get("short") or "").strip().lower()
+                    sp_l_val = str(raw_sp.get("long") or "").strip().lower()
+                    if (
+                        sp_s_val not in SUPPORTED_SETTLEMENT_PERIODS
+                        or sp_l_val not in SUPPORTED_SETTLEMENT_PERIODS
+                        or not ({sp_s_val, sp_l_val} & CONDITIONAL_DELIVERY_PERIODS)
+                    ):
+                        raise ValueError("conditional delivery_fee_rule.settlement_periods invalid")
+                    if not fee_reasons:
+                        delivery_fee_status = "conditional_itm"
+                        delivery_fee_rule = deepcopy(dict(raw_rule))
+                        delivery_fee_rule["settlement_periods"] = {"short": sp_s_val, "long": sp_l_val}
+                        is_conditional_delivery = True
                 except ValueError:
                     fee_reasons.append("fee_components_invalid")
+                    entry_fee_btc = delivery_fee_btc = fee_btc = None
+            else:
+                fee_btc = _number("fee amount_btc", fee.get("amount_btc"))
+                if fee_btc < 0:
+                    raise ValueError("fee amount_btc must be nonnegative")
+                if not isinstance(covers, list) or not all(isinstance(item, str) for item in covers) or set(covers) - FEE_COVERAGE:
+                    fee_reasons.append("fee_coverage_invalid")
                     fee_btc = None
-                    entry_fee_btc = delivery_fee_btc = None
-    if fee_btc is None:
+                else:
+                    fee_covers = sorted(set(covers))
+                    if not REQUIRED_HOLD_COVERAGE.issubset(fee_covers):
+                        fee_reasons.append("fee_coverage_incomplete")
+                        fee_btc = None
+                if fee.get("entry_fee_btc") is not None or fee.get("delivery_fee_btc") is not None:
+                    try:
+                        entry_fee_btc = _number("entry_fee_btc", fee.get("entry_fee_btc"))
+                        delivery_fee_btc = _number("delivery_fee_btc", fee.get("delivery_fee_btc"))
+                        if entry_fee_btc < 0 or delivery_fee_btc < 0 or not math.isclose(
+                            entry_fee_btc + delivery_fee_btc, _number("fee amount_btc", fee.get("amount_btc")),
+                            rel_tol=0, abs_tol=1e-10):
+                            raise ValueError("fee components disagree with total")
+                    except ValueError:
+                        fee_reasons.append("fee_components_invalid")
+                        fee_btc = None
+                        entry_fee_btc = delivery_fee_btc = None
+    if fee_btc is None and not is_conditional_delivery:
         fee_reasons.append("fee_unknown")
     risk = _risk_reference(payload.get("risk"), contract, market, valuation_ms,
                            reference_price, fact_context, provenance["kind"])
@@ -669,34 +815,67 @@ def evaluate(payload: Mapping[str, Any]) -> dict[str, Any]:
     mu = risk["mu_btc"]
     minimum_credit = required_net_credit(mu, fee_btc)
     margin = credit - minimum_credit if credit is not None and minimum_credit is not None else None
-    roots = breakeven_roots(contract, budget)
+    roots = breakeven_roots(contract, budget if budget is not None else (net_entry_credit if is_conditional_delivery else None))
     width = contract["width_usd"]
     ks, kl = contract["short_strike_usd"], contract["long_strike_usd"]
     settlement_points = ([reference_price, ks, (ks + kl) / 2, kl, kl / 2]
                          if contract["side"] == "put" else
                          [reference_price, ks, (ks + kl) / 2, kl, kl * 2])
     payout_table = []
+    short_sp = (delivery_fee_rule or {}).get("settlement_periods", {}).get("short") if is_conditional_delivery else None
+    long_sp = (delivery_fee_rule or {}).get("settlement_periods", {}).get("long") if is_conditional_delivery else None
+    cond_rate = float((delivery_fee_rule or {}).get("rate_btc_per_unit") or DEFAULT_DELIVERY_FEE_RATE_BTC) if is_conditional_delivery else DEFAULT_DELIVERY_FEE_RATE_BTC
+    cond_cap = float((delivery_fee_rule or {}).get("cap_payoff_ratio") or DEFAULT_DELIVERY_FEE_CAP_RATIO) if is_conditional_delivery else DEFAULT_DELIVERY_FEE_CAP_RATIO
     for price in dict.fromkeys(settlement_points):
         payout = inverse_spread_payout(contract["side"], ks, kl, price, contract["quantity_btc"])
-        payout_table.append({"settlement_usd": price, "payout_btc": payout,
-                             **static_cashflow(credit, payout, fee_btc)})
+        if is_conditional_delivery and entry_fee_btc is not None:
+            sc_deliv = conditional_delivery_fee_btc(
+                contract["side"], ks, kl, price, contract["quantity_btc"],
+                short_period=short_sp or contract["short"].get("settlement_period"),
+                long_period=long_sp or contract["long"].get("settlement_period"),
+                rate_btc_per_unit=cond_rate,
+                cap_payoff_ratio=cond_cap,
+            )
+            payout_table.append({
+                "settlement_usd": price,
+                "payout_btc": payout,
+                "delivery_fee_btc": sc_deliv,
+                **static_cashflow(credit, payout, entry_fee_btc + sc_deliv),
+            })
+        else:
+            payout_table.append({"settlement_usd": price, "payout_btc": payout,
+                                 **static_cashflow(credit, payout, fee_btc)})
     gap_reasons = sorted(set(quote["gap_reasons"] + fee_reasons + risk["gap_reasons"]
                              + list(fact_context.get("gap_reasons") or [])))
+    credit_ready = (budget is not None) or (is_conditional_delivery and net_entry_credit is not None)
+    cond_margin_neg = (
+        is_conditional_delivery
+        and net_entry_credit is not None
+        and mu is not None
+        and (net_entry_credit - mu) < 0
+    )
     status = ("expired_or_stale" if valuation_ms >= contract["expiry_ms"] or
               any("stale" in reason or "future" in reason or "time_skew" in reason
                   for reason in quote["gap_reasons"]) else
-              "information_gap" if budget is None or mu is None else
-              "reference_insufficient" if margin < 0 else "reviewable")
+              "information_gap" if not credit_ready or mu is None else
+              "reference_insufficient" if ((margin is not None and margin < 0) or cond_margin_neg) else "reviewable")
+    fee_block: dict[str, Any] = {
+        "amount_btc": fee_btc,
+        "basis": fee_basis,
+        "entry_fee_btc": entry_fee_btc,
+        "delivery_fee_btc": delivery_fee_btc,
+        "assumption_basis": fee.get("assumption_basis") if isinstance(fee, Mapping) else None,
+        "covers": fee_covers,
+        "gap_reasons": fee_reasons,
+    }
+    if is_conditional_delivery:
+        fee_block["delivery_fee_status"] = delivery_fee_status
+        fee_block["delivery_fee_rule"] = delivery_fee_rule
     snapshot_body = {"contract": contract, "fact_context": fact_context,
                      "data_identity": provenance,
                      "market": {"valuation_ts_ms": valuation_ms, "reference_price_usd": reference_price,
                                 "reference_source": reference_source, "quote": quote},
-                     "fee": {"amount_btc": fee_btc, "basis": fee_basis,
-                             "entry_fee_btc": entry_fee_btc,
-                             "delivery_fee_btc": delivery_fee_btc,
-                             "assumption_basis": fee.get("assumption_basis") if isinstance(fee, Mapping) else None,
-                             "covers": fee_covers,
-                             "gap_reasons": fee_reasons},
+                     "fee": fee_block,
                      "risk": risk, "economics": {"visible_credit_btc": credit,
                          "valuation_spot_usd": reference_price,
                          "short_premium_btc": short_premium,

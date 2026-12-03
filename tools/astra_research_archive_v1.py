@@ -43,6 +43,7 @@ if __package__:
     from . import astra_deribit_cooldown_v1 as deribit_cooldown
     from . import astra_evidence_qual_v1 as evidence_qual
     from . import astra_commercial_math_v17 as commercial_math
+    from . import astra_underwriting_v20 as underwriting_core
     from . import astra_inquiry_v1 as inquiry
     from . import astra_market_baseline_v1 as market_baseline
     from . import astra_research_inbox_v1 as research_inbox
@@ -59,6 +60,7 @@ else:
     import astra_deribit_cooldown_v1 as deribit_cooldown
     import astra_evidence_qual_v1 as evidence_qual
     import astra_commercial_math_v17 as commercial_math
+    import astra_underwriting_v20 as underwriting_core
     import astra_inquiry_v1 as inquiry
     import astra_market_baseline_v1 as market_baseline
     import astra_research_inbox_v1 as research_inbox
@@ -565,12 +567,20 @@ class Deribit:
             raise ValueError("deribit public " + path + " invalid result")
         return body["result"]
 
-    def _call_public(self, path: str, params: dict[str, Any], *, allow_retry: bool = False) -> Any:
+    def _call_public(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        allow_retry: bool = False,
+        priority: str = "background",
+    ) -> Any:
+        is_fg = str(priority or "background").lower() in {"foreground", "high", "formal", "quote"}
         if self._live_transport:
             rem_ms = deribit_cooldown.remaining_ms()
             if rem_ms > 0:
                 max_wait_ms = int(self.max_cooldown_wait_s * 1000)
-                if allow_retry and self.min_book_interval_s > 0 and max_wait_ms > 0 and rem_ms <= max_wait_ms:
+                if allow_retry and (is_fg or self.min_book_interval_s > 0) and max_wait_ms > 0 and rem_ms <= max_wait_ms:
                     self._sleep((rem_ms / 1000.0) + 0.25)
                     rem_ms = deribit_cooldown.remaining_ms()
                 if rem_ms > 0:
@@ -579,7 +589,7 @@ class Deribit:
         for attempt in range(attempts):
             now_m = self._monotonic()
             if self._rate_limited_until_mono > now_m:
-                if allow_retry and self.min_book_interval_s > 0 and self._rate_limit_waits_used < self.max_rate_limit_waits:
+                if allow_retry and (is_fg or self.min_book_interval_s > 0) and self._rate_limit_waits_used < self.max_rate_limit_waits:
                     wait_cd = self._rate_limited_until_mono - now_m
                     self._rate_limit_waits_used += 1
                     self._sleep(wait_cd)
@@ -589,10 +599,15 @@ class Deribit:
                     raise ValueError("DERIBIT_HTTP_429 cooldown active")
             if self.min_book_interval_s > 0:
                 if self._live_transport:
-                    deribit_cooldown.reserve_slot(min_interval_s=self.min_book_interval_s, sleep=self._sleep)
+                    slot_interval = 0.15 if is_fg else self.min_book_interval_s
+                    deribit_cooldown.reserve_slot(
+                        min_interval_s=slot_interval,
+                        priority="foreground" if is_fg else "background",
+                        sleep=self._sleep,
+                    )
                     if deribit_cooldown.remaining_ms() > 0:
                         raise ValueError("DERIBIT_HTTP_429 cooldown active")
-                if self._last_book_mono is not None:
+                if not is_fg and self._last_book_mono is not None:
                     wait_s = self._last_book_mono + self.min_book_interval_s - self._monotonic()
                     if wait_s > 0:
                         self._sleep(wait_s)
@@ -609,7 +624,7 @@ class Deribit:
                         reason="DERIBIT_HTTP_429",
                         now_ms=now_cd_ms,
                     )
-                    if (allow_retry and attempt == 0 and self.min_book_interval_s > 0
+                    if (allow_retry and attempt == 0 and (is_fg or self.min_book_interval_s > 0)
                             and self._rate_limit_waits_used < self.max_rate_limit_waits):
                         self._rate_limit_waits_used += 1
                         self._sleep(self.cooldown_default_s)
@@ -630,8 +645,16 @@ class Deribit:
                 return float(row["delivery_price"])
         return None
 
-    def index_path(self) -> list[list[float]]:
-        return list(self._call_public("public/get_index_chart_data", {"index_name": "btc_usd", "range": "2d"}) or [])
+    def index_path(self, *, priority: str = "background", allow_retry: bool = False) -> list[list[float]]:
+        return list(
+            self._call_public(
+                "public/get_index_chart_data",
+                {"index_name": "btc_usd", "range": "2d"},
+                allow_retry=allow_retry,
+                priority=priority,
+            )
+            or []
+        )
 
     def book_summary(self) -> list[dict[str, Any]]:
         rows = self._call_public("public/get_book_summary_by_currency", {"currency": "BTC", "kind": "option"})
@@ -1437,7 +1460,13 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
             data = _gzip_json(case)
             rel = f"cases/{day}/{hour[11:]}_{side}_{case['case_id']}.json.gz"
             archive.write_new(rel, data, at_ms=now_ms, kind="case")
-            credit = (case_entry(case, "L1.economics") or {}).get("net_credit_after_fee_btc")
+            econ_c = case_entry(case, "L1.economics") or {}
+            fee_c = case_entry(case, "L2.fee") or {}
+            credit = econ_c.get("net_credit_after_fee_btc")
+            if credit is None and fee_c.get("delivery_fee_status") == "conditional_itm":
+                credit = econ_c.get("net_credit_after_entry_fee_btc")
+                if isinstance(fee_c.get("delivery_fee_rule"), Mapping):
+                    state["contracts"][key]["delivery_fee_rule"] = dict(fee_c["delivery_fee_rule"])
             state["cases"][slot_key] = {"case_id": case["case_id"], "path": rel, "contract_key": key}
             state["contracts"][key]["cases"].append({"case_id": case["case_id"], "asof_ms": case.get("asof_ms"),
                                                      "net_credit_after_fee_btc": credit, "path": rel})
@@ -1530,14 +1559,32 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
                     at_ms=now_ms, kind="path")
             payout = commercial_math.inverse_spread_payout(
                 record["side"], float(record["short_strike_usd"]), float(record["long_strike_usd"]), delivery, 1.0)
-            cases = [{**c, "result_btc": (c["net_credit_after_fee_btc"] - payout)
+            df_rule = record.get("delivery_fee_rule") if isinstance(record.get("delivery_fee_rule"), Mapping) else None
+            delivery_fee = 0.0
+            if df_rule is not None:
+                sp_map = df_rule.get("settlement_periods") if isinstance(df_rule.get("settlement_periods"), Mapping) else {}
+                delivery_fee = underwriting_core.conditional_delivery_fee_btc(
+                    record["side"], float(record["short_strike_usd"]), float(record["long_strike_usd"]),
+                    delivery, 1.0,
+                    short_period=sp_map.get("short"),
+                    long_period=sp_map.get("long"),
+                    rate_btc_per_unit=float(df_rule.get("rate_btc_per_unit") or underwriting_core.DEFAULT_DELIVERY_FEE_RATE_BTC),
+                    cap_payoff_ratio=float(df_rule.get("cap_payoff_ratio") or underwriting_core.DEFAULT_DELIVERY_FEE_CAP_RATIO),
+                )
+            cases = [{**c, "delivery_fee_btc": delivery_fee if df_rule is not None else 0.0,
+                      "result_btc": (c["net_credit_after_fee_btc"] - payout - delivery_fee)
                       if _num(c.get("net_credit_after_fee_btc")) is not None else None} for c in record["cases"]]
             outcome = {"schema": SCHEMA_OUTCOME, "contract_key": key, "status": "settled", "side": record["side"],
                        "short_strike_usd": record["short_strike_usd"], "long_strike_usd": record["long_strike_usd"],
                        "expiry_ms": expiry, "first_seen_ms": record["first_seen_ms"],
-                       "delivery_price_usd": delivery, "payout_btc": payout, "cases": cases,
+                       "delivery_price_usd": delivery, "payout_btc": payout,
+                       "delivery_fee_btc": delivery_fee, "cases": cases,
                        "path": path_stats(record, path_cache, delivery),
-                       "meaning_cn": "到期静态结果：各冻结点扣费后净信用 − 到期赔付（币本位）；不是实际成交"}
+                       "meaning_cn": (
+                           "到期静态结果：各冻结点扣入场费后净信用 − 到期赔付 − 实值条件性交割费（币本位；虚值为 0）；不是实际成交"
+                           if df_rule is not None else
+                           "到期静态结果：各冻结点扣费后净信用 − 到期赔付（币本位）；不是实际成交"
+                       )}
         except Exception as exc:
             if now_ms <= expiry + OUTCOME_GIVE_UP_MS:
                 continue   # retry on a later tick
@@ -1947,7 +1994,13 @@ def backfill_slot_cases(
             if ckey in (state.get("contracts") or {}):
                 rec_cases = state["contracts"][ckey].setdefault("cases", [])
                 if not any(rc.get("case_id") == case["case_id"] for rc in rec_cases if isinstance(rc, Mapping)):
-                    credit = (case_entry(case, "L1.economics") or {}).get("net_credit_after_fee_btc")
+                    econ_c = case_entry(case, "L1.economics") or {}
+                    fee_c = case_entry(case, "L2.fee") or {}
+                    credit = econ_c.get("net_credit_after_fee_btc")
+                    if credit is None and fee_c.get("delivery_fee_status") == "conditional_itm":
+                        credit = econ_c.get("net_credit_after_entry_fee_btc")
+                        if isinstance(fee_c.get("delivery_fee_rule"), Mapping):
+                            state["contracts"][ckey]["delivery_fee_rule"] = dict(fee_c["delivery_fee_rule"])
                     rec_cases.append({
                         "case_id": case["case_id"],
                         "asof_ms": case.get("asof_ms"),

@@ -318,12 +318,20 @@ def _static_point(snapshot: Mapping[str, Any], point_id: str, settlement_usd: fl
     long = _number_or_none(contract.get("long_strike_usd"))
     quantity = _number_or_none(contract.get("quantity_btc"))
     credit = _number_or_none(economics.get("visible_credit_btc"))
-    fee_btc = _number_or_none(fee.get("amount_btc"))
+    eff_fee, _eff_net, is_cond = underwriting.effective_entry_fee_and_net(snapshot)
+    fee_btc = _number_or_none(eff_fee)
     payout = None
     static_net = None
     if side in {"put", "call"} and short is not None and long is not None and quantity is not None:
         payout = underwriting.inverse_spread_payout(side, short, long, settlement_usd, quantity)
-        static_net = (credit - payout - fee_btc
+        sc_deliv = 0.0
+        if is_cond:
+            sp_s, sp_l, df_rate, df_cap = underwriting.snapshot_delivery_periods(snapshot)
+            sc_deliv = underwriting.conditional_delivery_fee_btc(
+                side, short, long, settlement_usd, quantity,
+                short_period=sp_s, long_period=sp_l, rate_btc_per_unit=df_rate, cap_payoff_ratio=df_cap,
+            )
+        static_net = (credit - payout - fee_btc - sc_deliv
                       if credit is not None and fee_btc is not None else None)
     return {
         "id": point_id,
@@ -391,8 +399,8 @@ def _deterministic_financials(snapshot: Mapping[str, Any], *, prune_mu: bool = F
             },
             "account_basis": {
                 "visible_credit_btc": _number_or_none(economics.get("visible_credit_btc")),
-                "fee_btc": _number_or_none(fee.get("amount_btc")),
-                "net_credit_after_fee_btc": _number_or_none(economics.get("net_credit_after_fee_btc")),
+                "fee_btc": _number_or_none(underwriting.effective_entry_fee_and_net(snapshot)[0]),
+                "net_credit_after_fee_btc": _number_or_none(underwriting.effective_entry_fee_and_net(snapshot)[1]),
             },
             "btc_contract_cap": btc_cap,
             "btc_tail_profile": tail_profile,
@@ -411,8 +419,8 @@ def _deterministic_financials(snapshot: Mapping[str, Any], *, prune_mu: bool = F
         },
         "account_basis": {
             "visible_credit_btc": _number_or_none(economics.get("visible_credit_btc")),
-            "fee_btc": _number_or_none(fee.get("amount_btc")),
-            "net_credit_after_fee_btc": _number_or_none(economics.get("net_credit_after_fee_btc")),
+            "fee_btc": _number_or_none(underwriting.effective_entry_fee_and_net(snapshot)[0]),
+            "net_credit_after_fee_btc": _number_or_none(underwriting.effective_entry_fee_and_net(snapshot)[1]),
             "mu_ref_btc": _number_or_none(economics.get("mu_ref_btc")),
             "reference_margin_btc": _number_or_none(economics.get("reference_margin_btc")),
         },
@@ -597,9 +605,8 @@ def _contract_geometry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
 
 def _account_relations(snapshot: Mapping[str, Any], *, prune_mu: bool = False) -> dict[str, Any]:
     economics = snapshot.get("economics") if isinstance(snapshot.get("economics"), Mapping) else {}
-    fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
     credit = _number_or_none(economics.get("visible_credit_btc"))
-    fee_btc = _number_or_none(fee.get("amount_btc"))
+    fee_btc = _number_or_none(underwriting.effective_entry_fee_and_net(snapshot)[0])
     if prune_mu:
         # No risk producer: the mu/required-credit/margin relations are always
         # null and would only restate a missing input, so they are not sent.

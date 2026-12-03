@@ -298,64 +298,87 @@ def check_new_exposure_permission(
             return ExposurePermission(False, "P5_NOT_ACCEPT", halt_entry=True)
         if p5_contract.link_state not in _VALID_LINK_STATES:
             return ExposurePermission(False, f"INVALID_LINK_STATE:{p5_contract.link_state}", halt_entry=True)
-        if p5_contract.condition_triggered:
-            return ExposurePermission(
-                False,
-                "P5_CONDITION_TRIGGERED" if episode is not None else "P5_PRE_ENTRY_CONDITION_TRIGGERED",
-                halt_entry=True,
-            )
+
+    # Freshness & expiry time gates evaluated BEFORE post-window M1 attribution so an unentered hand
+    # whose 180s window already expired is never misattributed to a later shadow M1 trigger.
+    freshness_denied_reason: str | None = None
+    entry_deadline_ms: int | None = None
+    if purpose in {"ADMIT", "EP"} and p5_contract is not None:
+        if p5_contract.decided_at_ms <= 0:
+            freshness_denied_reason = "DECISION_TIMESTAMP_OUT_OF_WINDOW"
+        elif p5_contract.link_recorded_at_ms <= 0:
+            freshness_denied_reason = "LINK_TIMESTAMP_OUT_OF_WINDOW"
+        else:
+            dec_age = now_ms - p5_contract.decided_at_ms
+            link_age = now_ms - p5_contract.link_recorded_at_ms
+            orig_dec_ok = -5_000 <= dec_age <= config.max_decision_age_ms
+            orig_link_ok = -5_000 <= link_age <= config.max_decision_age_ms
+            anchor_ms = min(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
+            entry_deadline_ms = anchor_ms + config.max_decision_age_ms
+            if not (orig_dec_ok and orig_link_ok):
+                expected_chash = compute_contract_hash(
+                    dossier_id=p5_contract.dossier_id,
+                    hand_id=p5_contract.hand_id,
+                    p5_episode_id=p5_contract.episode_id,
+                    decision_sha256=p5_contract.decision_sha256,
+                    condition_sha256=p5_contract.condition_sha256,
+                    short_instrument=p5_contract.short_instrument,
+                    long_instrument=p5_contract.long_instrument,
+                    expiry_ms=p5_contract.expiry_ms,
+                )
+                reval_ts = p5_contract.entry_revalidated_at_ms
+                reval_age = (now_ms - reval_ts) if reval_ts is not None else None
+                reval_valid_identity = bool(
+                    reval_ts is not None
+                    and reval_ts > 0
+                    and reval_ts >= max(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
+                    and p5_contract.entry_revalidated_hand_id == p5_contract.hand_id
+                    and p5_contract.entry_revalidated_contract_hash == expected_chash
+                    and (
+                        episode is None
+                        or not episode.contract_hash
+                        or p5_contract.entry_revalidated_contract_hash == episode.contract_hash
+                    )
+                )
+                if reval_valid_identity and reval_ts is not None:
+                    entry_deadline_ms = max(entry_deadline_ms, reval_ts + config.max_decision_age_ms)
+                reval_ok = bool(
+                    reval_valid_identity
+                    and reval_age is not None
+                    and (-5_000 <= reval_age <= config.max_decision_age_ms)
+                )
+                if not reval_ok:
+                    freshness_denied_reason = (
+                        "DECISION_TIMESTAMP_OUT_OF_WINDOW" if not orig_dec_ok else "LINK_TIMESTAMP_OUT_OF_WINDOW"
+                    )
+
+    if p5_contract is not None and p5_contract.condition_triggered:
+        trig_ms = p5_contract.condition_triggered_at_ms
+        if (
+            episode is None
+            and freshness_denied_reason is not None
+            and (entry_deadline_ms is None or trig_ms is None or trig_ms > entry_deadline_ms)
+        ):
+            return ExposurePermission(False, freshness_denied_reason, halt_entry=False)
+        return ExposurePermission(
+            False,
+            "P5_CONDITION_TRIGGERED" if episode is not None else "P5_PRE_ENTRY_CONDITION_TRIGGERED",
+            halt_entry=True,
+        )
     if p5_condition_triggered:
+        if episode is None and freshness_denied_reason is not None:
+            return ExposurePermission(False, freshness_denied_reason, halt_entry=False)
         return ExposurePermission(
             False,
             "P5_CONDITION_TRIGGERED" if episode is not None else "P5_PRE_ENTRY_CONDITION_TRIGGERED",
             halt_entry=True,
         )
 
-    # Freshness & expiry time gates evaluated at the current post-query / send boundary timestamp
     if purpose in {"ADMIT", "EP"} and p5_contract is not None:
         if p5_contract.shadow_terminal_excluded:
             return ExposurePermission(False, "SHADOW_TERMINAL_HAND_EXCLUDED", halt_entry=(episode is not None))
-        if p5_contract.decided_at_ms <= 0:
-            return ExposurePermission(False, "DECISION_TIMESTAMP_OUT_OF_WINDOW", halt_entry=(episode is not None))
-        if p5_contract.link_recorded_at_ms <= 0:
-            return ExposurePermission(False, "LINK_TIMESTAMP_OUT_OF_WINDOW", halt_entry=(episode is not None))
-        dec_age = now_ms - p5_contract.decided_at_ms
-        link_age = now_ms - p5_contract.link_recorded_at_ms
-        orig_dec_ok = -5_000 <= dec_age <= config.max_decision_age_ms
-        orig_link_ok = -5_000 <= link_age <= config.max_decision_age_ms
-        if not (orig_dec_ok and orig_link_ok):
-            expected_chash = compute_contract_hash(
-                dossier_id=p5_contract.dossier_id,
-                hand_id=p5_contract.hand_id,
-                p5_episode_id=p5_contract.episode_id,
-                decision_sha256=p5_contract.decision_sha256,
-                condition_sha256=p5_contract.condition_sha256,
-                short_instrument=p5_contract.short_instrument,
-                long_instrument=p5_contract.long_instrument,
-                expiry_ms=p5_contract.expiry_ms,
-            )
-            reval_ts = p5_contract.entry_revalidated_at_ms
-            reval_age = (now_ms - reval_ts) if reval_ts is not None else None
-            reval_ok = bool(
-                reval_ts is not None
-                and reval_ts > 0
-                and reval_ts >= max(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
-                and reval_age is not None
-                and (-5_000 <= reval_age <= config.max_decision_age_ms)
-                and p5_contract.entry_revalidated_hand_id == p5_contract.hand_id
-                and p5_contract.entry_revalidated_contract_hash == expected_chash
-                and (
-                    episode is None
-                    or not episode.contract_hash
-                    or p5_contract.entry_revalidated_contract_hash == episode.contract_hash
-                )
-            )
-            if not reval_ok:
-                return ExposurePermission(
-                    False,
-                    "DECISION_TIMESTAMP_OUT_OF_WINDOW" if not orig_dec_ok else "LINK_TIMESTAMP_OUT_OF_WINDOW",
-                    halt_entry=(episode is not None),
-                )
+        if freshness_denied_reason is not None:
+            return ExposurePermission(False, freshness_denied_reason, halt_entry=(episode is not None))
 
     if purpose == "ADMIT":
         if p5_contract is None:
@@ -1236,8 +1259,9 @@ def evaluate_step(
         or m1_active
     )
     entry_halt_reason = episode.entry_halt_reason
-    if m1_active and not episode.exit_latched:
-        # Persist the verified condition even while an ES cancel / fill is unresolved.
+    if m1_active and not episode.exit_latched and not episode.entry_closed and not entry_halt_reason:
+        # Persist the verified condition even while an ES cancel / fill is unresolved,
+        # without overwriting an earlier entry halt reason or closed entry attribution.
         entry_halt_reason = "M1_MECHANICAL"
     elif exit_latched and not entry_halt_reason:
         entry_halt_reason = exit_latch_reason

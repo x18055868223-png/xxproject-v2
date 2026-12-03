@@ -36,6 +36,9 @@ MAX_LEG_SKEW_MS = 5_000
 PRIMARY_WIDTH = int(PROTOCOL.get("primary_width", 2000))
 DEFAULT_MARGIN_LAMBDA = 0.951659
 DAILY_PERIODS = {"day", "daily", "1d"}
+CONDITIONAL_PERIODS = {"week", "weekly", "month", "monthly"}
+DELIVERY_FEE_RATE_BTC = 0.00015
+DELIVERY_FEE_CAP_RATIO = 0.125
 
 Transport = Callable[[str, dict[str, Any]], tuple[Any, dict[str, Any], bytes]]
 
@@ -519,17 +522,29 @@ def _ordinary_dte(entry_ms: int) -> bool:
 
 
 def _delivery_fee_status(short: dict[str, Any], long: dict[str, Any]) -> dict[str, Any]:
-    periods = {str(item.get("settlement_period") or "").strip().lower() for item in (short, long)}
-    if periods and periods <= DAILY_PERIODS:
+    short_p = str(short.get("settlement_period") or "").strip().lower()
+    long_p = str(long.get("settlement_period") or "").strip().lower()
+    if short_p in DAILY_PERIODS and long_p in DAILY_PERIODS:
         return {
             "status": "exempt_daily_option",
             "fee_btc": 0.0,
+            "settlement_periods": {"short": short_p, "long": long_p},
             "basis_cn": "Deribit daily options delivery fee exempt; entry quote remains separate from final settlement.",
+        }
+    if short_p in (DAILY_PERIODS | CONDITIONAL_PERIODS) and long_p in (DAILY_PERIODS | CONDITIONAL_PERIODS):
+        rate = _finite(short.get("delivery_fee_rate")) or _finite(long.get("delivery_fee_rate")) or DELIVERY_FEE_RATE_BTC
+        return {
+            "status": "conditional_itm",
+            "fee_btc": None,
+            "rate_btc_per_unit": rate,
+            "cap_payoff_ratio": DELIVERY_FEE_CAP_RATIO,
+            "settlement_periods": {"short": short_p, "long": long_p},
+            "basis_cn": "周/月度合约到期交割费取决于实值赔付（每实值腿 min(0.00015 BTC, 12.5% × 单位赔付)，虚值为 0）；入场时未知、不伪装为 0。",
         }
     return {
         "status": "unknown",
         "fee_btc": None,
-        "basis_cn": "非日周期或缺少周期身份，本轮不估算到期交割费用。",
+        "basis_cn": "缺少周期身份或非支持周期，本轮不估算到期交割费用。",
     }
 
 
@@ -1264,8 +1279,27 @@ def settle_decision(
         paid = payout(side, float(reference["short_strike"]), float(reference["long_strike"]), float(settlement_price))
         quote = item.get("quote") or {}
         entry_net = _finite(quote.get("net_credit_btc")) if quote.get("status") == "available" else None
-        delivery_status = (quote.get("delivery_fee_status") or {}).get("status")
-        delivery_fee = 0.0 if delivery_status == "exempt_daily_option" else None
+        delivery_meta = quote.get("delivery_fee_status") or {}
+        delivery_status = delivery_meta.get("status")
+        if delivery_status == "exempt_daily_option":
+            delivery_fee = 0.0
+        elif delivery_status == "conditional_itm":
+            sp_map = delivery_meta.get("settlement_periods") if isinstance(delivery_meta.get("settlement_periods"), dict) else {}
+            rate = _finite(delivery_meta.get("rate_btc_per_unit")) or DELIVERY_FEE_RATE_BTC
+            cap_r = _finite(delivery_meta.get("cap_payoff_ratio")) or DELIVERY_FEE_CAP_RATIO
+            s_px = float(settlement_price)
+            delivery_fee = 0.0
+            for strike_k, leg_sp in (
+                (float(reference["short_strike"]), str(sp_map.get("short") or "week").lower()),
+                (float(reference["long_strike"]), str(sp_map.get("long") or "week").lower()),
+            ):
+                if leg_sp in CONDITIONAL_PERIODS and s_px > 0:
+                    intr = max(0.0, strike_k - s_px) if side == "put" else max(0.0, s_px - strike_k)
+                    up = intr / s_px
+                    if up > 0:
+                        delivery_fee += min(rate, cap_r * up)
+        else:
+            delivery_fee = None
         credit_eligible = quote.get("credit_eligible") is True
         strict_net = official_delivery and entry_net is not None and delivery_fee is not None and credit_eligible
         sides[side] = {
