@@ -1976,6 +1976,10 @@ def _parse_single_hand_contract(
     cond = _read_json_optional(cond_path)
     if not isinstance(cond, dict):
         return _degrade_linked_hand("corrupt_or_missing_condition_json")
+    try:
+        player_dossier.verify_execution_verdict(hand_dir, ep_dir, dec, link, cond)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return _degrade_linked_hand(f"frozen_execution_verdict_invalid:{exc}")
     contract_map = cond.get("contract") if isinstance(cond.get("contract"), Mapping) else {}
     if (
         not isinstance(contract_map, Mapping)

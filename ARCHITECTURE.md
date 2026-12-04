@@ -7,7 +7,7 @@
 2. **Prewarm & Scheduled Deal (`astra_player_tracking_v13.py` `prewarm` / `auto-deal`, `astra_player_dossier_v1.py`)**:
    - Daily schedule follows active plan `daily_r16@7` (`deploy/player_dossier/plan.daily_r16.v7_financial_interface.json`, effective `2026-12-04T16:00:00Z`).
    - `15:50Z`: `prewarm` validates archive readability, compatibility of `plan.daily_r16.v7_financial_interface.json` against `shadow_dossiers/plans/`, and readiness.
-   - `16:02Z–16:17Z`: `auto-deal` builds frozen `evidence/{input.md, source.json, identity.json}`, requests the AI player under strict `p0_strict@1` / `p2_strict@1` contracts, and binds the structured financial verdict to the frozen contract and canonical M1 condition.
+   - `16:02Z–16:17Z`: `auto-deal` builds frozen `evidence/{input.md, source.json, identity.json}`, requests the AI player under strict `p0_strict@1` / `p2_strict@1` contracts, and sends the exact request under `financial-verdict@1`. Dossier admission binds the reply to the frozen candidates and generates the canonical M1 condition.
    - Historical missed slots (`> deal_grace_ms`) are never backfilled automatically.
 3. **Quote-Lock Handoff & Tracking (`astra_player_tracking_v13.py`, `astra_workbench_v20.py`, `astra_locked_candidate_store_v1.py`)**:
    - First valid `Accept` writes `tracking/request.json` and calls Workbench HTTP `POST /api/workbench/shadow-tracking` (`lock`) within the `60m` retry handoff window (`HANDOFF_MS`).
@@ -31,14 +31,25 @@
 
 | Concern | Authoritative Source / Entrypoint | Secondary Consumers (Read-Only) |
 | :--- | :--- | :--- |
-| Active Schedule & Prompt Identity | `ACTIVE_PLAYER_PLAN_FILENAME` in `tools/astra_player_dossier_v1.py` (`plan.daily_r16.v7_financial_interface.json`, `daily_r16@7`) | `build_release.py`, `deploy_release.py`, `xxproject_server_health_v1.py`, systemd `prewarm`/`deal` |
+| Active Schedule & Financial Interface | `ACTIVE_PLAYER_PLAN_FILENAME` in `tools/astra_player_dossier_v1.py` (`plan.daily_r16.v7_financial_interface.json`, `daily_r16@7`) | `build_release.py`, `deploy_release.py`, `xxproject_server_health_v1.py`, systemd `prewarm`/`deal` |
+| Initial Financial Verdict | `Dossiers.respond` atomically publishes the immutable attempt bundle. `decision.json` projects the first valid attempt | Workbench, Tracking and Coordinator |
+| Cognitive Prompt | `deploy/player_dossier/initial_prompt.json` and the exact sent text and hashes in each `request.json` | Initial request builder and audit |
 | Live Execution State & Capital Auth | `exec_store.sqlite` (`astra_execution_coordinator_v1.py`) | `public_status.json`, `settled_ledger.json`, `hand_admission_rejects.json`, Workbench v20/v3 |
 | Live Exec Health & LIVE Mode Gate | `is_healthy_live_exec_status()` & `resolve_runtime_exec_mode()` (`tools/astra_exec_contracts_v1.py`) | `astra_player_tracking_v13.py`, `astra_workbench_v20.py` |
 | Live Settlement Revisions | `valid_live_settlement_revisions()` (`tools/astra_player_dossier_v1.py`) | `archive_settled_live_executions()`, `audit_record()`, `episode_management_summary()`, `summary()` |
 | Real-Fill Protection Boundary | `_has_real_live_fill()` (`astra_workbench_v20.py` / `astra_player_tracking_v13.py`) | `compact_locked()`, `_active_or_filled_live_hand_keys_checked()` |
 | Locked Hot/Cold Capacity | `_point_count(..., include_cold=False)` (`tools/astra_locked_candidate_store_v1.py`) | `compact()`, `shadow_tracking("readiness" / "export")` |
 
-## 3. Linux Multi-UID Permission Boundary (`xx-eu`)
+## 3. Initial Verdict Admission and Consumption
+
+V2.0.4 separated the cognitive Prompt from `financial-verdict@1`. V2.0.5 makes `Dossiers.respond` the single production admission point. Review capture retains the raw provider receipt, and the Dossier verifies the dispatched request, reply, hand and candidates before deterministic normalization. The same normalization accepts explicit equivalent representations within the JSON verdict and its condition plan. Entry choices cannot be inferred from analysis prose.
+
+- A valid admission publishes `attempt.json`, `request.json`, `response.raw`, and for Accept, `condition_plan.json` together via the existing atomic directory publication. The `financial-verdict-frozen@1` record binds the verdict to the hand and frozen evidence, exact request and response hashes, and the condition-plan bytes. `decision.json` is the immutable first-valid projection. Recovery can rebuild this projection from a committed attempt.
+- Workbench and Tracking verify the frozen record, select the original candidate, and carry the sealed condition plan into quote lock and T0. Coordinator consumes the existing dossier, lock, and execution evidence under current financial and venue constraints. These steps use the stored semantics even if the cognitive Prompt or normalization code changes. Post-freeze market, time, funding, order and fill checks remain at their existing boundaries.
+- Existing structured verdicts are read through their stored judgment and conditions. Older records with no stored condition proof retain the historical verification path. A new marked record with missing integrity evidence fails closed. No historical records are rewritten.
+- Before commit a saved provider reply can be recovered using its original receipt. Once committed the same hand cannot dispatch another initial decision. A provider `finish_reason=length` is eligible for bounded retry when the verdict envelope is incomplete. A complete verdict that contains a conflict still fails admission. Cases where an incomplete envelope cannot be established receive a nonretryable contract error. The existing provider-overload policy still applies. Unknown delivery stays terminal for automated resend, and a complete Reject or Unknown closes the initial decision.
+
+## 4. Linux Multi-UID Permission Boundary (`xx-eu`)
 
 - `astra-exec` (uid 995): Owns `/var/lib/xxproject/execution` (`exec_store.sqlite` `0o600`; projections `0o644`). Mounts `shadow_dossiers` `ReadOnlyPaths`.
 - `bitnami` (uid 999, group `research`): Owns `/var/lib/xxproject/workbench/shadow_dossiers` (`2750` dirs, `g+r` files) and writes `outcomes/`, `live_settlement.json`, `admission_reject.json`, and `trajectory_archive.json`.

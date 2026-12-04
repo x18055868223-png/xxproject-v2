@@ -43,8 +43,6 @@ HANDOFF_MS = 60 * 60_000
 LEGACY_HANDOFF_MS = (120_000, 15 * 60_000)
 MAX_BYTES = 32_000_000
 CONTRACT_FIELDS = dossier.condition.CONTRACT_FIELDS
-DECISION_FIELDS = ('attempt_id', 'raw_sha256', 'parser', 'judgment', 'configuration_id',
-                   'decided_at_ms', 'recorded_at_ms', 'channel', 'model')
 DOSSIER_ID = r'Deribit_BTC_\d{8}T\d{6}Z'
 HAND_ID = r'hand_[0-9a-f]{24}'
 TRACKER_ID = r'lce_[0-9a-f]{24}'
@@ -112,24 +110,28 @@ def hand_path(root, dossier_id, hand_id):
     return Path(root) / 'dossiers' / dossier_id / 'hands' / hand_id
 
 
-def selected(hand):
+def _selected_bundle(hand):
     """Verify original bytes, first valid choice and case association without writing."""
     saved = optional(hand / 'decision.json')
     if saved is None:
-        return None, None, None
+        return None, None, None, None
     attempt_id = dossier.key(saved['attempt_id'])
     original = hand / 'responses' / attempt_id
     attempts = [load(p) for p in original.parent.glob('*/attempt.json') if not p.parent.name.startswith('.')]
     first = min((x for x in attempts if x['status'] == 'VALID'), key=lambda x: x['ordinal'], default=None)
     raw = bounded(original / 'response.raw')
     if (not first or first['hand_id'] != hand.name or first['raw_sha256'] != dossier.sha(raw)
-            or saved != {**{k: first[k] for k in DECISION_FIELDS},
-                         'response': f'responses/{attempt_id}/response.raw'}
-            or dossier.parse(raw, first['annotation'], available_sides=dossier._hand_available_sides(hand),
-                             prompt_version=first.get('prompt_version'),
-                             verdict_interface=first.get('verdict_interface')) != saved['judgment']):
+            or saved != dossier.decision_projection(first)):
         raise Blocked('reply_identity_mismatch')
-    return saved, first, raw
+    try:
+        frozen_plan = dossier.verify_frozen_verdict(hand, first, raw)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise Blocked('frozen_verdict_integrity_mismatch') from exc
+    return saved, first, raw, frozen_plan
+
+
+def selected(hand):
+    return _selected_bundle(hand)[:3]
 
 
 def evidence(hand):
@@ -169,7 +171,7 @@ def _lock_deadline_ms(expected, decision, decided, expiry):
 
 def accepted(hand):
     expected = load(hand / 'expected.json')
-    decision, attempt, raw = selected(hand)
+    decision, attempt, raw, sealed_plan = _selected_bundle(hand)
     if not decision or decision['judgment']['action'] != 'Accept':
         raise Blocked('no_valid_accept')
     if expected['sample'] not in {'SCHEDULED', 'STARTUP_AD_HOC', 'AD_HOC'}:
@@ -218,7 +220,10 @@ def accepted(hand):
     if verdict_interface != attempt.get('verdict_interface'):
         raise Blocked('verdict_interface_mismatch')
     plan_pv = plan_cfg.get('prompt_version')
-    if verdict_interface is not None:
+    if attempt['parser'] == dossier.VERDICT_SEAL:
+        # The selected bundle already verified the original exact request and immutable evidence.
+        pv = attempt['prompt_version']
+    elif verdict_interface is not None:
         try:
             req_saved = dossier.saved_financial_request(hand, attempt, contracts_map, verdict_interface)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -240,15 +245,13 @@ def accepted(hand):
             raise Blocked('prompt_version_mismatch')
     lock_deadline = _lock_deadline_ms(expected, decision, decided, expiry)
     att_dir = hand / 'responses' / dossier.key(attempt['attempt_id'])
-    sealed_plan = (
-        optional(att_dir / 'condition_plan.json')
-        if attempt.get('status') == 'VALID' and attempt.get('contract_validation_status') == 'PASSED'
-        else None
-    )
+    if attempt['parser'] != dossier.VERDICT_SEAL and attempt.get('contract_validation_status') == 'PASSED':
+        sealed_plan = optional(att_dir / 'condition_plan.json')
     out = dict(origin=origin, contract=contract, contracts=contracts_map, source=source, decision=decision,
                raw=raw.decode('utf-8'), deadline_ms=lock_deadline, reply_deadline_ms=deadline)
     if isinstance(sealed_plan, dict):
         out['sealed_contract_plan'] = sealed_plan
+    out['verdict_parser'] = attempt['parser']
     if verdict_interface is not None:
         out['verdict_interface'] = verdict_interface
     if pv is not None:
@@ -308,19 +311,23 @@ def _is_candidate_proof(proof):
 
 
 def condition_plan(proof, plan):
-    if review.uses_financial_verdict(proof.get('prompt_version'), verdict_interface=proof.get('verdict_interface')):
-        contracts = proof.get('contracts') or proof['contract']
-        frozen_representation = proof.get('verdict_interface') is None
-        judgment, source = review.financial_verdict(
-            proof['raw'], {proof['contract']['side']}, frozen_representation=frozen_representation,
-        )
-        bound = review.bind_financial_plan(judgment, source, contracts,
-                                          frozen_representation=frozen_representation)
-        if judgment != proof['decision']['judgment'] or plan != bound or proof.get('sealed_contract_plan') != bound:
+    if proof.get('verdict_parser') in (dossier.VERDICT_SEAL, 'financial-verdict@1') or proof.get('verdict_interface'):
+        bound = proof.get('sealed_contract_plan')
+        selected = proof['decision']['judgment']
+        if (not isinstance(bound, dict)
+                or bound.get('invalidation') not in dossier.condition.RULES
+                or bound.get('check_interval_ms') != 300_000
+                or bound.get('require_outside_at_t0') is not True
+                or not all(bound.get(k) for k in ('accepted_conditions', 'historical_facts', 'confirmation_excerpt'))
+                or (selected['depends_on_ard'] and not all(bound.get(k) for k in
+                    ('ard_responsibility_meaning', 'ard_review_on')))):
             raise Blocked('condition_plan_differs_from_authoritative_reply')
+        if plan != bound:
+            raise Blocked('condition_plan_missing_or_unverifiable')
         return bound
     required = ('historical_facts', 'accepted_conditions', 'confirmation_excerpt')
-    if (not isinstance(plan, dict) or any(not dossier.excerpt_in_text(plan.get(k), proof['raw']) for k in required)
+    sealed = proof.get('sealed_contract_plan')
+    if (not isinstance(plan, dict) or any(not plan.get(k) for k in required)
             or type(plan.get('check_interval_ms')) is not int
             or not 0 < plan['check_interval_ms'] <= dossier.DAY
             or plan['check_interval_ms'] % dossier.MINUTE
@@ -328,7 +335,7 @@ def condition_plan(proof, plan):
         raise Blocked('condition_plan_missing_or_unverifiable')
     depends = proof['decision']['judgment']['depends_on_ard']
     keys = ('ard_responsibility_meaning', 'ard_review_on')
-    if depends and any(not dossier.excerpt_in_text(plan.get(k), proof['raw']) for k in keys):
+    if depends and any(not plan.get(k) for k in keys):
         raise Blocked('ard_condition_excerpt_missing')
     is_candidate = _is_candidate_proof(proof)
     strict_mode = bool(is_candidate or proof.get('strict_contract'))
@@ -348,26 +355,26 @@ def condition_plan(proof, plan):
             raise Blocked('condition_plan_missing_or_unverifiable')
     out_plan = {**{k: plan[k] for k in (*required, 'check_interval_ms', 'invalidation', *(keys if depends else ()))},
                 'require_outside_at_t0': outside}
+    if isinstance(sealed, dict):
+        if any(sealed.get(k) != out_plan[k] for k in out_plan if k != 'require_outside_at_t0') or (
+            sealed.get('require_outside_at_t0', outside) is not outside
+            or (is_p5_strict and sealed.get('require_outside_at_t0') is not True)
+        ):
+            raise Blocked('condition_plan_missing_or_unverifiable')
+        return out_plan
+    # Some early records have no persisted conditions. Keep their original proof path.
+    if any(not dossier.excerpt_in_text(plan.get(k), proof['raw']) for k in required):
+        raise Blocked('condition_plan_missing_or_unverifiable')
+    if depends and any(not dossier.excerpt_in_text(plan.get(k), proof['raw']) for k in keys):
+        raise Blocked('ard_condition_excerpt_missing')
     if strict_mode:
-        sealed = proof.get('sealed_contract_plan')
-        check_fields = ('invalidation', 'check_interval_ms', *required, *(keys if depends else ()))
-        sealed_matches = (
-            isinstance(sealed, dict)
-            and all(sealed.get(f) == out_plan.get(f) for f in check_fields)
-            and (sealed.get('require_outside_at_t0', True if not is_p5_strict else None) is True)
+        check_res = review.validate_initial_reply_contract(
+            {'raw_text': proof['raw'], 'decision': proof['decision']['judgment'], 'condition_plan': out_plan},
+            proof.get('contracts') or proof['contract'],
+            strict_clock_5m=True, check_excerpt_completeness=True, require_outside_at_t0=True,
         )
-        if not sealed_matches:
-            decision_obj = dict((proof.get('decision') or {}).get('judgment') or {})
-            contract_arg = proof.get('contracts') or proof.get('contract')
-            check_res = review.validate_initial_reply_contract(
-                {'raw_text': proof['raw'], 'decision': decision_obj, 'condition_plan': out_plan},
-                contract_arg,
-                strict_clock_5m=True,
-                check_excerpt_completeness=True,
-                require_outside_at_t0=True,
-            )
-            if check_res.get('status') != 'PASSED':
-                raise Blocked('condition_contract_validation_failed')
+        if check_res.get('status') != 'PASSED':
+            raise Blocked('condition_contract_validation_failed')
     return out_plan
 
 
@@ -5871,6 +5878,8 @@ def _recover_condition_plan(hand, decision):
         plan = optional(hand / 'responses' / dossier.key(att_id) / 'condition_plan.json')
         if plan is not None:
             return plan
+        if decision.get('parser') == dossier.VERDICT_SEAL:
+            return None
     saved_plan = optional(hand / 'tracking' / 'condition_plan.json')
     if isinstance(saved_plan, dict) and saved_plan.get('invalidation'):
         return saved_plan
@@ -6058,6 +6067,7 @@ def _max_initial_attempts(cfg=None):
 
 def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
     saved = optional(call / 'reply.json')
+    structured = bool(req.get('verdict_interface'))
     partial = None
     if result is None and saved is None:
         err_partial = getattr(error, 'partial_response', None)
@@ -6070,8 +6080,8 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
             disk_partial = optional(call / 'partial_reply.json')
             if isinstance(disk_partial, dict):
                 partial = disk_partial
-    contracts_pair = _hand_contracts_pair(hand, req)
-    if result is None and saved is not None and not isinstance(error, review.ContractValidationError):
+    if not structured and result is None and saved is not None and not isinstance(error, review.ContractValidationError):
+        contracts_pair = _hand_contracts_pair(hand, req)
         try:
             req_for_parse = dict(req)
             had_exp_pv = 'expected_prompt_version' in req_for_parse
@@ -6097,7 +6107,7 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
     is_contract_err = isinstance(error, review.ContractValidationError)
     is_timeout = isinstance(error, TimeoutError) or 'timed out' in str(error).lower() or isinstance(getattr(error, 'reason', None), TimeoutError)
     status = (
-        'RECEIVED' if result is not None
+        'RECEIVED' if (structured and isinstance(saved, dict)) or result is not None
         else 'PARSE_FAILED' if (saved is not None or is_contract_err)
         else 'TIMEOUT' if is_timeout
         else 'REQUEST_FAILED'
@@ -6116,7 +6126,8 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
         delivery = 'PROVIDER_UNAVAILABLE'
     else:
         delivery = 'DELIVERY_UNKNOWN'
-    raw = (result or {}).get('raw_bytes')
+    raw = (saved.get('text', '').encode('utf-8') if structured and isinstance(saved, dict)
+           else (result or {}).get('raw_bytes'))
     detail = f'{type(error).__name__}: {str(error)[:180]}' if error else 'provider delivery unknown; no reply archived; automatic resend disabled' if result is None else None
     cv_report = (result or {}).get('contract_validation') or (error.contract_validation if is_contract_err else None)
     err_code = 'CONTRACT_VALIDATION_FAILED' if is_contract_err else None
@@ -6139,6 +6150,8 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
     for pkey in ('partial_bytes', 'partial_chunks', 'partial_usage'):
         if pkey in partial_meta:
             cfg_meta[pkey] = partial_meta[pkey]
+    if structured and reply.get('finish_reason') is not None:
+        cfg_meta['finish_reason'] = reply['finish_reason']
     if err_code is not None:
         cfg_meta['error_code'] = err_code
     fb_ctx = req.get('fallback_context') if isinstance(req, dict) and isinstance(req.get('fallback_context'), dict) else None
@@ -6565,6 +6578,9 @@ def _initial_retry_decision(
         not recover_only
         and last_auto is not None
         and len(existing_auto) < max_attempts
+        and not any(attempt.get('status') == 'VALID' for attempt in existing_auto)
+        and not (hand / 'decision.json').exists()
+        and not (hand / 'tracking' / 'link.json').exists()
         and window_has_45s
     )
     is_contract_fail = bool(
@@ -6580,7 +6596,8 @@ def _initial_retry_decision(
         and last_auto.get('status') == 'PARSE_FAILED'
         and last_cfg.get('delivery_state') == 'RECEIVED'
         and not is_contract_fail
-        and not ((load(hand / 'expected.json').get('plan') or {}).get('verdict_interface'))
+        and ((last_auto.get('error_code') == 'OUTPUT_TRUNCATED' and last_cfg.get('finish_reason') == 'length')
+             or not (load(hand / 'expected.json').get('plan') or {}).get('verdict_interface'))
     )
     raw_ra = last_cfg.get('retry_after_s')
     ra_ms = (
@@ -6832,7 +6849,8 @@ def _deal_hand(
             'is_fallback': True,
             'fallback_from_model': (last_auto or {}).get('model') or cfg.get('model'),
             'fallback_from_attempt_id': (last_auto or {}).get('attempt_id'),
-            'fallback_reason': f"HTTP_{last_cfg.get('http_status')}" if retry_provider_overload else 'PARSE_FAILED',
+            'fallback_reason': (f"HTTP_{last_cfg.get('http_status')}" if retry_provider_overload
+                                else (last_auto or {}).get('error_code') or 'PARSE_FAILED'),
         }
     else:
         active_model = cfg['model']
@@ -6908,6 +6926,7 @@ def _deal_hand(
             transport=active_transport,
             on_partial=lambda partial: _remember_partial(call, d, partial),
             on_response=lambda reply: _remember_reply(call, d, reply),
+            receipt_only=verdict_interface is not None,
         )
     except signal_llm_review.DailyBudgetExceeded as exc:
         with _short_writer(d):
@@ -6973,7 +6992,8 @@ def _deal_hand(
             verdict = (att.get('judgment') or {}).get('action')
         link_res = None
         if att.get('status') == 'VALID' and verdict == 'Accept':
-            c_plan = ai_res.get('condition_plan') or _recover_condition_plan(hand, load(hand / 'decision.json'))
+            legacy_plan = ai_res.get('condition_plan') if att['parser'] != dossier.VERDICT_SEAL else None
+            c_plan = legacy_plan or _recover_condition_plan(hand, load(hand / 'decision.json'))
             if c_plan:
                 link_res = _link_with_fresh_quote(d, hand, service, c_plan)
             else:

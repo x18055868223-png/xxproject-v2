@@ -95,6 +95,28 @@ def mechanical_condition_binding(episode, frozen):
     return None
 
 
+def verify_execution_verdict(hand, episode, decision, link, frozen):
+    """Verify new-format verdicts at Coordinator admission using the existing lock proof."""
+    expected_path = hand / 'expected.json'
+    expected = read(expected_path) if expected_path.is_file() else {}
+    if not (decision.get('parser') == VERDICT_SEAL or 'verdict_sha256' in decision or 'verdict_seal' in expected):
+        req_path = hand / 'responses' / key(decision['attempt_id']) / 'request.json' if decision.get('attempt_id') else None
+        if req_path is None or not req_path.is_file() or 'verdict_seal' not in read(req_path):
+            return
+    if __package__:
+        from . import astra_player_tracking_v13 as tracking
+    else:
+        import astra_player_tracking_v13 as tracking
+    proof, _ = tracking.request_proof(hand)
+    origin = proof['origin']
+    binding = mechanical_condition_binding(episode, frozen)
+    if (proof['decision'] != decision or origin != link.get('origin') or origin['dossier_episode_id'] != episode.name
+            or not binding or binding['hand_id'] != hand.name
+            or binding['condition_sha256'] != origin['condition_sha256']
+            or frozen['contract'] != tracking.contract_fields(proof['contract'])):
+        raise ValueError('frozen execution handoff identity mismatch')
+
+
 def key(value):
     if not re.fullmatch(r'[a-zA-Z0-9_@-]{1,90}', value):
         raise ValueError('invalid record key')
@@ -143,6 +165,63 @@ def valid_live_settlement_revisions(
 
 def rows(path):
     return [json.loads(line) for line in path.read_bytes().splitlines() if line.strip()] if path.exists() else []
+
+
+VERDICT_SEAL = 'financial-verdict-frozen@1'
+DECISION_FIELDS = ('attempt_id', 'raw_sha256', 'parser', 'judgment', 'configuration_id',
+                   'decided_at_ms', 'recorded_at_ms', 'channel', 'model')
+
+
+def decision_projection(attempt):
+    decision = {k: attempt[k] for k in DECISION_FIELDS}
+    if 'verdict_sha256' in attempt:
+        decision['verdict_sha256'] = attempt['verdict_sha256']
+    decision['response'] = f"responses/{key(attempt['attempt_id'])}/response.raw"
+    return decision
+
+
+def _verdict_digest(hand, attempt, plan_bytes):
+    evidence = hand / 'evidence'
+    return sha(encode({
+        'attempt': {k: v for k, v in attempt.items() if k != 'verdict_sha256'},
+        'expected_sha256': sha((hand / 'expected.json').read_bytes()),
+        'evidence_sha256': sha((evidence / 'identity.json').read_bytes()),
+        'condition_plan_sha256': sha(plan_bytes) if plan_bytes is not None else None,
+    }))
+
+
+def verify_frozen_verdict(hand, attempt, raw):
+    """Verify the atomic attempt bundle and return its saved conditions."""
+    expected = read(hand / 'expected.json')
+    seal = attempt.get('parser')
+    bundle = hand / 'responses' / key(attempt['attempt_id'])
+    req_path = bundle / 'request.json'
+    req_bytes = req_path.read_bytes() if req_path.is_file() else None
+    request = json.loads(req_bytes) if req_bytes is not None else {}
+    if (seal != VERDICT_SEAL and 'verdict_sha256' not in attempt
+            and 'verdict_seal' not in expected and 'verdict_seal' not in request):
+        return None
+    if (seal != VERDICT_SEAL or attempt.get('hand_id') != hand.name
+            or expected['hand_id'] != hand.name or expected['dossier_id'] != hand.parent.parent.name
+            or expected.get('verdict_seal', VERDICT_SEAL) != VERDICT_SEAL
+            or request.get('verdict_seal') != VERDICT_SEAL
+            or attempt.get('verdict_interface') != (expected.get('plan') or {}).get('verdict_interface')
+            or sha(raw) != attempt['raw_sha256']):
+        raise ValueError('frozen verdict identity mismatch')
+    evidence = hand / 'evidence'
+    meta = read(evidence / 'identity.json')
+    if (sha(req_bytes) != attempt.get('request_sha256')
+            or ('full_raw_sha256' in attempt
+                and sha((bundle / 'response.full.raw').read_bytes()) != attempt['full_raw_sha256'])
+            or sha((evidence / 'input.md').read_bytes()) != meta['input_sha256']
+            or sha((evidence / 'source.json').read_bytes()) != meta['source_sha256']):
+        raise ValueError('frozen verdict evidence mismatch')
+    path = bundle / 'condition_plan.json'
+    plan_bytes = path.read_bytes() if path.is_file() else None
+    if ((attempt['judgment']['action'] == 'Accept') != (plan_bytes is not None)
+            or _verdict_digest(hand, attempt, plan_bytes) != attempt.get('verdict_sha256')):
+        raise ValueError('frozen verdict or condition plan integrity mismatch')
+    return json.loads(plan_bytes) if plan_bytes is not None else None
 
 
 def attempts(hand):
@@ -887,6 +966,8 @@ class Dossiers:
             if {k: old[k] for k in expected} != expected:
                 raise ValueError('existing schedule identity has different configuration')
         else:
+            if (plan or {}).get('verdict_interface') is not None:
+                expected['verdict_seal'] = VERDICT_SEAL
             write(target, encode(dict(expected, recorded_at_ms=self.clock())))
         return target.parent
 
@@ -1101,11 +1182,11 @@ class Dossiers:
             rec = read(path)
             if rec['status'] != 'VALID':
                 continue
-            if sha((path.parent / 'response.raw').read_bytes()) != rec['raw_sha256']:
+            raw = (path.parent / 'response.raw').read_bytes()
+            if path.parent.name != rec['attempt_id'] or rec['hand_id'] != hand.name or sha(raw) != rec['raw_sha256']:
                 raise ValueError('response hash mismatch')
-            selected = {k: rec[k] for k in ('attempt_id', 'raw_sha256', 'parser', 'judgment', 'configuration_id',
-                                          'decided_at_ms', 'recorded_at_ms', 'channel', 'model')}
-            selected['response'] = str(path.parent.relative_to(hand).as_posix()) + '/response.raw'
+            verify_frozen_verdict(hand, rec, raw)
+            selected = decision_projection(rec)
             write(hand / 'decision.json', encode(selected))
             return selected
         return None
@@ -1118,10 +1199,14 @@ class Dossiers:
         if not reason or sha(raw) != original['raw_sha256']:
             raise ValueError('reparse needs original bytes and a reason')
         judgment, error = None, None
-        hand_sides = _hand_available_sides(hand)
         try:
-            judgment = parse(raw, annotation, available_sides=hand_sides, prompt_version=original.get('prompt_version'),
-                             verdict_interface=original.get('verdict_interface'))
+            if original['status'] == 'VALID' and original.get('verdict_interface') is not None:
+                verify_frozen_verdict(hand, original, raw)
+                judgment = original['judgment']
+            else:
+                judgment = parse(raw, annotation, available_sides=_hand_available_sides(hand),
+                                 prompt_version=original.get('prompt_version'),
+                                 verdict_interface=original.get('verdict_interface'))
         except (ValueError, UnicodeError, TypeError) as exc:
             error = str(exc)
         data = dict(prior_attempt=attempt, parser=original.get('parser', PARSER), raw_sha256=original['raw_sha256'], reason=reason,
@@ -1139,13 +1224,15 @@ class Dossiers:
         exp = read(hand / 'expected.json')
         folder = hand / 'responses' / key(attempt)
         payload_hash = sha(raw) if raw is not None else None
-        request_bytes = encode(request_payload) if request_payload is not None else None
-        request_hash = sha(request_bytes) if request_bytes is not None else None
         legacy_profile = getattr(player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
         p0_profile = getattr(player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
         plan_cfg = exp.get('plan') or {}
         plan_pv = plan_cfg.get('prompt_version')
         verdict_interface = plan_cfg.get('verdict_interface')
+        if verdict_interface is not None and isinstance(request_payload, dict):
+            request_payload = dict(request_payload, verdict_seal=VERDICT_SEAL)
+        request_bytes = encode(request_payload) if request_payload is not None else None
+        request_hash = sha(request_bytes) if request_bytes is not None else None
         req_pv = request_payload.get('prompt_version') if isinstance(request_payload, dict) else None
         if __package__:
             from . import astra_player_review_v1 as review_mod
@@ -1202,8 +1289,8 @@ class Dossiers:
         hand_sides = _hand_available_sides(hand)
         if status == 'RECEIVED' and raw is not None:
             try:
-                judgment = parse(raw, annotation, available_sides=hand_sides, prompt_version=eff_prompt_version,
-                                 verdict_interface=verdict_interface)
+                if verdict_interface is None:
+                    judgment = parse(raw, annotation, available_sides=hand_sides, prompt_version=eff_prompt_version)
             except (UnicodeError, ValueError, TypeError) as exc:
                 status, record_error = 'PARSE_FAILED', str(exc)
             else:
@@ -1234,6 +1321,7 @@ class Dossiers:
                         verify_financial_hand_request(hand, attempt, request_payload, contracts_pair, verdict_interface)
                         if full_raw is not None and full_raw != raw:
                             raise ValueError('verdict text differs from the archived reply')
+                        delivered = {}
                         if channel == 'API_AUTO':
                             call = hand / 'api_calls' / key(attempt)
                             dispatched = read(call / 'request.json')
@@ -1244,17 +1332,24 @@ class Dossiers:
                                 raise ValueError('verdict receipt differs from the dispatched request or archived reply')
                         if request_payload.get('requested_at_ms') != requested:
                             raise ValueError('request clock differs from reply provenance')
-                        receipt = review_mod.parse_initial_reply(
-                            {'text': raw.decode('utf-8'), 'model': model}, dict(request_payload),
-                            contracts=contracts_pair,
-                        )
-                        if receipt['decision'] != judgment or (annotation is not None and annotation != judgment):
-                            raise ValueError('stored judgment differs from the authoritative reply')
-                        bound = receipt['condition_plan']
-                        if condition_plan is not None and condition_plan != bound:
-                            raise ValueError('condition plan differs from the authoritative reply')
-                        condition_plan, eff_cv = bound, receipt['contract_validation']
-                        declared['contract_validation_status'] = eff_cv['status']
+                        if any(sibling['status'] == 'VALID' for sibling in siblings):
+                            status, record_error = 'LATE', 'verdict_already_selected'
+                        else:
+                            receipt = review_mod.parse_initial_reply(
+                                {**delivered, 'text': raw.decode('utf-8'), 'model': model}, dict(request_payload),
+                                contracts=contracts_pair,
+                            )
+                            judgment = receipt['decision']
+                            if annotation is not None and annotation != judgment:
+                                raise ValueError('stored judgment differs from the authoritative reply')
+                            bound = receipt['condition_plan']
+                            if condition_plan is not None and condition_plan != bound:
+                                raise ValueError('condition plan differs from the authoritative reply')
+                            condition_plan, eff_cv = bound, receipt['contract_validation']
+                            declared['contract_validation_status'] = eff_cv['status']
+                    except review_mod.TruncatedInitialReply as exc:
+                        status, record_error = 'PARSE_FAILED', str(exc)
+                        eff_error_code = 'OUTPUT_TRUNCATED'
                     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                         status, record_error = 'PARSE_FAILED', f'contract_validation_failed: {exc}'[:240]
                         eff_error_code = 'CONTRACT_VALIDATION_FAILED'
@@ -1397,11 +1492,15 @@ class Dossiers:
             if eff_cv is not None:
                 record['contract_validation_status'] = eff_cv.get('status')
                 record['contract_validation'] = eff_cv
+        plan_bytes = encode(condition_plan) if condition_plan is not None else None
+        if verdict_interface is not None and status == 'VALID':
+            record['parser'] = VERDICT_SEAL
+            record['verdict_sha256'] = _verdict_digest(hand, record, plan_bytes)
         publish(folder, {
             'attempt.json': encode(record),
             **({'response.raw': raw} if raw is not None else {}),
             **({'response.full.raw': full_raw} if full_raw is not None else {}),
-            **({'condition_plan.json': encode(condition_plan)} if condition_plan is not None else {}),
+            **({'condition_plan.json': plan_bytes} if plan_bytes is not None else {}),
             **({'request.json': request_bytes} if request_bytes is not None else {}),
         })
         self.select(hand)
@@ -1433,8 +1532,9 @@ class Dossiers:
         else:
             import astra_player_review_v1 as review_mod
         if verdict_interface is not None:
-            saved_financial_request(hand, att_rec, hand_contract_pair(hand), verdict_interface)
-        else:
+            if att_rec['parser'] != VERDICT_SEAL:
+                saved_financial_request(hand, att_rec, hand_contract_pair(hand), verdict_interface)
+        elif att_rec.get('parser') != 'financial-verdict@1':
             if req_pv is not None and att_rec.get('prompt_version') is not None and not review_mod.same_initial_prompt(req_pv, att_rec['prompt_version']):
                 raise ValueError('selected attempt prompt_version differs from request.json')
             if meta.get('input_profile') == p0_profile and (not att_pv or review_mod.same_initial_prompt(att_pv, review_mod.INITIAL_SYSTEM_PROMPT_VERSION)):
@@ -1488,18 +1588,16 @@ class Dossiers:
                 if frozen.get('ard_basis') and isinstance(frozen['ard_basis'], dict):
                     manual_plan['ard_responsibility_meaning'] = frozen['ard_basis'].get('responsibility_meaning', '')
                     manual_plan['ard_review_on'] = frozen['ard_basis'].get('review_on', '')
-                if review_mod.uses_financial_verdict(att_pv, verdict_interface=verdict_interface):
-                    raw = raw_path.read_bytes()
-                    if sha(raw) != decision['raw_sha256']:
-                        raise ValueError('response hash mismatch')
-                    frozen_representation = verdict_interface is None
-                    judgment, source_plan = review_mod.financial_verdict(
-                        raw.decode('utf-8'), contracts_pair, frozen_representation=frozen_representation,
-                    )
-                    if (judgment != decision['judgment']
-                            or manual_plan != review_mod.bind_financial_plan(
-                                judgment, source_plan, contracts_pair, frozen_representation=frozen_representation,
-                            )):
+                if att_rec.get('parser') in (VERDICT_SEAL, 'financial-verdict@1'):
+                    sealed = (verify_frozen_verdict(hand, att_rec, raw_path.read_bytes())
+                              if att_rec['parser'] == VERDICT_SEAL else read(att_dir / 'condition_plan.json'))
+                    if manual_plan != sealed:
+                        raise ValueError("manual freeze differs from authoritative reply")
+                elif att_rec.get('contract_validation_status') == 'PASSED' and (att_dir / 'condition_plan.json').is_file():
+                    sealed = read(att_dir / 'condition_plan.json')
+                    if not is_p5_strict and 'require_outside_at_t0' not in sealed:
+                        sealed['require_outside_at_t0'] = True
+                    if any(sealed.get(k) != v for k, v in manual_plan.items()):
                         raise ValueError("manual freeze differs from authoritative reply")
                 else:
                     cv = review_mod.validate_initial_reply_contract(

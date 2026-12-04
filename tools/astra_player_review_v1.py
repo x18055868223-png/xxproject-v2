@@ -1049,8 +1049,9 @@ def decide_initial_hand(
     on_response: Any = None,
     strict_contract: bool | None = None,
     strict_clock_5m: bool | None = None,
+    receipt_only: bool = False,
 ) -> dict[str, Any]:
-    """Send frozen input.md to the LLM, parse public Chinese prose + verbatim annotation + condition_plan."""
+    """Send the frozen initial request and return a receipt or a diagnostic interpretation."""
     eff_stream = _resolve_stream_flag(stream, transport=transport)
     req_payload = dict(request_payload) if request_payload is not None else build_initial_request_payload(
         input_md_text,
@@ -1083,6 +1084,8 @@ def decide_initial_hand(
         packet_hash=packet_hash,
         on_response=on_response,
     )
+    if receipt_only:
+        return llm_result
     return parse_initial_reply(
         llm_result,
         req_payload,
@@ -1776,7 +1779,7 @@ def _financial_text(value, field, repairs, *, frozen_representation=False):
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         result = "\n".join(value)
     else:
-        result = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2)
+        result = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2)
     result.encode("utf-8")
     if repairs is not None:
         repairs.append(dict(kind="financial_semantic_representation", field=field,
@@ -1798,30 +1801,67 @@ def _side_counter(value, side):
         not isinstance(value["side"], str) or value["side"].strip().lower() != side
     ):
         return None
-    by_side = {key.casefold(): item for key, item in value.items() if key.casefold() in ("put", "call")}
-    return by_side.get(side) if by_side else value
+    by_side = [(key.casefold(), item) for key, item in value.items() if key.casefold() in ("put", "call")]
+    if not by_side:
+        return value
+    matching = [item for key, item in by_side if key == side]
+    return matching[0] if len(matching) == 1 else matching
 
 
-def financial_verdict(raw, available_sides, *, lossless_repairs=None, frozen_representation=False):
+def _join_financial_text(values, repairs, *, optional=False):
+    excerpts = []
+    for field, value in values:
+        try:
+            text = _financial_text(value, field, repairs)
+        except (ValueError, UnicodeError):
+            if not optional:
+                raise
+            continue
+        if text is not None and text not in excerpts:
+            excerpts.append(text)
+    return "\n".join(excerpts) if excerpts else None
+
+
+def _financial_enum(value):
+    return value.strip().lower() if isinstance(value, str) else None
+
+
+def _financial_payload(raw, output_truncated):
     body = _strip_code_fence(raw.strip())
-    if body.startswith("{"):
-        payload, _ = _loads_json_object_with_minimal_repair(body, strict_object=True)
-    else:
-        _, payload, _ = _split_tagged_json_with_repairs(
-            raw, "ANNOTATION_JSON", strict_object=True, tagged_authority=True,
-        )
+    try:
+        if body.startswith("{"):
+            return _loads_json_object_with_minimal_repair(body, strict_object=True)[0]
+        return _split_tagged_json_with_repairs(raw, "ANNOTATION_JSON", strict_object=True, tagged_authority=True)[1]
+    except json.JSONDecodeError as exc:
+        if output_truncated and (exc.pos >= len(exc.doc.rstrip()) or exc.msg.startswith("Unterminated string")):
+            raise TruncatedInitialReply("truncated initial JSON (finish_reason=length)") from exc
+        raise
+    except ValueError as exc:
+        if output_truncated and "{" not in body and str(exc).startswith("missing ANNOTATION_JSON"):
+            raise TruncatedInitialReply("no initial JSON before response limit (finish_reason=length)") from exc
+        raise
+
+
+def financial_verdict(raw, available_sides, *, lossless_repairs=None, frozen_representation=False,
+                      output_truncated=False):
+    payload = _financial_payload(raw, output_truncated)
     action = payload.get("action")
     side = payload.get("side")
     if isinstance(action, str):
         action = action.strip().title()
     if isinstance(side, str):
-        side = side.strip().lower()
+        side = _financial_enum(side)
     if action not in ("Accept", "Reject", "Unknown"):
         raise ValueError("missing or invalid action")
     given_plan = payload.get("condition_plan")
     source = dict(given_plan) if isinstance(given_plan, dict) else {}
     depends = payload.get("depends_on_ard") is True
     if action == "Accept":
+        if not frozen_representation and "side" in source:
+            nested_side = _financial_enum(source["side"])
+            if nested_side not in ("put", "call") or (side is not None and side != nested_side):
+                raise ValueError("conflicting entry candidate side")
+            side = nested_side
         if side not in ("put", "call") or side not in available_sides:
             raise ValueError("Accept requires an available candidate side")
         choices = []
@@ -1840,12 +1880,7 @@ def financial_verdict(raw, available_sides, *, lossless_repairs=None, frozen_rep
             raise ValueError("conflicting ARD dependence")
         depends = choices[0]
     else:
-        if frozen_representation:
-            has_entry = side is not None or given_plan is not None
-        else:
-            has_entry = (side in ("put", "call") or _financial_m1(source, None, None) is not None
-                         or _has_semantic_content(source.get("accepted_conditions")))
-        if has_entry:
+        if frozen_representation and (side is not None or given_plan is not None):
             raise ValueError("non-Accept verdict contains an entry selection")
         side = None
 
@@ -1878,41 +1913,33 @@ def financial_verdict(raw, available_sides, *, lossless_repairs=None, frozen_rep
                        (source, "counterevidence")]
     counter_sources.extend((section, field) for section in sections
                            for field in ("strongest_counterevidence", "strongest_counter"))
-    counterevidence = [judgment[counter_key]] if counter_key in judgment else []
-    for owner, field in counter_sources:
-        value = _financial_text(_side_counter(owner.get(field), side), field, lossless_repairs)
-        if value is not None and value not in counterevidence:
-            counterevidence.append(value)
-    if not counterevidence:
+    counter = _join_financial_text(
+        [(counter_key, judgment.get(counter_key)),
+         *((field, _side_counter(owner.get(field), side)) for owner, field in counter_sources)],
+        lossless_repairs,
+    )
+    if counter is None:
         raise ValueError("missing selected counterevidence")
-    judgment[counter_key] = "\n".join(counterevidence)
+    judgment[counter_key] = counter
     fields = ["historical_facts", "accepted_conditions"]
     if depends:
         fields.extend(("ard_responsibility_meaning", "ard_review_on"))
-    for field in fields:
-        if field not in payload:
-            continue
-        excerpts = []
-        for owner, label in ((source, f"condition_plan.{field}"), (payload, field)):
-            try:
-                text = _financial_text(owner.get(field), label, lossless_repairs)
-            except (ValueError, UnicodeError):
-                if field != "historical_facts":
-                    raise
-                continue
-            if text is not None and text not in excerpts:
-                excerpts.append(text)
-        if excerpts:
-            source[field] = "\n".join(excerpts)
-    return judgment, source
+    canonical = {field: _join_financial_text(
+        [(f"condition_plan.{field}", source.get(field)), (field, payload.get(field))],
+        lossless_repairs, optional=field == "historical_facts",
+    ) for field in fields}
+    canonical["invalidation"] = _financial_m1((("", payload), ("condition_plan.", source)), side, lossless_repairs)
+    return judgment, canonical
 
 
-def _financial_m1(source, side, repairs):
+def _financial_m1(scopes, side, repairs):
     choices = set()
-    for field, value in source.items():
-        if field.casefold().replace("-", "_") not in ("invalidation", "m1", "m1_invalidation"):
-            continue
-        declared = [value.get(key) for key in ("type", "choice", "invalidation", "rule")] if isinstance(value, dict) else [value]
+    supported_names = {"invalidation", "m1", "m1_invalidation"}
+    occurrences = ((prefix + field, value)
+                   for prefix, scope in scopes for field, value in scope.items()
+                   if field.casefold().replace("-", "_") in supported_names)
+    for field, value in occurrences:
+        declared = [value.get(key) for key in ("type", "choice", "mode", "invalidation", "rule")] if isinstance(value, dict) else [value]
         explicit = {item.strip().lower() for item in declared if isinstance(item, str)}
         selected = explicit.intersection(dossier.condition.RULES)
         if selected and isinstance(value, dict) and "side" in value:
@@ -1920,8 +1947,8 @@ def _financial_m1(source, side, repairs):
             if not isinstance(declared_side, str) or declared_side.strip().lower() != side:
                 raise ValueError("conflicting M1 candidate side")
         choices.update(selected)
-        if repairs is not None and len(selected) == 1 and (field != "invalidation" or isinstance(value, dict)):
-            repairs.append(dict(kind="financial_m1_selection", field=f"condition_plan.{field}",
+        if repairs is not None and len(selected) == 1 and (field != "condition_plan.invalidation" or isinstance(value, dict)):
+            repairs.append(dict(kind="financial_m1_selection", field=field,
                                 original_value=value, normalized_value=next(iter(selected))))
     if len(choices) > 1:
         raise ValueError("conflicting M1 selections")
@@ -1935,11 +1962,7 @@ def bind_financial_plan(decision, source, contracts, *, lossless_repairs=None, f
     if contract is None or contract.get("side") != decision["side"]:
         raise ValueError("missing or inconsistent selected contract")
     source = source if isinstance(source, dict) else {}
-    if frozen_representation:
-        raw_rule = source.get("invalidation")
-        rule = raw_rule.strip().lower() if isinstance(raw_rule, str) else None
-    else:
-        rule = _financial_m1(source, decision["side"], lossless_repairs)
+    rule = _financial_enum(source.get("invalidation"))
     if rule not in dossier.condition.RULES:
         raise ValueError("missing or invalid M1 selection")
     keys = ["accepted_conditions"]
@@ -1972,6 +1995,10 @@ def bind_financial_plan(decision, source, contracts, *, lossless_repairs=None, f
     return dict(invalidation=rule, check_interval_ms=300_000, require_outside_at_t0=True,
                 confirmation_excerpt=dossier.condition.canonical_confirmation_text(contract, rule),
                 historical_facts=historical_facts, **result)
+
+
+class TruncatedInitialReply(ValueError):
+    pass
 
 
 def parse_initial_reply(
@@ -2062,8 +2089,8 @@ def parse_initial_reply(
                     f"{field} got {actual!r} ({type(actual).__name__}), expected {expected!r}",
                     audit_scope="PROMPT_VERSION_GATE",
                 )
-    if is_p5 and llm_result.get("finish_reason") == "length":
-        # Keep transport truncation on the existing bounded recovery policy.
+    truncated = is_p5 and llm_result.get("finish_reason") == "length"
+    if truncated and not financial:
         raise ValueError("truncated initial reply (finish_reason=length)")
     if financial:
         public_text = llm_result.get("text") or ""
@@ -2071,10 +2098,12 @@ def parse_initial_reply(
         try:
             decision, source = financial_verdict(
                 public_text, _available_sides_from_contracts(eff_contracts), lossless_repairs=lossless_repairs,
-                frozen_representation=frozen_representation,
+                frozen_representation=frozen_representation, output_truncated=truncated,
             )
             plan = bind_financial_plan(decision, source, eff_contracts, lossless_repairs=lossless_repairs,
                                        frozen_representation=frozen_representation)
+        except TruncatedInitialReply:
+            raise
         except (TypeError, ValueError, KeyError) as exc:
             _raise_strict_contract_precheck(str(exc), str(exc), audit_scope="FINANCIAL_VERDICT")
         return {**llm_result, "raw_text": public_text, "raw_bytes": raw_bytes, "annotation": decision,

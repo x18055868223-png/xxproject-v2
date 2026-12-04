@@ -1533,12 +1533,20 @@ def test_financial_verdict_deal_to_coordinator(tmp_path, monkeypatch, action, si
             payload["condition_plan"].update(ard_responsibility_meaning="Pin 迁移与短腿间余量有关。",
                                              ard_review_on="本期 Pin 向短腿迁移时复核。")
     text = "审计附注。\n<ANNOTATION_JSON>" + json.dumps(payload, ensure_ascii=False) + "</ANNOTATION_JSON>"
+    parsed = []
+    parse = review.parse_initial_reply
+
+    def count_initial_interpretation(*args, **kwargs):
+        parsed.append(1)
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(review, "parse_initial_reply", count_initial_interpretation)
     with serving(wb) as url, p5_e2e._sse_mock_server(
         lambda *_: {"status": 200, "text": text, "finish_reason": "stop"}
     ) as (endpoint, calls):
         result, = tracking.auto_deal(d, plan, archive, post(url, wb),
                                      llm_config={"api_key": "mock", "model": "fixture", "endpoint": endpoint})
-        assert len(calls) == 1
+        assert len(calls) == 1 and parsed == [1]
         assert calls[0]["body"]["messages"][0]["content"] == evolved_prompt
         assert result["status"] == "VALID" and result["decision"] == action, result
     hand = d.path(expiry) / "hands" / result["hand_id"]
@@ -1662,21 +1670,34 @@ def test_structured_verdict_fails_closed_on_financial_conflicts(monkeypatch):
 def test_original_financial_incidents_through_workbench_and_simulated_fills(
     tmp_path, monkeypatch, label, side, request_hash, reply_hash, expression,
 ):
+    _run_frozen_reply_simulation(tmp_path, monkeypatch, label, side, request_hash, reply_hash, expression)
+
+
+def test_v205_provider_receipt_with_ard_dependence(tmp_path, monkeypatch):
+    _run_frozen_reply_simulation(
+        tmp_path, monkeypatch, "sample-1", "call",
+        "59d4730fabddff954dc49821ba6aeb9d7149388e489a57cbbef7dc2a44e9fbf3",
+        "94c94db9fc2d68c0eeabb8234bc5a400269077da3576fa228de8868714253a15", "v205",
+    )
+
+
+def _run_frozen_reply_simulation(tmp_path, monkeypatch, label, side, request_hash, reply_hash, expression):
     import gzip
 
     from test_astra_workbench_v20 import make_workbench, native_gate, option_meta, write_fmz
     from tools import astra_underwriting_public_quote_v20 as public_quote
 
     fixture = ROOT / "tests" / "fixtures" / "financial_verdict_incidents" / label
-    fresh = expression == "fresh"
-    if fresh:
+    v205 = expression == "v205"
+    fresh = expression in ("fresh", "v205")
+    if expression == "fresh":
         request_hash, reply_hash = {
             "sample-1": ("602ff9710243c5af4bc90278b11e41fde0a05860c38a2243b954c5e5d0276f1a",
                          "c7f873cfec5ed58da3e3e52dcfde4f6731938af0036275515032f268e1c89d35"),
             "sample-2": ("1e44bb8b429b2f239c70fd79a9ac93a63533be940b1474ae69abb1b0dc64aca4",
                          "8ca7b12c2d54cfe70cd4b95e1dbbf45927864bf74bfeecfbfff2cf579038691e"),
         }[label]
-    prefix = "fresh_" if fresh else ""
+    prefix = "v205_" if v205 else "fresh_" if fresh else ""
     request_bytes = (fixture / f"{prefix}request.json").read_bytes()
     reply_bytes = (fixture / f"{prefix}reply.json").read_bytes()
     assert dossier.sha(request_bytes) == request_hash
@@ -1709,6 +1730,9 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
     # to the original frozen input and candidates, with a simulated quote and clock.
     frozen_hand = json.loads(gzip.decompress((fixture / "frozen_hand.json.gz").read_bytes()))
     receipt, expected, source = (frozen_hand[key] for key in ("receipt", "expected", "source"))
+    if v205:
+        source.update(json.loads(gzip.decompress((fixture / "v205_ard_evidence.json.gz").read_bytes())))
+        assert original_result["decision"]["depends_on_ard"] is True
     expiry, slot = expected["expiry_ms"], expected["scheduled_at_ms"]
     now = [receipt["hand_frozen_at_ms"] + 1_001]
     wb, snapshots = make_workbench(tmp_path / "workbench", api_key=None, clock=lambda: now[0])
@@ -1763,6 +1787,12 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
                                           "hand_id": hand.name if hand_id is None else hand_id, "attempt_id": name}},
         )
 
+    if fresh and side == "put":
+        expected_path = hand / "expected.json"
+        pre_v205 = dossier.read(expected_path)
+        pre_v205.pop("verdict_seal")
+        expected_path.write_bytes(dossier.encode(pre_v205))
+
     request = make_receipt(attempt)
     assert request["messages"] == original["messages"]
     raw = reply["text"].encode("utf-8")
@@ -1771,8 +1801,9 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
         for field in ("historical_facts", "accepted_conditions"):
             value = terms[field]
             terms[field] = "\n".join(value) if isinstance(value, list) else [value]
-        terms["invalidation"] = {"type": "new_entry"} if side == "call" else "new_entry"
+        terms.pop("invalidation")
         variant = dict(raw_verdict, condition_plan=terms, depends_on_ard="false",
+                       M1={"choice": "new_entry"} if side == "call" else "new_entry",
                        comparison=[raw_verdict["comparison"]])
         terms["counterevidence"] = variant.pop(side + "_counter")
         raw = json.dumps(variant, ensure_ascii=False).encode("utf-8")
@@ -1805,7 +1836,7 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
         with pytest.raises(review.ContractValidationError, match="conflicting ARD dependence"):
             review.parse_initial_reply({"text": json.dumps(absent)}, dict(request))
         del absent["condition_plan"]["depends_on_ard"]
-        absent["condition_plan"].update(invalidation={"type": "new_entry", "rule": "entry_not_returned"})
+        absent["condition_plan"].update(invalidation={"type": "new_entry", "mode": "entry_not_returned"})
         with pytest.raises(review.ContractValidationError, match="conflicting M1 selections"):
             review.parse_initial_reply({"text": json.dumps(absent)}, dict(request))
 
@@ -1820,20 +1851,93 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
                              model=reply["model"], requested=now[0] - 100, decided=now[0])
         assert rejected["status"] == "PARSE_FAILED", rejected
     assert d.select(hand) is None
-    selected = d.respond(hand, attempt, "RECEIVED", raw, request_payload=request, full_raw=raw,
-                         model=reply["model"], requested=now[0] - 100, decided=now[0])
+    def normalize_once(*args, **kwargs):
+        seen.append(1)
+        return parse(*args, **kwargs)
+
+    parse, seen = review.parse_initial_reply, []
+    monkeypatch.setattr(review, "parse_initial_reply", normalize_once)
+    if fresh:
+        call = hand / "api_calls" / attempt
+        dossier.publish(call, {"request.json": dossier.encode(review.sanitize_model_request(request)),
+                               "reply.json": dossier.encode(dict(reply, decided_at_ms=now[0]))})
+        if side == "call":
+            publish = dossier.publish
+
+            def interrupted(folder, files):
+                if folder == hand / "responses" / attempt:
+                    raise OSError("interrupted before publishing")
+                return publish(folder, files)
+
+            with monkeypatch.context() as crash:
+                crash.setattr(dossier, "publish", interrupted)
+                with pytest.raises(OSError, match="interrupted"):
+                    tracking._reconcile_unfinished_initial_calls(d, hand)
+            assert not (hand / "decision.json").exists()
+            assert not (hand / "responses" / attempt).exists()
+            seen.clear()
+        selected, = tracking._reconcile_unfinished_initial_calls(d, hand)
+    else:
+        selected = d.respond(hand, attempt, "RECEIVED", raw, request_payload=request, full_raw=raw,
+                             model=reply["model"], requested=now[0] - 100, decided=now[0])
+    assert seen == [1]
     assert selected["status"] == "VALID", selected["error"]
     assert selected["judgment"] == original_result["decision"]
+    assert selected["parser"] == dossier.VERDICT_SEAL
+    decision_path = hand / "decision.json"
+    saved_projection = decision_path.read_bytes()
+    decision_path.unlink()  # Restart after atomic attempt publication and before projection.
+    def parser_unavailable(*_args, **_kwargs):
+        pytest.fail("committed verdict must never be reinterpreted")
+    for name in ("parse_initial_reply", "financial_verdict", "bind_financial_plan"):
+        monkeypatch.setattr(review, name, parser_unavailable)
+    monkeypatch.setattr(dossier, "parse", parser_unavailable)
+    monkeypatch.setattr(review, "active_initial_prompt", lambda: ("post-freeze-cognitive-edit", "New cognitive text."))
+    d = dossier.Dossiers(d.root, clock=lambda: now[0], require_reply_provenance=True)
+    assert tracking._reconcile_unfinished_initial_calls(d, hand) == []
+    assert d.select(hand)["judgment"] == original_result["decision"]
+    assert decision_path.read_bytes() == saved_projection
+    late_name = "receipt-after-commit"
+    late = d.respond(hand, late_name, "RECEIVED", raw, request_payload=make_receipt(late_name), full_raw=raw,
+                     model=reply["model"], requested=now[0] - 100, decided=now[0])
+    assert late["status"] == "LATE" and late["error"] == "verdict_already_selected"
+    wb, _ = make_workbench(tmp_path / "workbench", api_key=None, clock=lambda: now[0])
+    wb.config.shadow_experiment = True
+    wb.config.shadow_dossier_root = d.root
+    wb.config.shadow_service_token = "fixture-service-token"
+    wb.config.expiry_gamma_enabled = False
+    wb.quote_capture = quote_capture
     position_plan = original_result["condition_plan"]
     with serving(wb) as base:
-        link = tracking._link_with_fresh_quote(d, hand, post(base, wb), position_plan)
+        service = post(base, wb)
+        link = tracking._link_with_fresh_quote(d, hand, service, position_plan)
         assert link["state"] == "SHADOW_LOCK_CREATED", link
+        assert tracking._link_with_fresh_quote(d, hand, service, position_plan) == link
     episode = d.path(expiry) / "episodes" / link["origin"]["dossier_episode_id"]
     condition = dossier.read(episode / "condition.json")
     assert condition["contract"] == tracking.contract_fields(candidate)
     assert condition["accepted_conditions"] == position_plan["accepted_conditions"]
     assert condition["invalidation"] == "new_entry"
     assert condition["check_clock"]["interval_ms"] == 300_000
+    if v205:
+        assert condition["ard_basis"]["responsibility_meaning"] == position_plan["ard_responsibility_meaning"]
+        assert condition["ard_basis"]["review_on"] == position_plan["ard_review_on"]
+    if expression == "original" and side == "call":
+        plan_path = hand / "responses" / attempt / "condition_plan.json"
+        canonical_bytes = plan_path.read_bytes()
+        plan_path.write_bytes(dossier.encode(dict(position_plan, accepted_conditions="Changed after lock.")))
+        blocked_venue = _new_venue_from_p5_contract(condition["contract"], now_ms=now[0], spot_usd=spot)
+        blocked_store, _, blocked_coord = _new_armed_coord(
+            tmp_path / "blocked-exec", blocked_venue, d.root, qty_btc="0.1", slice_btc="0.1",
+        )
+        try:
+            exec_p2._drive(blocked_coord, blocked_venue, candidate["short_instrument"], candidate["long_instrument"],
+                           n=4, dt_ms=50)
+            assert blocked_store.get_latest_episode() is None
+            assert _venue_pos_map(blocked_venue) == {}
+        finally:
+            blocked_store.close()
+            plan_path.write_bytes(canonical_bytes)
     venue = _new_venue_from_p5_contract(condition["contract"], now_ms=now[0], spot_usd=spot)
     st, _, coord = _new_armed_coord(tmp_path / "exec", venue, d.root, qty_btc="0.1", slice_btc="0.1")
     try:
@@ -1849,4 +1953,82 @@ def test_original_financial_incidents_through_workbench_and_simulated_fills(
     with pytest.raises(tracking.Blocked, match="reply_identity_mismatch"):
         tracking.accepted(hand)
     saved_path.write_bytes(raw)
+    attempt_path = saved_path.with_name("attempt.json")
+    for path, change in (
+        (saved_path.with_name("condition_plan.json"), lambda obj: dict(obj, accepted_conditions="Changed.")),
+        (saved_path.with_name("request.json"), lambda obj: dict(obj, requested_at_ms=1)),
+        (decision_path, lambda obj: dict(obj, judgment=dict(obj["judgment"], side="wrong"))),
+    ):
+        saved = path.read_bytes()
+        path.write_bytes(dossier.encode(change(json.loads(saved))))
+        with pytest.raises(tracking.Blocked, match="integrity_mismatch|identity_mismatch"):
+            tracking.accepted(hand)
+        path.write_bytes(saved)
+
+    # Altering both verdict projections or deleting the seal must still fail closed.
+    archived = attempt_path.read_bytes()
+    corrupted = json.loads(archived)
+    corrupted["judgment"][side + "_counter"] = "changed in both copies"
+    attempt_path.write_bytes(dossier.encode(corrupted))
+    decision_path.write_bytes(dossier.encode(dossier.decision_projection(corrupted)))
+    with pytest.raises(tracking.Blocked, match="frozen_verdict_integrity_mismatch"):
+        tracking.accepted(hand)
+    corrupted.pop("verdict_sha256")
+    corrupted["parser"] = "financial-verdict@1"
+    attempt_path.write_bytes(dossier.encode(corrupted))
+    decision_path.write_bytes(dossier.encode(dossier.decision_projection(corrupted)))
+    with pytest.raises(tracking.Blocked, match="frozen_verdict_integrity_mismatch"):
+        tracking.accepted(hand)
+    attempt_path.write_bytes(archived)
+    decision_path.write_bytes(saved_projection)
     assert tracking.accepted(hand)["decision"]["judgment"] == original_result["decision"]
+
+
+@pytest.mark.parametrize(("first_reply", "classification", "attempts"), [
+    ({"text": '{"action":', "finish_reason": "length"}, "OUTPUT_TRUNCATED", 2),
+    ({"text": '{"action":', "finish_reason": "stop"}, "CONTRACT_VALIDATION_FAILED", 1),
+    ({"text": '{"action":"Accept","side":"put","depends_on_ard":false,"M1":"new_entry",'
+              '"put_counter":"价格接近短腿","condition_plan":{"M1":"entry_not_returned",'
+              '"accepted_conditions":"留存足够余量"}}', "finish_reason": "length"}, "CONTRACT_VALIDATION_FAILED", 1),
+    ({"text": '{"action":"Reject","condition_plan":{"side":"put","M1":"new_entry"}}',
+      "finish_reason": "length"}, None, 1),
+    ({"text": '{"action":"Unknown","analysis":{"call":"等待确认"}}', "finish_reason": "stop"}, None, 1),
+    ({"status": 502}, None, 1),
+    ({"status": 429, "retry_after": "0"}, None, 2),
+])
+def test_financial_verdict_retries_only_confirmed_recoverable_delivery(tmp_path, monkeypatch, first_reply,
+                                                                classification, attempts):
+    slot, _, _, _, _ = p5_e2e._nov26_27nov26_chain()
+    now = [slot + 2 * M]
+    wb, archive, root, _, _, expiry, _, sync_market = p5_e2e._setup_nov26_workbench_and_archive(
+        tmp_path, monkeypatch, clock=now,
+    )
+    plan = dossier.read(ROOT / "deploy/player_dossier" / dossier.ACTIVE_PLAYER_PLAN_FILENAME)
+    plan = dict(plan, effective_at_ms=slot, plan_id="isolated-verdict-retry")
+    sync_market()
+    wb.refresh(now_ms=now[0], record_daily=False)
+    d = dossier.Dossiers(root, clock=lambda: now[0], require_reply_provenance=True)
+    with serving(wb) as url, p5_e2e._sse_mock_server(
+        lambda idx, _: first_reply if idx == 0 else {"text": '{"action":"Reject"}'}
+    ) as (endpoint, calls):
+        service = post(url, wb)
+        cfg = {"api_key": "mock", "model": "fixture", "endpoint": endpoint, "max_initial_attempts": 2}
+        first, = tracking.auto_deal(d, plan, archive, service, llm_config=cfg)
+        hand = d.path(expiry) / "hands" / first["hand_id"]
+        first_attempt = dossier.read(dossier.attempts(hand)[0])
+        assert first_attempt.get("error_code") == classification
+        for _ in range(2):
+            now[0] += 5_000
+            tracking._deal_hand(d, hand, service, tracking._llm_settings(cfg))
+        assert len(calls) == attempts
+        if attempts == 2:
+            assert tracking.selected(hand)[0]["judgment"]["action"] == "Reject"
+        assert not (hand / "tracking/request.json").exists()
+
+    attempt = first_attempt
+    if classification == "OUTPUT_TRUNCATED":
+        for maximum, window, recover in ((1, 60_000, False), (2, 44_000, False), (2, 60_000, True)):
+            assert not tracking._initial_retry_decision(
+                hand, [attempt], now_ms=now[0], deadline_ms=now[0] + window,
+                max_attempts=maximum, recover_only=recover,
+            )["can_retry"]

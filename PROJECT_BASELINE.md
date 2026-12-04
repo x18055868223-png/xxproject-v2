@@ -9,6 +9,8 @@
 1. **Local Market Dynamics Observatory**: Synchronously captures structural levels, intraday price paths, spot orderflow, and executable two-leg option books at frozen timestamps without look-ahead.
 2. **Conditional Underwriting Selection System**: Evaluates finite-horizon vertical credit spreads (short ~16-hour next-08:00-UTC BTC options—covering Deribit `day`, Friday `week`, and month-end `month` listings—hedged by a fixed USD-width protective wing) and participates selectively only when structural conditions support holding short-strike risk.
 
+The V2.0.4 release established `daily_r16@7` and `financial-verdict@1`. The V2.0.5 source baseline uses the same Plan and external interface, with atomic verdict admission described in [ARCHITECTURE.md](ARCHITECTURE.md). See [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) for release and host verification.
+
 ## 2. Paradigm: State-Conditioned Decision Factors (`State → Decision → Path → Outcome`)
 
 - **Rejection of Standalone Alpha Worship**: We do not rank standalone price indicators by IC, Sharpe, or unconditional payout MSE. Features exist only to characterize coupled local boundary risk $P(\text{Path / Breach / Payout} \mid X_t)$ around concrete short and long strikes.
@@ -16,6 +18,8 @@
 - **Two-Stage Cognitive Distillation (`Stage A → Stage B`)**:
   - **Stage A (Market Science)**: Research workspaces evaluate full-coverage distributions, counterfactuals, and error decomposition offline.
   - **Stage B (Decision Science)**: Only hypotheses validated under out-of-sample decision-utility criteria are distilled into minimal, deterministic facts or explicit rules for production. Unvalidated research signals never inject directly into production prompts or modify live capital exposure.
+
+Future FHS and Bayesian updates belong in the research-to-cognition path. Evaluate each proposal offline under Stage A and qualify it prospectively under Stage B before admitting it as a timestamped market input or as Prompt reasoning. Change cognitive instructions in `deploy/player_dossier/initial_prompt.json`, keeping the exact request receipt and `financial-verdict@1` semantics. Changes confined to cognition require no changes to the verdict parser, Dossier, Tracking, Workbench lock, Coordinator, or deployment protocol. A proposal that changes trading authority or mechanical obligations requires a separate approved financial contract change.
 
 ## 3. Three Structural Asymmetries & Objective Criteria
 

@@ -18,6 +18,8 @@ Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.m
 ## 2. Core V2 Engineering Doctrine
 
 **全局理解，因果定界，最小充分实施，业务闭环验收。**
+
+**表达自由，语义确定，一次冻结，执行严格。** Keep cognitive Prompt content and version independent of the execution protocol. Admit only the minimum unambiguous financial semantics at the verdict boundary and preserve the exact request and original reply. No format gate without a concrete financial or integrity purpose. After an immutable verdict is committed, downstream consumers verify identity, integrity and execution eligibility using the stored semantics. They must never run the current semantic parser over an accepted reply. See [ARCHITECTURE.md](ARCHITECTURE.md) for the authoritative path.
 *(Global Understanding · Causal Bounding · Minimal Sufficient Implementation · End-to-End Business Closure)*
 
 - **Independent Multi-Model Falsification**: Complex changes require independent diff/runtime review constructed from counterexamples rather than trusting implementer self-checks.

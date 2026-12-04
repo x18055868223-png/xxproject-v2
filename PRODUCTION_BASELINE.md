@@ -1,5 +1,9 @@
 # PRODUCTION_BASELINE — `xx-eu` Host Layout, Inheritance & Cutover Procedure
 
+## Release identity and production status
+
+The last verified baseline before the V2.0.5 delivery was V2.0.4 commit `2fd7cadedca25b2d52550b928ee9de43d4b86cbb`, release `v2.0.4-2fd7cad`, installed as `xxproject-server-2fd7cadedca2-cb8feb14de91` on 2026-12-04 at 09:23:24 UTC. V2.0.5 retains that release as the rollback asset and uses the same immutable `daily_r16@7` Plan. The published GitHub tag, Manifest and asset digest identify the shipped build. The host `release_pointers.json`, `current`/`previous` symlinks and successful deployment receipt establish actual cutover. The [V2.0.5 release notes](https://github.com/x18055868223-png/xxproject-v2/releases) report the observed cutover and post-deploy health separately from publication. After a quiet-window rollback, keep V2.0.5 dossier bytes intact. Use V2.0.5 or later to verify the new sealed verdict format.
+
 ## 1. Authoritative Production Topology (`xx-eu`)
 
 `xxproject-v2` replaces application releases under `/opt/xxproject` while **inheriting** all live state, capital authorizations, databases, and historical dossiers under `/var/lib/xxproject` without resetting balances or re-dealing missed cycles.
@@ -29,12 +33,12 @@ Do NOT edit or remove existing host systemd drop-ins or overwrite capital author
 ## 3. Quiet-Window Deployment & Rollback Protocol
 
 - **Authoritative Release Source**: Build official production artifacts exclusively from `https://github.com/x18055868223-png/xxproject-v2`; never cut new production releases from archived V1 `xxproject`.
-- **Allowed Cutover Window**: `08:05 UTC – 15:50 UTC` (Beijing Time `16:05 – 23:50`), strictly after `08:00Z` expiry settlement and before `15:50Z` prewarm.
+- **Allowed Cutover Window**: `08:05 UTC – 15:50 UTC` (Beijing Time `16:05 – 23:50`). The installer also enforces the post-expiry settlement exclusion through 08:35 UTC. Cut over only after the live guard reports no positions, orders, unfinished commands, settlement or reconciliation obligations.
 - **Pre-Cutover Liveness Check (Beyond `active_episode=None`)**: Verify `public_status.json` `mode=LIVE`, `active_episode=None`, zero open positions and zero open/untriggered venue orders in `exec_store.sqlite`, and zero pending coordinator commands before switching `/opt/xxproject/current`.
 - **Standard Deployment Sequence (as `root`)**:
   1. Build clean release tarball (`allow_dirty=False`): verifies `signal_core` v2.0.7 (`read_only_demo=True`), KPF vendor SHA-256s, and single `daily_r16@7` plan authority.
-  2. `python3 deploy/xxproject_server/deploy_release.py preflight --package <tar.gz> --prefix /`: extracts package tools into isolated temp dir and verifies `plan.daily_r16.v7_financial_interface.json` compatibility against live `/var/lib/xxproject/workbench/shadow_dossiers/plans/`.
-  3. `python3 deploy/xxproject_server/deploy_release.py install --package <tar.gz> --prefix / --apply-units --with-execution`: atomically flips `current`/`previous`, links `/opt/signal-audit/workbench-v3`, restarts daemons (`settle_timeout_s=15.0`), preserves all drop-ins, and enables timers (`astra-player-settle.timer`).
+  2. `python3 deploy/xxproject_server/deploy_release.py preflight --package <tar.gz> --root-prefix /`: extracts package tools into isolated temp dir and verifies `plan.daily_r16.v7_financial_interface.json` compatibility against live `/var/lib/xxproject/workbench/shadow_dossiers/plans/`.
+  3. `python3 deploy/xxproject_server/deploy_release.py install --package <tar.gz> --root-prefix / --apply-units --with-execution`: atomically flips `current`/`previous`, links `/opt/signal-audit/workbench-v3`, restarts daemons (`settle_timeout_s=15.0`), preserves all drop-ins, and enables timers (`astra-player-settle.timer`).
   4. `python3 /opt/xxproject/current/tools/xxproject_server_health_v1.py --dossier-root /var/lib/xxproject/workbench/shadow_dossiers --require-execution --expected-exec-mode LIVE` (as `root`, so `/proc/<pid>/cwd` is readable without `daemon_cwd_permission_denied_requires_root`).
 - **Rollback**:
-  - `deploy_release.py rollback --prefix / --apply-units --with-execution` switches `/opt/xxproject/current` back to `/opt/xxproject/previous` within the same quiet window. Note: legacy V1 release `xxproject-server-9d634d10e86f-2bf0a4fa12a1` retains the known `daily_r16@3` `ValueError` auto-deal blocker; rollback recovers host runtime availability only and should be paired with a forward fix before `16:02Z`.
+  - `deploy_release.py rollback --root-prefix / --apply-units --with-execution` switches `/opt/xxproject/current` back to `/opt/xxproject/previous` within the same quiet window. Note: legacy V1 release `xxproject-server-9d634d10e86f-2bf0a4fa12a1` retains the known `daily_r16@3` `ValueError` auto-deal blocker; rollback recovers host runtime availability only and should be paired with a forward fix before `16:02Z`.

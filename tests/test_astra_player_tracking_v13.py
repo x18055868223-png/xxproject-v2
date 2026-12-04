@@ -1711,10 +1711,7 @@ def test_audit_decouples_tracking_failure_and_unifies_due_current_selection(tmp_
         'attempt.json': dossier.encode(att28),
         'response.raw': raw_ok,
     })
-    dossier.write(h28 / 'decision.json', dossier.encode({
-        **{k: att28[k] for k in tracking.DECISION_FIELDS},
-        'response': 'responses/auto_a28/response.raw',
-    }))
+    dossier.write(h28 / 'decision.json', dossier.encode(dossier.decision_projection(att28)))
     dossier.write(h28 / 'tracking' / 'pending_lock.json', b'{corrupt-lock-json')
 
     rec28 = tracking.audit_record(h28, now_clk(), {}, detail=True)
