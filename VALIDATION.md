@@ -1,5 +1,21 @@
 # VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
 
+## V2.1.0 feasibility decision, 2026-12-04
+
+Release qualification stopped at the provider capability gate. Production uses V2.0.5 commit `8afb0986aa383d8ed41aabb27f87848cdce64d7b`. Ten isolated HTTPS requests exercised the actual high-reasoning `deepseek-v4-pro` and streamed raw responses. The full-schema Responses request on the December 1 board delivered a valid Accept/Call in 180.37 s. An invalid schema received HTTP 400. A 32-token bound ended with `response.incomplete` and `max_output_tokens`. These observations establish support for schema submission and for explicit transport finality.
+
+The following controls falsified the stronger generation guarantees required by V2.1. These are transport probes on an archived board. No probe authorized execution.
+
+| Request | Observed final output |
+| --- | --- |
+| Responses object schema requiring `{"witness":"V21_SCHEMA_91d021"}`, with conflicting plain-text instructions | Completed message contained the unquoted scalar `V21_SCHEMA_91d021`. Adding `strict: true` to the format yielded plain text `ALPHA`. Both violate the object schema. |
+| Beta Chat, one strict named function, named tool choice, parallel calls disabled | A financial control delivered one valid call. A cardinality control ended with `stop`, plain text `ALPHA` and zero tool calls. |
+| Responses, a single named function, named tool choice, `max_tool_calls=1` and `parallel_tool_calls=false` | Response `a4abf01d-2cda-4873-8c21-b9da88344845` completed two distinct `function_call` items. Both had valid arguments. |
+
+The [four archived protocol counterexamples](evidence_archive/baselines/v21-provider-capability-20261204.json) include request controls, original event identifiers, final public output, and hashes of the exact request and raw stream. The Responses cases match completed items against the terminal event. The Beta case reconstructs the public content and counts tool deltas over the entire stream through `[DONE]`. The compact record omits the frozen market packet and private reasoning. These are historical observations of the tested endpoints. For a future provider revision, compare new outputs against the requested schema and single-item requirement.
+
+The next prospective acceptance requires one high-reasoning generation whose decoding or serving protocol enforces both the typed object and its cardinality. Re-run the adversarial probes before implementing admission. The G1–G8 qualification, prospective cognitive comparison, held-out end-to-end calls, migration and rollback remain open. The route evidence archive SHA-256 is `522a1450c94e4483b716556d8c25789d932e3435bddb4c7b438412accafa6b03`.
+
 ## 1. Release Verification Philosophy
 
 - **Causal End-to-End Closure Over Proxy Metrics**: Passing unit checks or idle `/health` probes is insufficient if real historical records, cross-UID Linux permissions, projection caps, or crash recovery break the live chain.

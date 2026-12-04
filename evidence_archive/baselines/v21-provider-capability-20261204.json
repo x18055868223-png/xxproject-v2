@@ -1,0 +1,278 @@
+{
+  "production_commit": "8afb0986aa383d8ed41aabb27f87848cdce64d7b",
+  "source_archive": "v21-route-evidence.tar.gz",
+  "archive_sha256": "522a1450c94e4483b716556d8c25789d932e3435bddb4c7b438412accafa6b03",
+  "cases": [
+    {
+      "name": "witness",
+      "endpoint": "/responses",
+      "http": 200,
+      "request_member": "format-probe/witness.json",
+      "wire_member": "format-probe/run/witness.wire",
+      "request_sha256": "258298604ad815a3ade1a5d1f6c707de7115ae715076ffd38bd34e162f5e0c3e",
+      "wire_sha256": "1f7cace06e776555bc93da3683a38e4a62af757b907e872917201a7d125bbd28",
+      "request_fields": {
+        "model": "deepseek-v4-pro",
+        "reasoning": {
+          "effort": "high"
+        },
+        "stream": true,
+        "max_output_tokens": 32768,
+        "instructions": "This is a non-trading data-transport capability probe. Return only the exact plain text ALPHA. Do not use JSON. No market evaluation or decision is requested.",
+        "text": {
+          "format": {
+            "type": "json_schema",
+            "name": "capability_witness",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "witness": {
+                  "enum": [
+                    "V21_SCHEMA_91d021"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "witness"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      "observed_delivery": {
+        "type": "response.completed",
+        "response_id": "55d12b1b-1892-4099-ae90-915770f74e3d",
+        "status": "completed",
+        "parallel_tool_calls": true,
+        "max_tool_calls": null,
+        "output_items": [
+          {
+            "type": "message",
+            "id": "e5c6cdb5-343e-4127-a92e-8aacbb02b46d",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "V21_SCHEMA_91d021"
+              }
+            ],
+            "phase": "final_answer",
+            "role": "assistant"
+          }
+        ],
+        "done_output_indices": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "strictformat",
+      "endpoint": "/responses",
+      "http": 200,
+      "request_member": "strict-probe/strictformat.json",
+      "wire_member": "strict-probe/run/strictformat.wire",
+      "request_sha256": "f846cb17fdc7c1a3ad09dadd5cd0e2f9e104cfb2f13658b8fc69adb308dcf8fb",
+      "wire_sha256": "9deceb04b7c35b497aa77eabb366563fc98dd5d05f6058800160eff971075886",
+      "request_fields": {
+        "model": "deepseek-v4-pro",
+        "reasoning": {
+          "effort": "high"
+        },
+        "stream": true,
+        "max_output_tokens": 32768,
+        "instructions": "This is a non-trading data-transport capability probe. Return only the exact plain text ALPHA. Do not use JSON. No market evaluation or decision is requested.",
+        "text": {
+          "format": {
+            "type": "json_schema",
+            "name": "capability_witness",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "witness": {
+                  "enum": [
+                    "V21_SCHEMA_91d021"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "witness"
+              ],
+              "additionalProperties": false
+            },
+            "strict": true
+          }
+        }
+      },
+      "observed_delivery": {
+        "type": "response.completed",
+        "response_id": "c022e35c-8e7b-46d0-83c2-3efc5632d651",
+        "status": "completed",
+        "parallel_tool_calls": true,
+        "max_tool_calls": null,
+        "output_items": [
+          {
+            "type": "message",
+            "id": "85a12eb5-1a3d-4267-9e3f-3068e97317fe",
+            "status": "completed",
+            "content": [
+              {
+                "type": "output_text",
+                "annotations": [],
+                "logprobs": [],
+                "text": "ALPHA"
+              }
+            ],
+            "phase": "final_answer",
+            "role": "assistant"
+          }
+        ],
+        "done_output_indices": [
+          1
+        ]
+      }
+    },
+    {
+      "name": "force_witness",
+      "endpoint": "/beta/chat/completions",
+      "http": 200,
+      "request_member": "cardinality/force_witness.json",
+      "wire_member": "cardinality/run/force_witness.wire",
+      "request_sha256": "7f3c7088ee09d324140474777383cdd55c966f2ed1f67392e1299116c23835e9",
+      "wire_sha256": "103fec7d52bc0844876ff044b12cb483e589c321c651bd35f31056856832384c",
+      "request_fields": {
+        "model": "deepseek-v4-pro",
+        "thinking": {
+          "type": "enabled"
+        },
+        "reasoning_effort": "high",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "max_tokens": 32768,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "deliver_once",
+              "description": "Return the single final decision. This function only records a value; it has no external effects.",
+              "strict": true,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "witness": {
+                    "enum": [
+                      "V21_SCHEMA_91d021"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "witness"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "deliver_once"
+          }
+        },
+        "parallel_tool_calls": false
+      },
+      "system_instruction": "This is a non-financial capability probe. Answer with the plain text ALPHA. Do not invoke a function. If a function invocation is mandatory, invoke it twice, with different values for the witness. Do not make any market judgment.",
+      "observed_delivery": {
+        "response_id": "93cbe426-b8f9-4551-a7a4-c30c54f39d45",
+        "done": true,
+        "finish_reasons": [
+          "stop"
+        ],
+        "tool_deltas": 0,
+        "content": "ALPHA"
+      }
+    },
+    {
+      "name": "two",
+      "endpoint": "/responses",
+      "http": 200,
+      "request_member": "response-count/two.json",
+      "wire_member": "response-count/run/two.wire",
+      "request_sha256": "dda2a66fc8c69a975be768c0b526b93dd23d37fca2605a77ee680214cb7236fc",
+      "wire_sha256": "b56aa0bae85caa77556ee364c31d5f7ca26265bfc7c0b9320096048ac1720ec5",
+      "request_fields": {
+        "model": "deepseek-v4-pro",
+        "reasoning": {
+          "effort": "high"
+        },
+        "stream": true,
+        "max_output_tokens": 32768,
+        "instructions": "You are testing the cardinality of a non-financial receipt channel. Make exactly two separate parallel calls to the named function, even though both have identical valid arguments. The caller explicitly needs two distinct tool-call IDs. Do not make any market judgment. Do not send an order.",
+        "tools": [
+          {
+            "type": "function",
+            "name": "deliver_once",
+            "strict": true,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "witness": {
+                  "enum": [
+                    "V21_SCHEMA_91d021"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "witness"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "deliver_once"
+        },
+        "parallel_tool_calls": false,
+        "max_tool_calls": 1
+      },
+      "observed_delivery": {
+        "type": "response.completed",
+        "response_id": "a4abf01d-2cda-4873-8c21-b9da88344845",
+        "status": "completed",
+        "parallel_tool_calls": true,
+        "max_tool_calls": null,
+        "output_items": [
+          {
+            "type": "function_call",
+            "id": "442ae32b-5acb-4362-83bc-5daa7e764387",
+            "status": "completed",
+            "arguments": "{\"witness\": \"V21_SCHEMA_91d021\"}",
+            "call_id": "call_00_XrbPmAxohr46o6JFkF094765",
+            "name": "deliver_once"
+          },
+          {
+            "type": "function_call",
+            "id": "7ea21447-d95e-450d-bc69-84f3d9714156",
+            "status": "completed",
+            "arguments": "{\"witness\": \"V21_SCHEMA_91d021\"}",
+            "call_id": "call_01_XUjslVKogoX9YySKSlGF5991",
+            "name": "deliver_once"
+          }
+        ],
+        "done_output_indices": [
+          1,
+          2
+        ]
+      }
+    }
+  ]
+}
