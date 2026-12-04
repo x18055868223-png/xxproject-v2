@@ -97,12 +97,11 @@
     }
   },
   "p5_release_candidate": {
-    "prompt_version": "player_initial_system@1.4-financial-verdict",
-    "prompt_sha256": "5edc6bd4d60b7321ad36bff3b05b4eddf2e742d0d99bfa1e9e2bbda0d891d50a",
+    "verdict_interface": "financial-verdict@1",
     "input_profile": "p0_strict@1",
     "mechanical_contract_version": "p2_strict@1",
-    "promotion_plan_file": "deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json",
-    "promotion_plan_id": "daily_r16@6",
+    "promotion_plan_file": "deploy/player_dossier/plan.daily_r16.v7_financial_interface.json",
+    "promotion_plan_id": "daily_r16@7",
     "quiet_cutover_window_utc": "08:35-15:50",
     "rollback_plan_file": "deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json",
     "rollback_plan_id": "daily_r16@5",

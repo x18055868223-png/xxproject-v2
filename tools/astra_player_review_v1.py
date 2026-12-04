@@ -10,6 +10,7 @@ import math
 import os
 import re
 import socket
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 
@@ -139,8 +140,25 @@ INITIAL_SYSTEM_PROMPTS = {
 }
 
 
-def uses_financial_verdict(version):
+FINANCIAL_VERDICT_INTERFACE = "financial-verdict@1"
+ACTIVE_INITIAL_PROMPT = Path(__file__).resolve().parents[1] / "deploy/player_dossier/initial_prompt.json"
+
+
+def uses_financial_verdict(version=None, *, verdict_interface=None):
+    if verdict_interface is not None:
+        if verdict_interface != FINANCIAL_VERDICT_INTERFACE:
+            raise ValueError(f"unsupported verdict_interface: {verdict_interface!r}")
+        return True
+    # Compatibility for frozen requests written before the interface was recorded.
     return INITIAL_SYSTEM_PROMPTS.get(version) == FINANCIAL_VERDICT_PROMPT
+
+
+def active_initial_prompt():
+    data = json.loads(ACTIVE_INITIAL_PROMPT.read_text(encoding="utf-8"))
+    version, content = data["prompt_version"], data["system_prompt"]
+    if any(not isinstance(item, str) or not item.strip() for item in (version, content)):
+        raise ValueError("initial prompt version and content are required")
+    return version, content
 
 
 def uses_p5_contract(version):
@@ -752,12 +770,18 @@ def _build_model_request_payload(
     return sanitize_model_request(payload)
 
 
+def _initial_user_content(input_md_text, contract_pair):
+    pair_summary = _format_contract_pair(contract_pair)
+    return f"候选合约对：\n{pair_summary}\n\n{input_md_text}" if pair_summary else input_md_text
+
+
 def build_initial_request_payload(
     input_md_text: str,
     *,
     contract_pair: Any = None,
     model: str | None = None,
-    prompt_version: str = INITIAL_SYSTEM_PROMPT_VERSION,
+    prompt_version: str | None = None,
+    verdict_interface: str | None = None,
     input_profile: str | None = None,
     max_tokens: int = 32768,
     thinking: bool = True,
@@ -771,26 +795,36 @@ def build_initial_request_payload(
     metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build canonical model request payload for an initial hand decision with deterministic receipts."""
-    if prompt_version not in INITIAL_SYSTEM_PROMPTS:
-        raise ValueError(f"unsupported initial prompt_version: {prompt_version!r}")
+    if verdict_interface is None:
+        prompt_version = prompt_version or INITIAL_SYSTEM_PROMPT_VERSION
+        if prompt_version not in INITIAL_SYSTEM_PROMPTS:
+            raise ValueError(f"unsupported initial prompt_version: {prompt_version!r}")
+        system_prompt = INITIAL_SYSTEM_PROMPTS[prompt_version]
+    else:
+        uses_financial_verdict(verdict_interface=verdict_interface)
+        active_version, system_prompt = active_initial_prompt()
+        if prompt_version is not None and prompt_version != active_version:
+            raise ValueError("requested cognitive prompt is not the active prompt")
+        prompt_version = active_version
+    financial = uses_financial_verdict(prompt_version, verdict_interface=verdict_interface)
+    candidate = financial or uses_candidate_contract(prompt_version)
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     supported_profiles = getattr(dossier.player, "SUPPORTED_INPUT_PROFILES", (legacy_profile, p0_profile))
-    if INITIAL_SYSTEM_PROMPTS.get(prompt_version) in (FINANCIAL_VERDICT_PROMPT, P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT) and input_profile not in (None, p0_profile):
+    if (financial or INITIAL_SYSTEM_PROMPTS.get(prompt_version) == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT) and input_profile not in (None, p0_profile):
         raise ValueError("P5 native-types prompt requires p0_strict@1")
     if input_profile is not None:
         if input_profile not in supported_profiles:
             raise ValueError(f"unsupported input_profile: {input_profile!r}")
         eff_input_profile: str | None = input_profile
-    elif uses_p5_contract(prompt_version):
+    elif financial or uses_p5_contract(prompt_version):
         eff_input_profile = p0_profile
     else:
         eff_input_profile = None
 
-    pair_summary = _format_contract_pair(contract_pair)
-    user_content = f"候选合约对：\n{pair_summary}\n\n{input_md_text}" if pair_summary else input_md_text
+    user_content = _initial_user_content(input_md_text, contract_pair)
     meta_out = dict(metadata) if isinstance(metadata, Mapping) else {}
-    if (uses_candidate_contract(prompt_version) or eff_input_profile == p0_profile) and contract_pair is not None:
+    if (candidate or eff_input_profile == p0_profile) and contract_pair is not None:
         pair_meta: dict[str, Any] = {}
         for side_name in ("put", "call"):
             resolved = _resolve_contract_from_pair(contract_pair, side_name)
@@ -801,7 +835,7 @@ def build_initial_request_payload(
     payload = _build_model_request_payload(
         stage="initial",
         prompt_version=prompt_version,
-        system_prompt=INITIAL_SYSTEM_PROMPTS[prompt_version],
+        system_prompt=system_prompt,
         user_content=user_content,
         model=model,
         max_tokens=max_tokens,
@@ -818,17 +852,42 @@ def build_initial_request_payload(
     payload["system_sha256"] = _sha256_text(payload["messages"][0]["content"])
     payload["user_sha256"] = _sha256_text(payload["messages"][1]["content"])
     payload["messages_sha256"] = _sha256_canonical_json(payload["messages"])
-    payload["body_sha256"] = _sha256_canonical_json({
-        "messages": payload["messages"],
-        "model": payload["model"],
-        "parameters": payload["parameters"],
-        "prompt_version": payload["prompt_version"],
-    })
+    if verdict_interface is not None:
+        payload["verdict_interface"] = verdict_interface
+    payload["body_sha256"] = _initial_body_sha256(payload)
     if eff_input_profile is not None:
         payload["input_profile"] = eff_input_profile
-    if uses_candidate_contract(prompt_version):
+    if candidate:
         payload["mechanical_contract_version"] = getattr(dossier.condition, "MECHANICAL_CONTRACT_VERSION", "p2_strict@1")
     return payload
+
+
+def _initial_body_sha256(payload):
+    fields = ("messages", "model", "parameters", "prompt_version")
+    body = {field: payload[field] for field in fields}
+    if "verdict_interface" in payload:
+        body.update(verdict_interface=payload["verdict_interface"], packet_hash=payload.get("packet_hash"),
+                    initial_context=(payload.get("metadata") or {}).get("initial_context"))
+    return _sha256_canonical_json(body)
+
+
+def verify_financial_request(payload):
+    messages = payload.get("messages")
+    version = payload.get("prompt_version")
+    if (not isinstance(version, str) or not version.strip()
+            or not isinstance(messages, list) or len(messages) != 2
+            or any(not isinstance(msg, dict) or msg.get("role") != role
+                   or not isinstance(msg.get("content"), str) or not msg["content"].strip()
+                   for msg, role in zip(messages, ("system", "user")))):
+        raise ValueError("invalid initial request messages or cognitive prompt provenance")
+    hashes = {
+        "system_sha256": _sha256_text(messages[0]["content"]),
+        "user_sha256": _sha256_text(messages[1]["content"]),
+        "messages_sha256": _sha256_canonical_json(messages),
+        "body_sha256": _initial_body_sha256(payload),
+    }
+    if any(payload.get(field) != value for field, value in hashes.items()):
+        raise ValueError("initial request digest mismatch")
 
 
 def build_hold_review_request_payload(
@@ -973,7 +1032,8 @@ def decide_initial_hand(
     contract_pair: Any,
     api_key: str,
     model: str,
-    prompt_version: str = INITIAL_SYSTEM_PROMPT_VERSION,
+    prompt_version: str | None = None,
+    request_payload: Mapping[str, Any] | None = None,
     input_profile: str | None = None,
     endpoint: str | None = None,
     timeout_s: float = 180,
@@ -992,7 +1052,7 @@ def decide_initial_hand(
 ) -> dict[str, Any]:
     """Send frozen input.md to the LLM, parse public Chinese prose + verbatim annotation + condition_plan."""
     eff_stream = _resolve_stream_flag(stream, transport=transport)
-    req_payload = build_initial_request_payload(
+    req_payload = dict(request_payload) if request_payload is not None else build_initial_request_payload(
         input_md_text,
         contract_pair=contract_pair,
         model=model,
@@ -1690,7 +1750,59 @@ def _repair_exact_json_scalar(owner, key, field, equivalents):
     }
 
 
-def financial_verdict(raw, available_sides, *, lossless_repairs=None):
+_EMPTY_SEMANTICS = frozenset({
+    "", "none", "null", "n/a", "na", "unknown", "not recorded", "not_recorded", "not applicable",
+    "not provided", "tbd", "todo", "无", "未知", "不适用", "未提供", "待定", "待补充", "暂无",
+})
+
+
+def _has_semantic_content(value):
+    if isinstance(value, str):
+        return value.strip(" \t\r\n.。…-—–_*:：/").casefold() not in _EMPTY_SEMANTICS
+    if isinstance(value, dict):
+        return any(_has_semantic_content(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_semantic_content(item) for item in value)
+    return False
+
+
+def _financial_text(value, field, repairs, *, frozen_representation=False):
+    if frozen_representation:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    if not _has_semantic_content(value):
+        return None
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        result = "\n".join(value)
+    else:
+        result = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2)
+    result.encode("utf-8")
+    if repairs is not None:
+        repairs.append(dict(kind="financial_semantic_representation", field=field,
+                            original_value=value, normalized_value=result))
+    return result
+
+
+def _financial_sections(payload, side):
+    analysis = payload.get("analysis")
+    analysis = analysis if isinstance(analysis, dict) else {}
+    sections = [analysis.get(side), payload.get(f"{side}_analysis")]
+    return analysis, [section for section in sections if isinstance(section, dict)]
+
+
+def _side_counter(value, side):
+    if not isinstance(value, dict):
+        return value
+    if "side" in value and (
+        not isinstance(value["side"], str) or value["side"].strip().lower() != side
+    ):
+        return None
+    by_side = {key.casefold(): item for key, item in value.items() if key.casefold() in ("put", "call")}
+    return by_side.get(side) if by_side else value
+
+
+def financial_verdict(raw, available_sides, *, lossless_repairs=None, frozen_representation=False):
     body = _strip_code_fence(raw.strip())
     if body.startswith("{"):
         payload, _ = _loads_json_object_with_minimal_repair(body, strict_object=True)
@@ -1706,47 +1818,160 @@ def financial_verdict(raw, available_sides, *, lossless_repairs=None):
         side = side.strip().lower()
     if action not in ("Accept", "Reject", "Unknown"):
         raise ValueError("missing or invalid action")
+    given_plan = payload.get("condition_plan")
+    source = dict(given_plan) if isinstance(given_plan, dict) else {}
+    depends = payload.get("depends_on_ard") is True
     if action == "Accept":
         if side not in ("put", "call") or side not in available_sides:
             raise ValueError("Accept requires an available candidate side")
-        repair = _repair_exact_json_scalar(payload, "depends_on_ard", "depends_on_ard", _ARD_BOOLEAN_STRINGS)
-        if repair is not None and lossless_repairs is not None:
-            lossless_repairs.append(repair)
-        if type(payload.get("depends_on_ard")) is not bool:
+        choices = []
+        scopes = [(payload, "depends_on_ard")]
+        if not frozen_representation:
+            scopes.append((source, "condition_plan.depends_on_ard"))
+        for owner, field in scopes:
+            if "depends_on_ard" in owner:
+                repair = _repair_exact_json_scalar(owner, "depends_on_ard", field, _ARD_BOOLEAN_STRINGS)
+                if repair is not None and lossless_repairs is not None:
+                    lossless_repairs.append(repair)
+                choices.append(owner["depends_on_ard"])
+        if not choices or any(type(value) is not bool for value in choices):
             raise ValueError("Accept requires depends_on_ard")
-    elif side is not None or payload.get("condition_plan") is not None:
-        raise ValueError("non-Accept verdict contains an entry selection")
-    judgment = dict(action=action, side=side, depends_on_ard=payload.get("depends_on_ard") is True)
+        if any(choice != choices[0] for choice in choices):
+            raise ValueError("conflicting ARD dependence")
+        depends = choices[0]
+    else:
+        if frozen_representation:
+            has_entry = side is not None or given_plan is not None
+        else:
+            has_entry = (side in ("put", "call") or _financial_m1(source, None, None) is not None
+                         or _has_semantic_content(source.get("accepted_conditions")))
+        if has_entry:
+            raise ValueError("non-Accept verdict contains an entry selection")
+        side = None
+
+    judgment = dict(action=action, side=side, depends_on_ard=depends)
     for key in ("comparison", "put", "call", "put_counter", "call_counter"):
         value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            value.encode("utf-8")
-            judgment[key] = value.strip()
-    if action == "Accept" and ("comparison" not in judgment or side + "_counter" not in judgment):
-        raise ValueError("missing entry rationale or selected counterevidence")
-    return judgment, payload.get("condition_plan")
+        if not frozen_representation and key in ("put_counter", "call_counter"):
+            value = _side_counter(value, key.removesuffix("_counter"))
+        if not frozen_representation and key in ("comparison", "put", "call") and value is None:
+            analysis, sections = _financial_sections(payload, key)
+            value = analysis.get("comparison") if key == "comparison" else next(iter(sections), None)
+        try:
+            normalized = _financial_text(value, key, lossless_repairs, frozen_representation=frozen_representation)
+            if normalized is not None:
+                normalized.encode("utf-8")
+                judgment[key] = normalized
+        except (ValueError, UnicodeError):
+            if frozen_representation or (action == "Accept" and key == side + "_counter"):
+                raise
+    if action != "Accept":
+        return judgment, given_plan
+    counter_key = side + "_counter"
+    if frozen_representation:
+        if "comparison" not in judgment or counter_key not in judgment:
+            raise ValueError("missing entry rationale or selected counterevidence")
+        return judgment, given_plan
+
+    analysis, sections = _financial_sections(payload, side)
+    counter_sources = [(payload, "selected_side_counterevidence"), (analysis, "selected_side_counterevidence"),
+                       (source, "counterevidence")]
+    counter_sources.extend((section, field) for section in sections
+                           for field in ("strongest_counterevidence", "strongest_counter"))
+    counterevidence = [judgment[counter_key]] if counter_key in judgment else []
+    for owner, field in counter_sources:
+        value = _financial_text(_side_counter(owner.get(field), side), field, lossless_repairs)
+        if value is not None and value not in counterevidence:
+            counterevidence.append(value)
+    if not counterevidence:
+        raise ValueError("missing selected counterevidence")
+    judgment[counter_key] = "\n".join(counterevidence)
+    fields = ["historical_facts", "accepted_conditions"]
+    if depends:
+        fields.extend(("ard_responsibility_meaning", "ard_review_on"))
+    for field in fields:
+        if field not in payload:
+            continue
+        excerpts = []
+        for owner, label in ((source, f"condition_plan.{field}"), (payload, field)):
+            try:
+                text = _financial_text(owner.get(field), label, lossless_repairs)
+            except (ValueError, UnicodeError):
+                if field != "historical_facts":
+                    raise
+                continue
+            if text is not None and text not in excerpts:
+                excerpts.append(text)
+        if excerpts:
+            source[field] = "\n".join(excerpts)
+    return judgment, source
 
 
-def bind_financial_plan(decision, source, contracts):
+def _financial_m1(source, side, repairs):
+    choices = set()
+    for field, value in source.items():
+        if field.casefold().replace("-", "_") not in ("invalidation", "m1", "m1_invalidation"):
+            continue
+        declared = [value.get(key) for key in ("type", "choice", "invalidation", "rule")] if isinstance(value, dict) else [value]
+        explicit = {item.strip().lower() for item in declared if isinstance(item, str)}
+        selected = explicit.intersection(dossier.condition.RULES)
+        if selected and isinstance(value, dict) and "side" in value:
+            declared_side = value["side"]
+            if not isinstance(declared_side, str) or declared_side.strip().lower() != side:
+                raise ValueError("conflicting M1 candidate side")
+        choices.update(selected)
+        if repairs is not None and len(selected) == 1 and (field != "invalidation" or isinstance(value, dict)):
+            repairs.append(dict(kind="financial_m1_selection", field=f"condition_plan.{field}",
+                                original_value=value, normalized_value=next(iter(selected))))
+    if len(choices) > 1:
+        raise ValueError("conflicting M1 selections")
+    return next(iter(choices), None)
+
+
+def bind_financial_plan(decision, source, contracts, *, lossless_repairs=None, frozen_representation=False):
     if decision["action"] != "Accept":
         return None
     contract = _resolve_contract_from_pair(contracts, decision["side"])
     if contract is None or contract.get("side") != decision["side"]:
         raise ValueError("missing or inconsistent selected contract")
-    rule = source.get("invalidation") if isinstance(source, dict) else None
-    rule = rule.strip().lower() if isinstance(rule, str) else None
+    source = source if isinstance(source, dict) else {}
+    if frozen_representation:
+        raw_rule = source.get("invalidation")
+        rule = raw_rule.strip().lower() if isinstance(raw_rule, str) else None
+    else:
+        rule = _financial_m1(source, decision["side"], lossless_repairs)
     if rule not in dossier.condition.RULES:
         raise ValueError("missing or invalid M1 selection")
-    keys = ["historical_facts", "accepted_conditions"]
+    keys = ["accepted_conditions"]
     if decision["depends_on_ard"]:
         keys.extend(("ard_responsibility_meaning", "ard_review_on"))
+    result = {}
     for key in keys:
-        if not isinstance(source.get(key), str) or not source[key].strip():
+        value = _financial_text(source.get(key), f"condition_plan.{key}", lossless_repairs,
+                                frozen_representation=frozen_representation)
+        if value is None:
             raise ValueError(f"missing condition_plan.{key}")
-        source[key].encode("utf-8")
+        result[key] = value
+    if frozen_representation:
+        historical_facts = _financial_text(source.get("historical_facts"), "condition_plan.historical_facts",
+                                           None, frozen_representation=True)
+        if historical_facts is None:
+            raise ValueError("missing condition_plan.historical_facts")
+    else:
+        try:
+            historical_facts = _financial_text(source.get("historical_facts"), "condition_plan.historical_facts", lossless_repairs)
+            if historical_facts is not None:
+                historical_facts.encode("utf-8")
+        except (ValueError, UnicodeError):
+            historical_facts = None
+    if historical_facts is None:
+        historical_facts = (
+            f"冻结候选合约（程序记录）：{contract['side']}，"
+            f"短腿 {contract['short_strike_usd']} USD，保护腿 {contract['long_strike_usd']} USD。"
+        )
     return dict(invalidation=rule, check_interval_ms=300_000, require_outside_at_t0=True,
                 confirmation_excerpt=dossier.condition.canonical_confirmation_text(contract, rule),
-                **{key: source[key].strip() for key in keys})
+                historical_facts=historical_facts, **result)
 
 
 def parse_initial_reply(
@@ -1756,10 +1981,14 @@ def parse_initial_reply(
     strict_contract: bool | None = None,
     contracts: Any = None,
     strict_clock_5m: bool | None = None,
+    frozen_representation: bool = False,
 ) -> dict[str, Any]:
     req_payload["endpoint"] = llm_result.get("endpoint") or req_payload.get("endpoint")
-    prompt_ver = _resolve_reply_prompt_version(req_payload)
-    is_candidate_prompt = uses_candidate_contract(prompt_ver)
+    verdict_interface = req_payload.get("verdict_interface")
+    explicit_interface = "verdict_interface" in req_payload
+    prompt_ver = req_payload.get("prompt_version") if explicit_interface else _resolve_reply_prompt_version(req_payload)
+    financial = explicit_interface or uses_financial_verdict(prompt_ver)
+    is_candidate_prompt = financial or uses_candidate_contract(prompt_ver)
     # Candidate strictness is UNCONDITIONAL: caller cannot bypass with strict_contract=False or strict_clock_5m=False.
     if is_candidate_prompt:
         effective_strict = True
@@ -1771,7 +2000,7 @@ def parse_initial_reply(
         must_require_outside = effective_strict
     eff_contracts = contracts if contracts is not None else (req_payload.get("metadata") or {}).get("contract_pair")
 
-    is_p5 = uses_p5_contract(prompt_ver)
+    is_p5 = financial or uses_p5_contract(prompt_ver)
     public_text = ""
     raw_bytes = b""
     annotation: dict[str, Any] = {}
@@ -1814,7 +2043,14 @@ def parse_initial_reply(
             )
         raise ValueError(message)
 
-    if INITIAL_SYSTEM_PROMPTS.get(prompt_ver) in (FINANCIAL_VERDICT_PROMPT, P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT):
+    if explicit_interface:
+        try:
+            if verdict_interface != FINANCIAL_VERDICT_INTERFACE:
+                raise ValueError(f"unsupported verdict_interface: {verdict_interface!r}")
+            verify_financial_request(req_payload)
+        except (TypeError, ValueError, KeyError) as exc:
+            _raise_strict_contract_precheck(str(exc), str(exc), audit_scope="REQUEST_IDENTITY")
+    if financial or INITIAL_SYSTEM_PROMPTS.get(prompt_ver) == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT:
         for field, expected in (
             ("input_profile", dossier.player.INPUT_PROFILE_P0_STRICT),
             ("mechanical_contract_version", dossier.condition.MECHANICAL_CONTRACT_VERSION),
@@ -1829,14 +2065,16 @@ def parse_initial_reply(
     if is_p5 and llm_result.get("finish_reason") == "length":
         # Keep transport truncation on the existing bounded recovery policy.
         raise ValueError("truncated initial reply (finish_reason=length)")
-    if uses_financial_verdict(prompt_ver):
+    if financial:
         public_text = llm_result.get("text") or ""
         raw_bytes = public_text.encode("utf-8")
         try:
             decision, source = financial_verdict(
                 public_text, _available_sides_from_contracts(eff_contracts), lossless_repairs=lossless_repairs,
+                frozen_representation=frozen_representation,
             )
-            plan = bind_financial_plan(decision, source, eff_contracts)
+            plan = bind_financial_plan(decision, source, eff_contracts, lossless_repairs=lossless_repairs,
+                                       frozen_representation=frozen_representation)
         except (TypeError, ValueError, KeyError) as exc:
             _raise_strict_contract_precheck(str(exc), str(exc), audit_scope="FINANCIAL_VERDICT")
         return {**llm_result, "raw_text": public_text, "raw_bytes": raw_bytes, "annotation": decision,

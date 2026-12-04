@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 
 DEFAULT_TOOLS_DIR = Path(__file__).resolve().parent
-DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json")
+DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v7_financial_interface.json")
 DEFAULT_ARCHIVE = Path("/var/lib/xxproject/research_archive")
 DEFAULT_LLM_ENV = Path("/etc/signal-audit/llm.env")
 DEFAULT_WORKBENCH_ENV = Path("/etc/signal-audit/workbench-v20.env")
@@ -247,9 +247,12 @@ def run_deal_worker(
 
     shadow_root = trial_root / "shadow_dossiers"
     plan = dossier.read(plan_path)
-    prompt_version = plan.get("prompt_version") or tracking.review.INITIAL_SYSTEM_PROMPT_VERSION
-    if prompt_version not in tracking.review.INITIAL_SYSTEM_PROMPTS:
-        raise ValueError(f"unsupported plan prompt_version: {prompt_version!r}")
+    compat = dossier.check_plan_compatibility(None, plan)
+    if not compat["ok"]:
+        raise ValueError(compat["detail"])
+    prompt_version = plan.get("prompt_version")
+    if plan.get("verdict_interface") is None:
+        prompt_version = prompt_version or tracking.review.INITIAL_SYSTEM_PROMPT_VERSION
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     input_profile = plan.get("input_profile") or (

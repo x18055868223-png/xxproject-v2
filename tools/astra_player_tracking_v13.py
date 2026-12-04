@@ -126,7 +126,8 @@ def selected(hand):
             or saved != {**{k: first[k] for k in DECISION_FIELDS},
                          'response': f'responses/{attempt_id}/response.raw'}
             or dossier.parse(raw, first['annotation'], available_sides=dossier._hand_available_sides(hand),
-                             prompt_version=first.get('prompt_version')) != saved['judgment']):
+                             prompt_version=first.get('prompt_version'),
+                             verdict_interface=first.get('verdict_interface')) != saved['judgment']):
         raise Blocked('reply_identity_mismatch')
     return saved, first, raw
 
@@ -212,18 +213,31 @@ def accepted(hand):
         c_side = c_card.get('side')
         if c_side in {'put', 'call'}:
             contracts_map[c_side] = dossier.player.bind(c_case, c_card, c_side)
-    req_saved = optional(hand / 'responses' / dossier.key(attempt['attempt_id']) / 'request.json')
-    req_pv = req_saved.get('prompt_version') if isinstance(req_saved, dict) else None
-    att_pv = attempt.get('prompt_version')
-    if req_pv is not None and att_pv is not None and not review.same_initial_prompt(req_pv, att_pv):
-        raise Blocked('prompt_version_mismatch')
-    pv = req_pv or att_pv
-    p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
-    plan_pv = (expected.get('plan') or {}).get('prompt_version')
-    if plan_pv is not None and not review.same_initial_prompt(pv, plan_pv):
-        raise Blocked('prompt_version_mismatch')
-    if meta.get('input_profile') == p0_profile and (not pv or review.same_initial_prompt(pv, review.INITIAL_SYSTEM_PROMPT_VERSION)):
-        raise Blocked('prompt_version_mismatch')
+    plan_cfg = expected.get('plan') or {}
+    verdict_interface = plan_cfg.get('verdict_interface')
+    if verdict_interface != attempt.get('verdict_interface'):
+        raise Blocked('verdict_interface_mismatch')
+    plan_pv = plan_cfg.get('prompt_version')
+    if verdict_interface is not None:
+        try:
+            req_saved = dossier.saved_financial_request(hand, attempt, contracts_map, verdict_interface)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise Blocked('request_identity_mismatch') from exc
+        if meta.get('input_profile') != req_saved['input_profile']:
+            raise Blocked('request_input_profile_mismatch')
+        pv = req_saved['prompt_version']
+    else:
+        req_saved = optional(hand / 'responses' / dossier.key(attempt['attempt_id']) / 'request.json')
+        req_pv = req_saved.get('prompt_version') if isinstance(req_saved, dict) else None
+        att_pv = attempt.get('prompt_version')
+        if req_pv is not None and att_pv is not None and not review.same_initial_prompt(req_pv, att_pv):
+            raise Blocked('prompt_version_mismatch')
+        pv = req_pv or att_pv
+        p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
+        if plan_pv is not None and not review.same_initial_prompt(pv, plan_pv):
+            raise Blocked('prompt_version_mismatch')
+        if meta.get('input_profile') == p0_profile and (not pv or review.same_initial_prompt(pv, review.INITIAL_SYSTEM_PROMPT_VERSION)):
+            raise Blocked('prompt_version_mismatch')
     lock_deadline = _lock_deadline_ms(expected, decision, decided, expiry)
     att_dir = hand / 'responses' / dossier.key(attempt['attempt_id'])
     sealed_plan = (
@@ -235,6 +249,8 @@ def accepted(hand):
                raw=raw.decode('utf-8'), deadline_ms=lock_deadline, reply_deadline_ms=deadline)
     if isinstance(sealed_plan, dict):
         out['sealed_contract_plan'] = sealed_plan
+    if verdict_interface is not None:
+        out['verdict_interface'] = verdict_interface
     if pv is not None:
         out['prompt_version'] = pv
     if plan_pv is not None:
@@ -272,6 +288,8 @@ def confirm_quote(snapshot, now):
 
 
 def _is_candidate_proof(proof):
+    if proof.get('verdict_interface') is not None:
+        return review.uses_financial_verdict(verdict_interface=proof['verdict_interface'])
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     pv = proof.get('prompt_version')
     ip = proof.get('input_profile')
@@ -290,10 +308,15 @@ def _is_candidate_proof(proof):
 
 
 def condition_plan(proof, plan):
-    if review.uses_financial_verdict(proof.get('prompt_version')):
-        judgment, source = review.financial_verdict(proof['raw'], {proof['contract']['side']})
-        bound = review.bind_financial_plan(judgment, source, proof['contract'])
-        if plan != bound or proof.get('sealed_contract_plan') != bound:
+    if review.uses_financial_verdict(proof.get('prompt_version'), verdict_interface=proof.get('verdict_interface')):
+        contracts = proof.get('contracts') or proof['contract']
+        frozen_representation = proof.get('verdict_interface') is None
+        judgment, source = review.financial_verdict(
+            proof['raw'], {proof['contract']['side']}, frozen_representation=frozen_representation,
+        )
+        bound = review.bind_financial_plan(judgment, source, contracts,
+                                          frozen_representation=frozen_representation)
+        if judgment != proof['decision']['judgment'] or plan != bound or proof.get('sealed_contract_plan') != bound:
             raise Blocked('condition_plan_differs_from_authoritative_reply')
         return bound
     required = ('historical_facts', 'accepted_conditions', 'confirmation_excerpt')
@@ -6151,7 +6174,7 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
 def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
     results = []
     now = d.clock()
-    prompt_version = plan.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
+    prompt_version = plan.get('prompt_version')
     compat = dossier.check_plan_compatibility(None, plan, now_ms=now)
     if not compat['ok']:
         raise ValueError(compat['detail'])
@@ -6557,6 +6580,7 @@ def _initial_retry_decision(
         and last_auto.get('status') == 'PARSE_FAILED'
         and last_cfg.get('delivery_state') == 'RECEIVED'
         and not is_contract_fail
+        and not ((load(hand / 'expected.json').get('plan') or {}).get('verdict_interface'))
     )
     raw_ra = last_cfg.get('retry_after_s')
     ra_ms = (
@@ -6781,7 +6805,10 @@ def _deal_hand(
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
     plan_cfg = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
-    eff_prompt_version = prompt_version or plan_cfg.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
+    verdict_interface = plan_cfg.get('verdict_interface')
+    eff_prompt_version = prompt_version or plan_cfg.get('prompt_version')
+    if verdict_interface is None and eff_prompt_version is None:
+        eff_prompt_version = review.INITIAL_SYSTEM_PROMPT_VERSION
     eff_input_profile = input_profile or meta.get('input_profile') or plan_cfg.get('input_profile') or (
         p0_profile if review.uses_p5_contract(eff_prompt_version) else legacy_profile
     )
@@ -6826,11 +6853,18 @@ def _deal_hand(
         call_timeout_s = min(call_timeout_s, (deadline - req_ms) / 1000.0 - 15.0)
     eff_stream = _stream_enabled(cfg)
     attempt_id = dossier.identity('auto', hand.name, req_ms, active_model, len(existing_auto))
+    request_metadata = None
+    if verdict_interface is not None:
+        contracts_pair = dossier.hand_contract_pair(hand)
+        request_metadata = dict(initial_context=dict(
+            dossier_id=exp['dossier_id'], hand_id=hand.name, attempt_id=attempt_id,
+        ))
     req_payload = review.build_initial_request_payload(
         input_bytes.decode('utf-8'),
         contract_pair=contracts_pair,
         model=active_model,
         prompt_version=eff_prompt_version,
+        verdict_interface=verdict_interface,
         input_profile=req_input_profile,
         reasoning_effort=active_effort,
         stream=eff_stream,
@@ -6838,6 +6872,7 @@ def _deal_hand(
         packet_hash=meta['input_sha256'],
         requested_at_ms=req_ms,
         fidelity='EXACT',
+        metadata=request_metadata,
     )
     if fallback_context is not None:
         req_payload['fallback_context'] = dict(fallback_context)
@@ -6859,7 +6894,8 @@ def _deal_hand(
             contract_pair=contracts_pair,
             api_key=active_key or 'test-key',
             model=active_model,
-            prompt_version=eff_prompt_version,
+            prompt_version=req_payload['prompt_version'],
+            request_payload=req_payload,
             input_profile=req_input_profile,
             endpoint=active_endpoint,
             timeout_s=call_timeout_s,
@@ -8302,13 +8338,18 @@ def export_model_input(hand, *, review_id=None):
                 or ((exp.get('plan') or {}).get('prompt_version') if isinstance(exp.get('plan'), dict) else None)
                 or review.INITIAL_SYSTEM_PROMPT_VERSION
             )
-            if reconstructed_pv not in review.INITIAL_SYSTEM_PROMPTS:
+            verdict_interface = (exp.get('plan') or {}).get('verdict_interface')
+            if verdict_interface is not None:
+                reason += '（当前认知 Prompt 仅用于重建，实际发送内容以请求快照为准）'
+                reconstructed_pv = None
+            elif reconstructed_pv not in review.INITIAL_SYSTEM_PROMPTS:
                 reconstructed_pv = review.INITIAL_SYSTEM_PROMPT_VERSION
             req_payload = review.build_initial_request_payload(
                 input_bytes.decode('utf-8'),
                 contract_pair=contracts_pair,
                 model=precall_attempt.get('model'),
                 prompt_version=reconstructed_pv,
+                verdict_interface=verdict_interface,
                 input_profile=meta.get('input_profile'),
                 reasoning_effort=precall_attempt.get('reasoning_effort'),
                 endpoint=None,
@@ -9156,8 +9197,11 @@ def _archive_hour_case_counts(archive_root, hour_ms):
 
 
 def prewarm(plan, archive, service, *, root=None, clock=dossier.now_ms, public=dossier.public, dry_run=False):
+    verdict_interface = plan.get('verdict_interface')
     prompt_version = plan.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
-    if prompt_version not in review.INITIAL_SYSTEM_PROMPTS:
+    if verdict_interface is not None:
+        prompt_version, _ = review.active_initial_prompt()
+    elif prompt_version not in review.INITIAL_SYSTEM_PROMPTS:
         raise ValueError(f'unsupported plan prompt_version: {prompt_version!r}')
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
@@ -9169,7 +9213,7 @@ def prewarm(plan, archive, service, *, root=None, clock=dossier.now_ms, public=d
         raise ValueError(f'unsupported plan input_profile: {input_profile!r}')
     mechanical_contract_version = (
         dossier.condition.MECHANICAL_CONTRACT_VERSION
-        if review.uses_candidate_contract(prompt_version)
+        if verdict_interface is not None or review.uses_candidate_contract(prompt_version)
         else None
     )
     now = clock()
@@ -9192,6 +9236,7 @@ def prewarm(plan, archive, service, *, root=None, clock=dossier.now_ms, public=d
     report = dict(state='PREWARM_DRY_RUN' if dry_run else 'PREWARM', plan_id=plan['plan_id'],
                   candidate_round=cand_round,
                   prompt_version=prompt_version,
+                  verdict_interface=verdict_interface,
                   input_profile=input_profile,
                   mechanical_contract_version=mechanical_contract_version,
                   checked_at_ms=now, scheduled_at_ms=slot,

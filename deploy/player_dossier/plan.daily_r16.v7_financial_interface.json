@@ -1,0 +1,22 @@
+{
+  "plan_id": "daily_r16@7",
+  "version": "7.0.0",
+  "supersedes": "daily_r16@6",
+  "research": "AI Player v1 / ARD closeout 2026-11-15",
+  "release_track": "P5 financial verdict interface",
+  "mode": "SHADOW_ONLY",
+  "candidate_round": "r16",
+  "input_profile": "p0_strict@1",
+  "mechanical_contract_version": "p2_strict@1",
+  "effective_at_ms": 1796400000000,
+  "effective_at_utc": "2026-12-04T16:00:00Z",
+  "expiry_offset_ms": 57600000,
+  "deal_grace_ms": 1800000,
+  "reply_grace_ms": 1800000,
+  "prewarm_window_ms": 600000,
+  "debounce_ms": 720000,
+  "cooldown_ms": 1800000,
+  "execution_allowed": false,
+  "cutover_note": "Install only during the authorized quiet window with no outstanding obligations.",
+  "verdict_interface": "financial-verdict@1"
+}

@@ -1,10 +1,10 @@
 # RULEBOOK — Financial Contract, AI Player & Execution Invariants
 
-## 1. Active Schedule & Contract Identity (`daily_r16@6`)
+## 1. Active Schedule & Contract Identity (`daily_r16@7`)
 
-- **Plan File**: `deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json` (`plan_id: "daily_r16@6"`, `version: "6.0.0"`, `supersedes: "daily_r16@5"`)
+- **Plan File**: `deploy/player_dossier/plan.daily_r16.v7_financial_interface.json` (`plan_id: "daily_r16@7"`, `version: "7.0.0"`, `supersedes: "daily_r16@6"`)
 - **Effective Time**: `2026-12-04T16:00:00Z` (`1796400000000`)
-- **Prompt / Input / Contract**: `player_initial_system@1.4-financial-verdict`, `p0_strict@1`, `p2_strict@1`
+- **Interface / Input / Contract**: `financial-verdict@1`, `p0_strict@1`, `p2_strict@1`. The active cognitive prompt is maintained in `deploy/player_dossier/initial_prompt.json`. Exact sent content, version and hashes are preserved with each request.
 - **Anchor & Expiry**: Daily scheduled deal anchored around `16:00 UTC` (`prewarm` `15:50Z`, `deal` `16:02Z–16:17Z`, `30m` deal/reply grace), targeting the next `08:00 UTC` expiry (`expiry_offset_ms = 57_600_000`, ~16h DTE).
 - **Historical Immutability**: `daily_r16@2` and `daily_r16@3` (locked to `player_initial_system@1.2-p5-candidate`, canonical SHA-256 `bdd2a0eb8a45a754f8f34e11c51f9ee89b703a04b42d6fbcaad0bfb800d3aed9`) are permanently frozen historical contracts and must never be overwritten or reused for new prompt/contract versions.
 
@@ -26,7 +26,7 @@
 Grounded in `ASTRA_MODEL_STYLE.md` (v1.4) and `tools/astra_player_input_v1.py`:
 - **Symmetry & Non-Predictive Stance**: Compare Put and Call paths using identical criteria (position, required pre-entry structural stations, 24h crossing/recovery, 4h no-lookahead ARD, 4h/12h aligned spot orderflow counter-evidence). Do not forecast BTC direction or re-price implied volatility.
 - **Affirmative Participation Rule**: If at least one side has acceptable holding conditions, output `Accept / <Put|Call>`; output `Reject` only when both sides have concrete invalidating evidence, or `Unknown` only when a missing critical fact actually blocks judgment on both sides. Do not default-abstain or cite non-identifiable items (`dealer_gamma` sign, etc.) as independent reject reasons.
-- **Initial verdict**. One JSON object supplies the action and, for Accept, an available side, comparison, selected counterevidence, historical facts, C, ARD dependence and M1 choice. ARD-dependent choices supply the responsibility and review basis. The program binds the frozen candidate and generates the canonical confirmation, five-minute clock and T0 guard. The original response is retained.
+- **Initial verdict**. One JSON object supplies the action and, for Accept, an available side, selected counterevidence, ongoing conditions C, explicit ARD dependence and an M1 choice. Comparison and AI historical facts are optional audit context. If absent, the historical record contains the program’s frozen candidate facts. ARD-dependent choices supply the responsibility and review basis. The program binds the frozen candidate and generates the canonical confirmation, five-minute clock and T0 guard. The original response is retained.
 - **Two-Stage Same-Standard (`M1` Mechanical Check + `P5` AI Hold Review)**: Held positions freeze `accepted_conditions` (`C`) and the mechanical invalidation rule (`M1`: `new_entry` or `entry_not_returned` on strict 1-minute `btc_usd` short-leg boundaries, exact touch excluded). Fixed 5m mechanical checks (`astra-player-check`, `M1`) run independently without LLM replies, while AI Hold Review (`P5`, `player_hold_system@1.1-live-underwriting`) evaluates only post-entry path changes relative to frozen `C` (`HOLD / REVOKE / UNKNOWN`).
 
 ## 4. Deterministic Execution Invariants (`ExecConfig` / `exec-config@3.0.0`)

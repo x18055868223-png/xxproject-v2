@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 import tarfile
@@ -59,7 +60,7 @@ def test_reproducible_release_build_and_security_hygiene(tmp_path: Path):
         assert "signal_core/neutral_regulation_demo_fmz.py" in names
         assert "tools/astra_signal_producer_v1.py" in names
         assert "tools/xxproject_server_health_v1.py" in names
-        assert "deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json" in names
+        assert "deploy/player_dossier/plan.daily_r16.v7_financial_interface.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v3_p5.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v2.json" in names
@@ -73,7 +74,7 @@ def test_reproducible_release_build_and_security_hygiene(tmp_path: Path):
             assert "fmz-password" not in lower
 
         manifest = json.loads(tf.extractfile("RELEASE_MANIFEST.json").read().decode("utf-8"))
-        assert manifest["module_versions"]["player_plan"] == "daily_r16@6"
+        assert manifest["module_versions"]["player_plan"] == "daily_r16@7"
         inv = manifest["security_invariants"]
         assert inv["fmz_robot_bundled"] is False
         assert inv["fmz_execution_bundled"] is False
@@ -360,9 +361,9 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
     deal_text = (
         ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-deal.service"
     ).read_text(encoding="utf-8")
-    assert "plan.daily_r16.v6_financial_verdict.json" in prewarm_text
+    assert "plan.daily_r16.v7_financial_interface.json" in prewarm_text
     assert "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_text
-    assert "plan.daily_r16.v6_financial_verdict.json" in deal_text
+    assert "plan.daily_r16.v7_financial_interface.json" in deal_text
 
     # Seed offline health/data files and valid live_public_read_only snapshot
     sig_logs = tmp_path / "logs"
@@ -1521,3 +1522,84 @@ def test_restart_managed_daemons_bounded_settle_retry_and_fail_fast(tmp_path: Pa
     monkeypatch.setattr(deployer.subprocess, "run", bad_cwd_run)
     with pytest.raises(RuntimeError, match="SERVICE_CWD_MISMATCH"):
         deployer._restart_managed_daemons(app_root, rel_id, prefix=prefix, settle_timeout_s=0.05, poll_interval_s=0.01)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX ownership and ACLs")
+def test_same_execution_generation_preserves_runtime_permissions_and_dropins(tmp_path, monkeypatch):
+    import errno
+    import pwd
+    import struct
+
+    deployer = _load_script("permissions_deployer", DEPLOY_SCRIPT)
+    prefix = tmp_path / "prefix"
+    units = prefix / "etc/systemd/system"
+    units.mkdir(parents=True)
+    coordinator = units / "astra-execution-coordinator.service"
+    coordinator.write_text("[Service]\nUser=astra-exec\n", encoding="utf-8")
+    workbench = units / "astra-workbench-v20.service"
+    workbench.write_text("[Service]\nUser=astra-workbench\n", encoding="utf-8")
+    dropin = units / "astra-workbench-v20.service.d/60-exec-control.conf"
+    dropin.parent.mkdir()
+    dropin.write_text("[Service]\nSupplementaryGroups=bitnami research\n", encoding="utf-8")
+    custom_dropin = dropin.with_name("95-site.conf")
+    custom_dropin.write_text("[Service]\nMemoryMax=2G\n", encoding="utf-8")
+    runtime = prefix / "var/lib/xxproject"
+    state = runtime / "workbench/shadow_dossiers/historical.json"
+    llm_state = runtime / "llm/usage.json"
+    exec_store = runtime / "execution/exec_store.sqlite"
+    map_state = prefix / "opt/astra-map-data/state"
+    for path in (state, llm_state, exec_store):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"existing state")
+        path.chmod(0o640)
+    map_state.mkdir(parents=True)
+    map_state.chmod(0o2750)
+
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, mode, ident)
+        for tag, mode, ident in ((1, 6, 0xffffffff), (2, 4, 65534), (4, 0, 0xffffffff),
+                                 (16, 4, 0xffffffff), (32, 0, 0xffffffff))
+    )
+    try:
+        os.setxattr(state, "system.posix_acl_access", acl)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+        acl = None
+
+    watched = [runtime / "workbench", state.parent, state, llm_state.parent, llm_state,
+               exec_store.parent, exec_store, map_state.parent, map_state, dropin, custom_dropin]
+
+    def permission_snapshot():
+        return {path: (stat.st_uid, stat.st_gid, stat.st_mode)
+                for path in watched for stat in [path.stat()]}
+
+    expected = permission_snapshot()
+    dropins = [path.read_bytes() for path in (dropin, custom_dropin)]
+    monkeypatch.setattr(deployer, "_is_system_root", lambda _p: True)
+    monkeypatch.setattr(deployer, "_validate_systemd_prereqs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pwd, "getpwnam", lambda _n: None)
+    monkeypatch.setattr(deployer, "_chown_safe", lambda path, **kwargs: (
+        pytest.fail(f"attempted chown of existing runtime path {path}") if path in watched else None
+    ))
+    monkeypatch.setattr(deployer, "_migrate_exec_shared_permissions",
+                        lambda _p: pytest.fail("same-generation upgrade tried to migrate data"))
+    systemd = deployer.subprocess.run
+
+    def run(cmd, **kwargs):
+        if cmd[:1] == ["systemctl"]:
+            assert cmd == ["systemctl", "daemon-reload"]
+            return None
+        return systemd(cmd, **kwargs)
+
+    monkeypatch.setattr(deployer.subprocess, "run", run)
+    app = prefix / "opt/xxproject"
+    for release in ("upgrade", "rollback"):
+        installed, backed_up = deployer._install_systemd_units(
+            ROOT, prefix, app, release, apply_units=True, no_systemd=False, with_execution=True,
+        )
+        assert coordinator.name in installed and workbench.name in installed and backed_up == []
+        assert permission_snapshot() == expected
+        assert [path.read_bytes() for path in (dropin, custom_dropin)] == dropins
+        if acl is not None:
+            assert os.getxattr(state, "system.posix_acl_access") == acl

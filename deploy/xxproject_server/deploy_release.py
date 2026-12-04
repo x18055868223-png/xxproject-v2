@@ -244,9 +244,9 @@ def _read_lock_holder(lock_path: Path) -> str:
 @contextmanager
 def _deploy_lock(app_root: Path, *, action: str) -> Iterator[Path]:
     """Acquire a non-blocking exclusive host lock serializing installs and rollbacks."""
-    app_root.mkdir(parents=True, exist_ok=True)
-    _chmod_posix(app_root.parent, 0o755)
-    _chmod_posix(app_root, 0o755)
+    if not app_root.exists():
+        app_root.mkdir(parents=True, exist_ok=True)
+        _chmod_posix(app_root, 0o755)
     lock_path = app_root / DEPLOY_LOCK_FILENAME
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_BINARY"):
@@ -620,7 +620,8 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
                     raw = stream.read()
                     if _sha256(raw) != meta.get("sha256"):
                         raise ValueError(f"TAR_SHA_MISMATCH: {rel}")
-                    if rel.startswith("tools/") and (rel.endswith(".py") or rel.endswith(".json")):
+                    if (rel.startswith("tools/") and rel.endswith((".py", ".json"))
+                            or rel == "deploy/player_dossier/initial_prompt.json"):
                         tar_tools_files[rel] = raw
                     if rel == "tools/astra_player_dossier_v1.py":
                         dossier_src_text = raw.decode("utf-8", errors="replace")
@@ -679,8 +680,9 @@ def _install_env_examples(release_dir: Path, prefix: Path) -> list[str]:
         src = release_dir / src_rel
         dst = prefix / dst_rel
         if src.is_file() and not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _chmod_posix(dst.parent, 0o755)
+            if not dst.parent.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _chmod_posix(dst.parent, 0o755)
             shutil.copy2(src, dst)
             if os.name != "nt":
                 if dst.name.endswith(".json"):
@@ -700,9 +702,10 @@ def _sync_workbench_frontend_link(prefix: Path, app_root: Path) -> dict[str, Any
     if not (frontend_target / "index.html").is_file():
         return {"synced": False, "reason": "frontend_index_missing"}
     audit_dir = prefix / "opt" / "signal-audit"
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_posix(audit_dir.parent, 0o755)
-    _chmod_posix(audit_dir, 0o755)
+    if not audit_dir.exists():
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_posix(audit_dir, 0o755)
+        _chown_safe(audit_dir, user="bitnami", group="bitnami")
     link_path = audit_dir / "workbench-v3"
     backup_path = None
     if link_path.exists() and not link_path.is_symlink():
@@ -891,7 +894,9 @@ def _restore_pre_execution_workbench_permissions(prefix: Path) -> list[str]:
     return changes
 
 
-def _ensure_materialize_bitnami_writable(prefix: Path, *, with_execution: bool = False) -> None:
+def _ensure_materialize_bitnami_writable(
+    prefix: Path, *, execution_enabled: bool = False, initializing_execution: bool = False,
+) -> None:
     if os.name == "nt" or not _is_system_root(prefix):
         return
     import pwd
@@ -901,7 +906,6 @@ def _ensure_materialize_bitnami_writable(prefix: Path, *, with_execution: bool =
         has_bitnami = True
     except Exception:
         has_bitnami = False
-    exec_active = bool(with_execution or (prefix / "etc" / "systemd" / "system" / "astra-execution-coordinator.service").exists())
     if has_bitnami:
         for rel in (
             "opt/signal-audit",
@@ -911,9 +915,10 @@ def _ensure_materialize_bitnami_writable(prefix: Path, *, with_execution: bool =
             "opt/astra-map-data/state",
         ):
             d = prefix / rel
-            d.mkdir(parents=True, exist_ok=True)
-            _chmod_posix(d, 0o755)
-            _chown_safe(d, user="bitnami", group="bitnami")
+            if not d.exists():
+                d.mkdir(parents=True, exist_ok=True)
+                _chmod_posix(d, 0o755)
+                _chown_safe(d, user="bitnami", group="bitnami")
         for rel in (
             "var/lib/xxproject/signal_native",
             "var/lib/xxproject/signal_native/logs",
@@ -928,14 +933,17 @@ def _ensure_materialize_bitnami_writable(prefix: Path, *, with_execution: bool =
             d = prefix / rel
             if not d.exists():
                 d.mkdir(parents=True, exist_ok=True)
-                _chmod_posix(d, 0o755)
-                _chown_safe(d, user="bitnami", group="bitnami")
-    if exec_active:
+                shared = execution_enabled and d.name in {"workbench", "llm"}
+                mode = {"workbench": 0o2775, "llm": 0o2770}[d.name] if shared else 0o755
+                _chmod_posix(d, mode)
+                _chown_safe(d, user="bitnami", group=_resolve_research_group() if shared else "bitnami")
+    if initializing_execution:
         _migrate_exec_shared_permissions(prefix)
     exec_dir = prefix / "var" / "lib" / "xxproject" / "execution"
-    exec_dir.mkdir(parents=True, exist_ok=True)
-    _chmod_posix(exec_dir, 0o755)
-    _chown_safe(exec_dir, user="astra-exec", group="astra-exec")
+    if execution_enabled and not exec_dir.exists():
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_posix(exec_dir, 0o755)
+        _chown_safe(exec_dir, user="astra-exec", group="astra-exec")
 
 
 def _active_release_ids_in_use(app_root: Path, prefix: Path) -> set[str]:
@@ -1180,6 +1188,14 @@ def _install_systemd_units(
     exec_active = bool(with_execution or (unit_dst_dir / "astra-execution-coordinator.service").exists())
     installed: list[str] = []
     backed_up_dropins: list[str] = []
+    coord_unit_src = release_dir / "deploy/xxproject_server/systemd_units_execution/astra-execution-coordinator.service"
+    execution_enabled = exec_active and coord_unit_src.is_file()
+    if not no_systemd:
+        _ensure_materialize_bitnami_writable(
+            prefix,
+            execution_enabled=execution_enabled,
+            initializing_execution=execution_enabled and not (unit_dst_dir / coord_unit_src.name).exists(),
+        )
     # Rollback to the single-worker release retires only the units introduced for the split.
     check_timer, _ = PLAYER_CHECK_UNITS
     if not (unit_src_dir / check_timer).is_file() and (unit_dst_dir / check_timer).is_file():
@@ -1190,7 +1206,8 @@ def _install_systemd_units(
     for src in sorted(unit_src_dir.iterdir()):
         if src.is_file() and src.suffix in {".service", ".timer"}:
             dropin_dir = unit_dst_dir / f"{src.name}.d"
-            if dropin_dir.is_dir():
+            dst = unit_dst_dir / src.name
+            if dropin_dir.is_dir() and not dst.is_file():
                 for dropin_file in sorted(p for p in dropin_dir.iterdir() if p.is_file()):
                     if exec_active and (
                         (src.name == "astra-workbench-v20.service" and dropin_file.name in {"60-exec-control.conf", "90-live-production.conf"})
@@ -1203,26 +1220,23 @@ def _install_systemd_units(
                     backed_up_dropins.append(f"{src.name}.d/{dropin_file.name}")
                 if not any(dropin_dir.iterdir()):
                     dropin_dir.rmdir()
-            dst = unit_dst_dir / src.name
             shutil.copy2(src, dst)
             installed.append(src.name)
     exec_src_dir = release_dir / "deploy" / "xxproject_server" / "systemd_units_execution"
-    coord_unit_src = exec_src_dir / "astra-execution-coordinator.service"
     wb_dropin_dst = unit_dst_dir / "astra-workbench-v20.service.d" / "60-exec-control.conf"
     if exec_active and coord_unit_src.is_file():
         shutil.copy2(coord_unit_src, unit_dst_dir / "astra-execution-coordinator.service")
         installed.append("astra-execution-coordinator.service")
         wb_dropin_src = exec_src_dir / "60-exec-control.conf"
-        if wb_dropin_src.is_file():
-            wb_dropin_dir = unit_dst_dir / "astra-workbench-v20.service.d"
-            wb_dropin_dir.mkdir(parents=True, exist_ok=True)
-            _chmod_posix(wb_dropin_dir, 0o755)
-            shutil.copy2(wb_dropin_src, wb_dropin_dir / "60-exec-control.conf")
+        if wb_dropin_src.is_file() and not wb_dropin_dst.exists():
+            wb_dropin_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(wb_dropin_src, wb_dropin_dst)
         exec_env_src = exec_src_dir / "exec-coordinator.env.example"
         exec_env_dst = prefix / "etc" / "signal-audit" / "exec-coordinator.env"
         if exec_env_src.is_file() and not exec_env_dst.exists():
-            exec_env_dst.parent.mkdir(parents=True, exist_ok=True)
-            _chmod_posix(exec_env_dst.parent, 0o755)
+            if not exec_env_dst.parent.exists():
+                exec_env_dst.parent.mkdir(parents=True, exist_ok=True)
+                _chmod_posix(exec_env_dst.parent, 0o755)
             shutil.copy2(exec_env_src, exec_env_dst)
             _chmod_posix(exec_env_dst, 0o600)
     elif exec_active and not with_execution and not coord_unit_src.is_file():
@@ -1547,10 +1561,9 @@ def cmd_install(
             preflight, prefix=prefix, allow_dirty_release=allow_dirty_release, strict_clean=strict_clean
         )
         releases_dir = app_root / "releases"
-        releases_dir.mkdir(parents=True, exist_ok=True)
-        _chmod_posix(app_root.parent, 0o755)
-        _chmod_posix(app_root, 0o755)
-        _chmod_posix(releases_dir, 0o755)
+        if not releases_dir.exists():
+            releases_dir.mkdir(parents=True, exist_ok=True)
+            _chmod_posix(releases_dir, 0o755)
 
         stage_dir = releases_dir / f".staging-{os.getpid()}-{time.time_ns()}"
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -1613,8 +1626,6 @@ def cmd_install(
             )
             # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
             synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
-        if apply_units and not no_systemd:
-            _ensure_materialize_bitnami_writable(prefix, with_execution=with_execution)
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):
@@ -1718,7 +1729,6 @@ def cmd_rollback(
         if not target_dir.is_dir():
             raise RuntimeError(f"ROLLBACK_TARGET_MISSING: {target_dir}")
 
-        _chmod_release_tree(target_dir)
         manifest = _verify_release_dir(target_dir)
         _run_import_smoke(target_dir)
 
@@ -1746,8 +1756,6 @@ def cmd_rollback(
             )
             # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
             synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
-        if apply_units and not no_systemd:
-            _ensure_materialize_bitnami_writable(prefix, with_execution=with_execution)
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):

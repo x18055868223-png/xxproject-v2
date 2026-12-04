@@ -1680,11 +1680,13 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
     assert v5_plan["research"] == dossier.RESEARCH
     assert v5_plan["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
     active = json.loads((deploy_dir / dossier.ACTIVE_PLAYER_PLAN_FILENAME).read_text())
-    assert manifest["p5_release_candidate"]["promotion_plan_id"] == active["plan_id"] == "daily_r16@6"
-    assert manifest["p5_release_candidate"]["prompt_version"] == active["prompt_version"]
-    assert manifest["p5_release_candidate"]["prompt_sha256"] == review.build_initial_request_payload(
-        "# test", prompt_version=active["prompt_version"],
-    )["system_sha256"]
+    assert manifest["p5_release_candidate"]["promotion_plan_id"] == active["plan_id"] == "daily_r16@7"
+    assert manifest["p5_release_candidate"]["verdict_interface"] == active["verdict_interface"] == review.FINANCIAL_VERDICT_INTERFACE
+    assert "prompt_version" not in active
+    version, prompt = review.active_initial_prompt()
+    receipt = review.build_initial_request_payload("# test", verdict_interface=active["verdict_interface"])
+    assert receipt["prompt_version"] == version
+    assert receipt["system_sha256"] == review._sha256_text(prompt)
     assert v3_plan["input_profile"] == player.INPUT_PROFILE_P0_STRICT
     assert v3_plan["mechanical_contract_version"] == condition.MECHANICAL_CONTRACT_VERSION
     assert v3_plan["execution_allowed"] is False
