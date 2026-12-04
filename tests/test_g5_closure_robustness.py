@@ -227,7 +227,8 @@ def test_blocker1_plan_identity_compatibility_and_forward_v5_natural_flow(tmp_pa
     bad_prefix = tmp_path / "bad_prefix"
     bad_plans = bad_prefix / "var" / "lib" / "xxproject" / "workbench" / "shadow_dossiers" / "plans"
     bad_plans.mkdir(parents=True, exist_ok=True)
-    dossier.write(bad_plans / "daily_r16@5.json", dossier.encode({**v5_plan, "prompt_version": "player_initial_system@1.0"}))
+    active = json.loads((deploy_dir / dossier.ACTIVE_PLAYER_PLAN_FILENAME).read_text())
+    dossier.write(bad_plans / (active["plan_id"] + ".json"), dossier.encode({**active, "prompt_version": "player_initial_system@1.0"}))
     with pytest.raises(RuntimeError, match="PLAYER_PLAN_INCOMPATIBLE: immutable_plan_conflict"):
         deployer.cmd_preflight(pkg, bad_prefix)
 

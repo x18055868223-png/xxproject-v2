@@ -78,6 +78,14 @@ CANDIDATE_INITIAL_SYSTEM_PROMPT = (
     "5. 在正文最后附带 `<ANNOTATION_JSON>...</ANNOTATION_JSON>`（合法 JSON 对象）。其中 `put`、`call`、`comparison`、`put_counter`、`call_counter` 必须是**从上方对应中文段落完整逐字复制的全文片段**——禁止只摘前半段、漏掉结论句或在词语/句子中途截断；`depends_on_ard` 必须是显式布尔值。\n"
     "6. 若结论为 Accept，`<ANNOTATION_JSON>` 须包含 `condition_plan` 对象，含 `invalidation`（`\"new_entry\"` 或 `\"entry_not_returned\"`）、`check_interval_ms`（固定 `300000`）、`historical_facts`、`accepted_conditions`、`confirmation_excerpt`（三者均须完整逐字复制自对应段落全文），以及可选 `require_outside_at_t0`（布尔）；若 `depends_on_ard` 为 true，须同时逐字提供 `ard_responsibility_meaning` 与 `ard_review_on`。"
 )
+P5_UNDERWRITING_CONDITIONS = (
+    "承担条件（C，对应 `accepted_conditions`）须独立于机械 M，简明写清四项："
+    "（1）冻结时正面承担的最强已知不利事实与普通恶化容忍范围；"
+    "（2）核心持续承担理由及该不利事实尚未排除承保依据的原因（`S` 仅解释初始相对选边；若 `S` 或 `ARD` 的某项依据确为持续承担的必要前提，须在此明确写出）；"
+    "（3）关键来源、时钟或覆盖不确定性（标明 `OBSERVED_UNALIGNED` 或 `UNKNOWN`，严禁将资料缺失或未证实表述为“从未发生”）；"
+    "（4）独立于机械 M1、可在越界前由系统盘中真实数据源复核的可观测证伪事实（短腿外侧剩余余量与路径演变、时钟对齐后的同源 4h/12h 现货主动流、同口径本期 Pin/ARD 迁移）。"
+    "仅在机械越界后才成立的条件不算独立前置 C；不可观测项标 `UNKNOWN`；C 触发仅启动独立复核与留痕；实盘中仅经程序核验通过的退出判断才会触发真实平仓。\n"
+)
 P5_CANDIDATE_INITIAL_SYSTEM_PROMPT = (
     "你是承保影子牌手。请完整阅读冻结牌面并用中文作答。\n"
     "【核心术语与机械公理】\n"
@@ -96,13 +104,8 @@ P5_CANDIDATE_INITIAL_SYSTEM_PROMPT = (
     "3. 机械破坏口径（M）仅支持 `\"new_entry\"`（入场后出现严格越过短腿采样即触发）或 "
     "`\"entry_not_returned\"`（入场后严格越过短腿且至检查点仍未严格回到短腿外侧才触发），"
     "按上述 5 分钟时钟执行且须锁定 `require_outside_at_t0 = true`。\n"
-    "4. 承担条件（C，对应 `accepted_conditions`）须独立于机械 M，简明写清四项："
-    "（1）冻结时正面承担的最强已知不利事实与普通恶化容忍范围；"
-    "（2）核心持续承担理由及该不利事实尚未排除承保依据的原因（`S` 仅解释初始相对选边；若 `S` 或 `ARD` 的某项依据确为持续承担的必要前提，须在此明确写出）；"
-    "（3）关键来源、时钟或覆盖不确定性（标明 `OBSERVED_UNALIGNED` 或 `UNKNOWN`，严禁将资料缺失或未证实表述为“从未发生”）；"
-    "（4）独立于机械 M1、可在越界前由系统盘中真实数据源复核的可观测证伪事实（短腿外侧剩余余量与路径演变、时钟对齐后的同源 4h/12h 现货主动流、同口径本期 Pin/ARD 迁移）。"
-    "仅在机械越界后才成立的条件不算独立前置 C；不可观测项标 `UNKNOWN`；C 触发仅启动独立复核与留痕；实盘中仅经程序核验通过的退出判断才会触发真实平仓。\n"
-    "5. 文末附 `<ANNOTATION_JSON>...</ANNOTATION_JSON>`（合法 JSON 对象）："
+    + "4. " + P5_UNDERWRITING_CONDITIONS
+    + "5. 文末附 `<ANNOTATION_JSON>...</ANNOTATION_JSON>`（合法 JSON 对象）："
     "`put`、`call`、`comparison`、`put_counter`、`call_counter` 须为上方正文逐字复制的完整连贯段落（禁止删改、浓缩或句中截断）；`depends_on_ard` 为显式布尔值。\n"
     "6. 若 Accept，须含 `condition_plan` 对象：`invalidation`（`\"new_entry\"` 或 `\"entry_not_returned\"`）、"
     "`check_interval_ms`（`300000`）、`require_outside_at_t0`（`true`）、"
@@ -115,21 +118,41 @@ P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT = P5_CANDIDATE_INITIAL_SYSTEM_PROMPT + (
     '{"depends_on_ard":false,"condition_plan":{"check_interval_ms":300000,"require_outside_at_t0":true}}。'
 )
 
+FINANCIAL_VERDICT_PROMPT_VERSION = "player_initial_system@1.4-financial-verdict"
+FINANCIAL_VERDICT_PROMPT = (
+    P5_CANDIDATE_INITIAL_SYSTEM_PROMPT.partition("【作答与规则锁定】")[0]
+    + "比较可用 Put / Call 的路径、最强反证及承担依据。保留原有 Accept / Reject / Unknown 判断标准。"
+    "所有判断均写入唯一的 <ANNOTATION_JSON>...</ANNOTATION_JSON> JSON 对象。无需另写正文或复述机械规则。action 取 Accept、Reject 或 Unknown。仅 Accept 填 side（put 或 call）。"
+    "put、call 描述各侧路径，comparison 写比较理由，put_counter、call_counter 写相应反证。"
+    "Accept 必须写所选侧最强反证、comparison、depends_on_ard（布尔值）和 condition_plan。"
+    "condition_plan 包含 historical_facts、accepted_conditions，以及 invalidation 两选一："
+    "new_entry（入场后出现严格越过短腿的采样）或 entry_not_returned（严格进入且至检查点仍未严格返回）。"
+    "依赖 ARD 时还须在 condition_plan 写 ard_responsibility_meaning 和 ard_review_on。"
+    + P5_UNDERWRITING_CONDITIONS
+)
 INITIAL_SYSTEM_PROMPTS = {
     INITIAL_SYSTEM_PROMPT_VERSION: INITIAL_SYSTEM_PROMPT,
     CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION: CANDIDATE_INITIAL_SYSTEM_PROMPT,
     P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION: P5_CANDIDATE_INITIAL_SYSTEM_PROMPT,
     P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION: P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT,
+    FINANCIAL_VERDICT_PROMPT_VERSION: FINANCIAL_VERDICT_PROMPT,
 }
-CANDIDATE_STRICT_PROMPT_VERSIONS = frozenset({
-    CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
-    P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
-    P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
-})
-P5_STRICT_PROMPT_VERSIONS = frozenset({
-    P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
-    P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
-})
+
+
+def uses_financial_verdict(version):
+    return INITIAL_SYSTEM_PROMPTS.get(version) == FINANCIAL_VERDICT_PROMPT
+
+
+def uses_p5_contract(version):
+    return INITIAL_SYSTEM_PROMPTS.get(version) in (
+        P5_CANDIDATE_INITIAL_SYSTEM_PROMPT, P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT, FINANCIAL_VERDICT_PROMPT,
+    )
+
+
+def uses_candidate_contract(version):
+    return uses_p5_contract(version) or INITIAL_SYSTEM_PROMPTS.get(version) == CANDIDATE_INITIAL_SYSTEM_PROMPT
+
+
 HOLD_REVIEW_SYSTEM_PROMPT_VERSION = "player_hold_system@1.0"
 HOLD_REVIEW_SYSTEM_PROMPT = "你是中性回路影子持仓复核 AI。只可基于增量牌面输出 HOLD、REVOKE 或 UNKNOWN，严禁改选 Put/Call，严禁推翻已触发的 CONDITION_TRIGGERED。"
 LIVE_HOLD_REVIEW_SYSTEM_PROMPT_VERSION = "player_hold_system@1.1-live-underwriting"
@@ -542,7 +565,7 @@ def _loads_json_object_with_minimal_repair(
 
 
 def _split_tagged_json_with_repairs(
-    text: str, tag_name: str, *, strict_object: bool = False,
+    text: str, tag_name: str, *, strict_object: bool = False, tagged_authority: bool = False,
 ) -> tuple[str, dict[str, Any], list[str]]:
     repairs: list[str] = []
     tag_prefix = tag_name.split("_", 1)[0]
@@ -557,9 +580,9 @@ def _split_tagged_json_with_repairs(
     def reject_additional_decision(fragment: str, *, after_object: bool = False) -> None:
         if not strict_object:
             return
-        if after_object and any(dossier.find_public_decision_lines(fragment, include_incomplete_markdown=True)):
+        if after_object and not tagged_authority and any(dossier.find_public_decision_lines(fragment, include_incomplete_markdown=True)):
             raise ValueError(f"additional public decision after {tag_name}")
-        if fence_pattern.search(fragment) or re.search(r"(?m)^[ \t]*\{", fragment):
+        if not tagged_authority and (fence_pattern.search(fragment) or re.search(r"(?m)^[ \t]*\{", fragment)):
             raise ValueError(f"additional decision around {tag_name}")
         # Apply the same trailing-comma repair when recognizing an additional inline object.
         fragment = _strip_json_trailing_commas(fragment)
@@ -753,13 +776,13 @@ def build_initial_request_payload(
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     supported_profiles = getattr(dossier.player, "SUPPORTED_INPUT_PROFILES", (legacy_profile, p0_profile))
-    if prompt_version == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION and input_profile not in (None, p0_profile):
+    if INITIAL_SYSTEM_PROMPTS.get(prompt_version) in (FINANCIAL_VERDICT_PROMPT, P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT) and input_profile not in (None, p0_profile):
         raise ValueError("P5 native-types prompt requires p0_strict@1")
     if input_profile is not None:
         if input_profile not in supported_profiles:
             raise ValueError(f"unsupported input_profile: {input_profile!r}")
         eff_input_profile: str | None = input_profile
-    elif prompt_version in P5_STRICT_PROMPT_VERSIONS:
+    elif uses_p5_contract(prompt_version):
         eff_input_profile = p0_profile
     else:
         eff_input_profile = None
@@ -767,7 +790,7 @@ def build_initial_request_payload(
     pair_summary = _format_contract_pair(contract_pair)
     user_content = f"候选合约对：\n{pair_summary}\n\n{input_md_text}" if pair_summary else input_md_text
     meta_out = dict(metadata) if isinstance(metadata, Mapping) else {}
-    if (prompt_version in CANDIDATE_STRICT_PROMPT_VERSIONS or eff_input_profile == p0_profile) and contract_pair is not None:
+    if (uses_candidate_contract(prompt_version) or eff_input_profile == p0_profile) and contract_pair is not None:
         pair_meta: dict[str, Any] = {}
         for side_name in ("put", "call"):
             resolved = _resolve_contract_from_pair(contract_pair, side_name)
@@ -803,7 +826,7 @@ def build_initial_request_payload(
     })
     if eff_input_profile is not None:
         payload["input_profile"] = eff_input_profile
-    if prompt_version in CANDIDATE_STRICT_PROMPT_VERSIONS:
+    if uses_candidate_contract(prompt_version):
         payload["mechanical_contract_version"] = getattr(dossier.condition, "MECHANICAL_CONTRACT_VERSION", "p2_strict@1")
     return payload
 
@@ -1543,6 +1566,13 @@ def validate_initial_reply_contract(
     }
 
 
+def same_initial_prompt(left, right):
+    """An alias for identical registered instructions preserves frozen request semantics."""
+    return left == right or (isinstance(left, str) and isinstance(right, str)
+                             and left in INITIAL_SYSTEM_PROMPTS and right in INITIAL_SYSTEM_PROMPTS
+                             and INITIAL_SYSTEM_PROMPTS[left] == INITIAL_SYSTEM_PROMPTS[right])
+
+
 def _resolve_reply_prompt_version(req_payload: Mapping[str, Any]) -> str:
     raw_prompt_ver = req_payload.get("prompt_version")
     sys_msg = None
@@ -1576,7 +1606,8 @@ def _resolve_reply_prompt_version(req_payload: Mapping[str, Any]) -> str:
                 parsed_reply={"request_payload": dict(req_payload)},
                 contract_validation=report,
             )
-        if sys_msg is not None and sys_msg.strip() != INITIAL_SYSTEM_PROMPTS[raw_prompt_ver].strip():
+        missing_system = uses_financial_verdict(raw_prompt_ver) and sys_msg is None
+        if missing_system or (sys_msg is not None and sys_msg.strip() != INITIAL_SYSTEM_PROMPTS[raw_prompt_ver].strip()):
             report = {
                 "status": "CONTRACT_FAILED",
                 "audit_scope": "PROMPT_VERSION_GATE",
@@ -1618,7 +1649,7 @@ def _resolve_reply_prompt_version(req_payload: Mapping[str, Any]) -> str:
         )
 
     exp_pv = req_payload.get("expected_prompt_version")
-    if exp_pv is not None and resolved_pv != exp_pv:
+    if exp_pv is not None and not same_initial_prompt(resolved_pv, exp_pv):
         report = {
             "status": "CONTRACT_FAILED",
             "audit_scope": "PROMPT_VERSION_GATE",
@@ -1639,6 +1670,62 @@ def _resolve_reply_prompt_version(req_payload: Mapping[str, Any]) -> str:
     return resolved_pv
 
 
+def financial_verdict(raw, available_sides):
+    body = _strip_code_fence(raw.strip())
+    if body.startswith("{"):
+        payload, _ = _loads_json_object_with_minimal_repair(body, strict_object=True)
+    else:
+        _, payload, _ = _split_tagged_json_with_repairs(
+            raw, "ANNOTATION_JSON", strict_object=True, tagged_authority=True,
+        )
+    action = payload.get("action")
+    side = payload.get("side")
+    if isinstance(action, str):
+        action = action.strip().title()
+    if isinstance(side, str):
+        side = side.strip().lower()
+    if action not in ("Accept", "Reject", "Unknown"):
+        raise ValueError("missing or invalid action")
+    if action == "Accept":
+        if side not in ("put", "call") or side not in available_sides:
+            raise ValueError("Accept requires an available candidate side")
+        if type(payload.get("depends_on_ard")) is not bool:
+            raise ValueError("Accept requires depends_on_ard")
+    elif side is not None or payload.get("condition_plan") is not None:
+        raise ValueError("non-Accept verdict contains an entry selection")
+    judgment = dict(action=action, side=side, depends_on_ard=payload.get("depends_on_ard") is True)
+    for key in ("comparison", "put", "call", "put_counter", "call_counter"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            value.encode("utf-8")
+            judgment[key] = value.strip()
+    if action == "Accept" and ("comparison" not in judgment or side + "_counter" not in judgment):
+        raise ValueError("missing entry rationale or selected counterevidence")
+    return judgment, payload.get("condition_plan")
+
+
+def bind_financial_plan(decision, source, contracts):
+    if decision["action"] != "Accept":
+        return None
+    contract = _resolve_contract_from_pair(contracts, decision["side"])
+    if contract is None or contract.get("side") != decision["side"]:
+        raise ValueError("missing or inconsistent selected contract")
+    rule = source.get("invalidation") if isinstance(source, dict) else None
+    rule = rule.strip().lower() if isinstance(rule, str) else None
+    if rule not in dossier.condition.RULES:
+        raise ValueError("missing or invalid M1 selection")
+    keys = ["historical_facts", "accepted_conditions"]
+    if decision["depends_on_ard"]:
+        keys.extend(("ard_responsibility_meaning", "ard_review_on"))
+    for key in keys:
+        if not isinstance(source.get(key), str) or not source[key].strip():
+            raise ValueError(f"missing condition_plan.{key}")
+        source[key].encode("utf-8")
+    return dict(invalidation=rule, check_interval_ms=300_000, require_outside_at_t0=True,
+                confirmation_excerpt=dossier.condition.canonical_confirmation_text(contract, rule),
+                **{key: source[key].strip() for key in keys})
+
+
 def parse_initial_reply(
     llm_result: Mapping[str, Any],
     req_payload: dict[str, Any],
@@ -1649,7 +1736,7 @@ def parse_initial_reply(
 ) -> dict[str, Any]:
     req_payload["endpoint"] = llm_result.get("endpoint") or req_payload.get("endpoint")
     prompt_ver = _resolve_reply_prompt_version(req_payload)
-    is_candidate_prompt = prompt_ver in CANDIDATE_STRICT_PROMPT_VERSIONS
+    is_candidate_prompt = uses_candidate_contract(prompt_ver)
     # Candidate strictness is UNCONDITIONAL: caller cannot bypass with strict_contract=False or strict_clock_5m=False.
     if is_candidate_prompt:
         effective_strict = True
@@ -1661,7 +1748,7 @@ def parse_initial_reply(
         must_require_outside = effective_strict
     eff_contracts = contracts if contracts is not None else (req_payload.get("metadata") or {}).get("contract_pair")
 
-    is_p5 = prompt_ver in P5_STRICT_PROMPT_VERSIONS
+    is_p5 = uses_p5_contract(prompt_ver)
     public_text = ""
     raw_bytes = b""
     annotation: dict[str, Any] = {}
@@ -1704,7 +1791,7 @@ def parse_initial_reply(
             )
         raise ValueError(message)
 
-    if prompt_ver == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION:
+    if INITIAL_SYSTEM_PROMPTS.get(prompt_ver) in (FINANCIAL_VERDICT_PROMPT, P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT):
         for field, expected in (
             ("input_profile", dossier.player.INPUT_PROFILE_P0_STRICT),
             ("mechanical_contract_version", dossier.condition.MECHANICAL_CONTRACT_VERSION),
@@ -1719,6 +1806,20 @@ def parse_initial_reply(
     if is_p5 and llm_result.get("finish_reason") == "length":
         # Keep transport truncation on the existing bounded recovery policy.
         raise ValueError("truncated initial reply (finish_reason=length)")
+    if uses_financial_verdict(prompt_ver):
+        public_text = llm_result.get("text") or ""
+        raw_bytes = public_text.encode("utf-8")
+        try:
+            decision, source = financial_verdict(public_text, _available_sides_from_contracts(eff_contracts))
+            plan = bind_financial_plan(decision, source, eff_contracts)
+        except (TypeError, ValueError, KeyError) as exc:
+            _raise_strict_contract_precheck(str(exc), str(exc), audit_scope="FINANCIAL_VERDICT")
+        return {**llm_result, "raw_text": public_text, "raw_bytes": raw_bytes, "annotation": decision,
+                "decision": decision, "condition_plan": plan, "request_payload": req_payload,
+                "model": llm_result.get("model") or req_payload["model"], "lossless_repairs": [],
+                "contract_validation": {"status": "PASSED", "audit_scope": "FINANCIAL_VERDICT",
+                                        "layer1_deterministic": {"valid": True, "blocking_errors": []},
+                                        "canonical_confirmation": plan["confirmation_excerpt"] if plan else None}}
     try:
         public_text, payload, format_repairs = _split_tagged_json_with_repairs(
             llm_result["text"], "ANNOTATION_JSON", strict_object=is_p5,
@@ -1835,12 +1936,12 @@ def parse_initial_reply(
                     plan_obj=parsed_plan,
                 )
             parsed_plan["require_outside_at_t0"] = require_outside
-        elif prompt_ver in CANDIDATE_STRICT_PROMPT_VERSIONS and prompt_ver not in P5_STRICT_PROMPT_VERSIONS:
+        elif uses_candidate_contract(prompt_ver) and not uses_p5_contract(prompt_ver):
             # @1.1-candidate prompt declares require_outside_at_t0 optional; fail-closed default to True.
             parsed_plan["require_outside_at_t0"] = True
         elif not must_require_outside:
             parsed_plan["require_outside_at_t0"] = False
-        # When prompt_ver is in P5_STRICT_PROMPT_VERSIONS and require_outside_at_t0 was omitted,
+        # When a P5 request omits this field and require_outside_at_t0 was omitted,
         # keep it omitted so validate_initial_reply_contract fails closed with t0_outside_guard_required:omitted.
 
         required_excerpts = ["historical_facts", "accepted_conditions", "confirmation_excerpt"]

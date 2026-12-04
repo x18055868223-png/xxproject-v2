@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 from typing import Any
 
@@ -280,11 +281,6 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
         raise ValueError("PLAYER_PLAN_MISSING")
     plans_by_name: dict[str, dict[str, Any]] = {}
     seen_plan_ids: dict[str, str] = {}
-    known_prompt_versions: set[str] = set()
-    if "tools/astra_player_review_v1.py" in content:
-        review_src = content["tools/astra_player_review_v1.py"].decode("utf-8", errors="replace")
-        for m in re.finditer(r'(player_initial_system@[0-9A-Za-z._-]+)', review_src):
-            known_prompt_versions.add(m.group(1))
     for rel_plan in plan_paths:
         p_obj = json.loads(content[rel_plan].decode("utf-8-sig"))
         if p_obj.get("mode") != "SHADOW_ONLY" or p_obj.get("execution_allowed") is not False:
@@ -294,9 +290,6 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
             raise ValueError(f"PLAYER_PLAN_ID_MISSING: {rel_plan}")
         if pid in seen_plan_ids:
             raise ValueError(f"DUPLICATE_PLAYER_PLAN_ID: {pid} in {seen_plan_ids[pid]} and {rel_plan}")
-        pv = p_obj.get("prompt_version")
-        if known_prompt_versions and isinstance(pv, str) and pv not in known_prompt_versions:
-            raise ValueError(f"UNKNOWN_PLAYER_PLAN_PROMPT_VERSION: {rel_plan} ({pv!r})")
         seen_plan_ids[pid] = rel_plan
         plans_by_name[rel_plan] = p_obj
     dossier_src_bytes = content.get("tools/astra_player_dossier_v1.py")
@@ -315,6 +308,17 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
     if active_plan_rel not in plans_by_name:
         raise ValueError(f"PLAYER_PLAN_MISSING: active plan {active_plan_basename} not packaged")
     plan = plans_by_name[active_plan_rel]
+    # Load the runtime checker from the checkout being packaged, including on rollback builds.
+    check = subprocess.check_output(
+        [sys.executable, "-B", "-c",
+         "import json, sys, astra_player_dossier_v1 as d; "
+         "print(json.dumps(d.check_plan_compatibility(None, json.load(sys.stdin))))"],
+        cwd=root / "tools", input=json.dumps(plan), text=True,
+    )
+    compatibility = json.loads(check)
+    if not compatibility["ok"]:
+        raise ValueError(f"PLAYER_PLAN_INCOMPATIBLE: {compatibility['detail']}")
+
     for unit_rel in (
         "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
         "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",

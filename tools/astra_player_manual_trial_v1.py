@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 
 DEFAULT_TOOLS_DIR = Path(__file__).resolve().parent
-DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json")
+DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json")
 DEFAULT_ARCHIVE = Path("/var/lib/xxproject/research_archive")
 DEFAULT_LLM_ENV = Path("/etc/signal-audit/llm.env")
 DEFAULT_WORKBENCH_ENV = Path("/etc/signal-audit/workbench-v20.env")
@@ -253,7 +253,7 @@ def run_deal_worker(
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     input_profile = plan.get("input_profile") or (
-        p0_profile if prompt_version in tracking.review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
+        p0_profile if tracking.review.uses_p5_contract(prompt_version) else legacy_profile
     )
     cand_round = str(plan.get("candidate_round") or "r16")
     eff_clock = clock or dossier.now_ms

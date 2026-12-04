@@ -59,6 +59,7 @@ def test_reproducible_release_build_and_security_hygiene(tmp_path: Path):
         assert "signal_core/neutral_regulation_demo_fmz.py" in names
         assert "tools/astra_signal_producer_v1.py" in names
         assert "tools/xxproject_server_health_v1.py" in names
+        assert "deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v3_p5.json" in names
         assert "deploy/player_dossier/plan.daily_r16.v2.json" in names
@@ -72,7 +73,7 @@ def test_reproducible_release_build_and_security_hygiene(tmp_path: Path):
             assert "fmz-password" not in lower
 
         manifest = json.loads(tf.extractfile("RELEASE_MANIFEST.json").read().decode("utf-8"))
-        assert manifest["module_versions"]["player_plan"] == "daily_r16@5"
+        assert manifest["module_versions"]["player_plan"] == "daily_r16@6"
         inv = manifest["security_invariants"]
         assert inv["fmz_robot_bundled"] is False
         assert inv["fmz_execution_bundled"] is False
@@ -359,9 +360,9 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
     deal_text = (
         ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-deal.service"
     ).read_text(encoding="utf-8")
-    assert "plan.daily_r16.v5_p5_native_types.json" in prewarm_text
+    assert "plan.daily_r16.v6_financial_verdict.json" in prewarm_text
     assert "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_text
-    assert "plan.daily_r16.v5_p5_native_types.json" in deal_text
+    assert "plan.daily_r16.v6_financial_verdict.json" in deal_text
 
     # Seed offline health/data files and valid live_public_read_only snapshot
     sig_logs = tmp_path / "logs"

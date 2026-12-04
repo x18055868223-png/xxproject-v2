@@ -125,7 +125,8 @@ def selected(hand):
     if (not first or first['hand_id'] != hand.name or first['raw_sha256'] != dossier.sha(raw)
             or saved != {**{k: first[k] for k in DECISION_FIELDS},
                          'response': f'responses/{attempt_id}/response.raw'}
-            or dossier.parse(raw, first['annotation'], available_sides=dossier._hand_available_sides(hand)) != saved['judgment']):
+            or dossier.parse(raw, first['annotation'], available_sides=dossier._hand_available_sides(hand),
+                             prompt_version=first.get('prompt_version')) != saved['judgment']):
         raise Blocked('reply_identity_mismatch')
     return saved, first, raw
 
@@ -214,14 +215,14 @@ def accepted(hand):
     req_saved = optional(hand / 'responses' / dossier.key(attempt['attempt_id']) / 'request.json')
     req_pv = req_saved.get('prompt_version') if isinstance(req_saved, dict) else None
     att_pv = attempt.get('prompt_version')
-    if req_pv is not None and att_pv is not None and req_pv != att_pv:
+    if req_pv is not None and att_pv is not None and not review.same_initial_prompt(req_pv, att_pv):
         raise Blocked('prompt_version_mismatch')
     pv = req_pv or att_pv
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     plan_pv = (expected.get('plan') or {}).get('prompt_version')
-    if plan_pv is not None and pv != plan_pv:
+    if plan_pv is not None and not review.same_initial_prompt(pv, plan_pv):
         raise Blocked('prompt_version_mismatch')
-    if meta.get('input_profile') == p0_profile and (not pv or pv == review.INITIAL_SYSTEM_PROMPT_VERSION):
+    if meta.get('input_profile') == p0_profile and (not pv or review.same_initial_prompt(pv, review.INITIAL_SYSTEM_PROMPT_VERSION)):
         raise Blocked('prompt_version_mismatch')
     lock_deadline = _lock_deadline_ms(expected, decision, decided, expiry)
     att_dir = hand / 'responses' / dossier.key(attempt['attempt_id'])
@@ -279,16 +280,22 @@ def _is_candidate_proof(proof):
         raise Blocked('missing_prompt_version')
     if pv is not None and pv not in review.INITIAL_SYSTEM_PROMPTS:
         raise Blocked('unknown_prompt_version')
-    if plan_pv is not None and pv != plan_pv:
+    if plan_pv is not None and not review.same_initial_prompt(pv, plan_pv):
         raise Blocked('prompt_version_mismatch')
-    if ip == p0_profile and pv == review.INITIAL_SYSTEM_PROMPT_VERSION:
+    if ip == p0_profile and review.same_initial_prompt(pv, review.INITIAL_SYSTEM_PROMPT_VERSION):
         raise Blocked('prompt_version_mismatch')
-    return (pv in review.CANDIDATE_STRICT_PROMPT_VERSIONS) or (
-        ip == p0_profile and pv != review.INITIAL_SYSTEM_PROMPT_VERSION
+    return (review.uses_candidate_contract(pv)) or (
+        ip == p0_profile and not review.same_initial_prompt(pv, review.INITIAL_SYSTEM_PROMPT_VERSION)
     )
 
 
 def condition_plan(proof, plan):
+    if review.uses_financial_verdict(proof.get('prompt_version')):
+        judgment, source = review.financial_verdict(proof['raw'], {proof['contract']['side']})
+        bound = review.bind_financial_plan(judgment, source, proof['contract'])
+        if plan != bound or proof.get('sealed_contract_plan') != bound:
+            raise Blocked('condition_plan_differs_from_authoritative_reply')
+        return bound
     required = ('historical_facts', 'accepted_conditions', 'confirmation_excerpt')
     if (not isinstance(plan, dict) or any(not dossier.excerpt_in_text(plan.get(k), proof['raw']) for k in required)
             or type(plan.get('check_interval_ms')) is not int
@@ -302,7 +309,7 @@ def condition_plan(proof, plan):
         raise Blocked('ard_condition_excerpt_missing')
     is_candidate = _is_candidate_proof(proof)
     strict_mode = bool(is_candidate or proof.get('strict_contract'))
-    is_p5_strict = proof.get('prompt_version') in getattr(review, 'P5_STRICT_PROMPT_VERSIONS', ())
+    is_p5_strict = review.uses_p5_contract(proof.get('prompt_version'))
     if strict_mode:
         if 'require_outside_at_t0' in plan:
             if plan.get('require_outside_at_t0') is not True:
@@ -6145,16 +6152,14 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
     results = []
     now = d.clock()
     prompt_version = plan.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
-    if prompt_version not in review.INITIAL_SYSTEM_PROMPTS:
-        raise ValueError(f'unsupported plan prompt_version: {prompt_version!r}')
+    compat = dossier.check_plan_compatibility(None, plan, now_ms=now)
+    if not compat['ok']:
+        raise ValueError(compat['detail'])
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
     input_profile = plan.get('input_profile') or (
-        p0_profile if prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
+        p0_profile if review.uses_p5_contract(prompt_version) else legacy_profile
     )
-    supported_profiles = getattr(dossier.player, 'SUPPORTED_INPUT_PROFILES', (legacy_profile, p0_profile))
-    if input_profile not in supported_profiles:
-        raise ValueError(f'unsupported plan input_profile: {input_profile!r}')
     eff_cfg = _llm_settings(llm_config)
     cfg_service_budget_s = float(eff_cfg.get('service_budget_s') or 810.0)
     service_deadline_mono = (
@@ -6778,7 +6783,7 @@ def _deal_hand(
     plan_cfg = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
     eff_prompt_version = prompt_version or plan_cfg.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
     eff_input_profile = input_profile or meta.get('input_profile') or plan_cfg.get('input_profile') or (
-        p0_profile if eff_prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
+        p0_profile if review.uses_p5_contract(eff_prompt_version) else legacy_profile
     )
     req_input_profile = eff_input_profile if eff_input_profile != legacy_profile else None
     fb_target = _standby_model_target(cfg)
@@ -9157,14 +9162,14 @@ def prewarm(plan, archive, service, *, root=None, clock=dossier.now_ms, public=d
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
     input_profile = plan.get('input_profile') or (
-        p0_profile if prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
+        p0_profile if review.uses_p5_contract(prompt_version) else legacy_profile
     )
     supported_profiles = getattr(dossier.player, 'SUPPORTED_INPUT_PROFILES', (legacy_profile, p0_profile))
     if input_profile not in supported_profiles:
         raise ValueError(f'unsupported plan input_profile: {input_profile!r}')
     mechanical_contract_version = (
         dossier.condition.MECHANICAL_CONTRACT_VERSION
-        if prompt_version in review.CANDIDATE_STRICT_PROMPT_VERSIONS
+        if review.uses_candidate_contract(prompt_version)
         else None
     )
     now = clock()

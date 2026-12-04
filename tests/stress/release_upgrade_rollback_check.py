@@ -81,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
         build_release.build_release(
             baseline_dir,
             pkg_baseline,
-            source_commit="9d634d10e86f0d164d0aceabc5af9680492cf07c",
+            source_commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=baseline_dir, text=True).strip(),
             release_tag="g5-prev",
             allow_dirty=False,
         )
@@ -168,10 +168,10 @@ def main(argv: list[str] | None = None) -> int:
                 and cap_obj.get("entry_armed") is True
             )
 
-            # Negative check: conflicting inherited plans/daily_r16@5.json MUST block cmd_install pre-switch without flipping current!
+            # Negative check: conflicting inherited plans/daily_r16@6.json MUST block cmd_install pre-switch without flipping current!
             cur_before_bad = deploy_release.cmd_verify(prefix)["release_id"]
-            v5_plan = json.loads((WORKTREE / "deploy" / "player_dossier" / "plan.daily_r16.v5_p5_native_types.json").read_text(encoding="utf-8"))
-            dossier.write(dos_root / "plans" / "daily_r16@5.json", dossier.encode({**v5_plan, "prompt_version": "player_initial_system@1.0"}))
+            active_plan = json.loads((WORKTREE / "deploy" / "player_dossier" / "plan.daily_r16.v6_financial_verdict.json").read_text(encoding="utf-8"))
+            dossier.write(dos_root / "plans" / "daily_r16@6.json", dossier.encode({**active_plan, "prompt_version": "player_initial_system@1.0"}))
             conflict_err = None
             try:
                 deploy_release.cmd_install(
@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             assert conflict_err and "PLAYER_PLAN_INCOMPATIBLE: immutable_plan_conflict" in conflict_err, conflict_err
             cur_manifest_after_bad = json.loads((prefix / "opt" / "xxproject" / "current" / "RELEASE_MANIFEST.json").read_text(encoding="utf-8"))
             assert cur_manifest_after_bad["release_id"] == cur_before_bad
-            (dos_root / "plans" / "daily_r16@5.json").unlink()
+            (dos_root / "plans" / "daily_r16@6.json").unlink()
             assert deploy_release.cmd_verify(prefix)["release_id"] == cur_before_bad
 
             rec_rb = deploy_release.cmd_rollback(
@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         rel_dir = prefix / "opt" / "xxproject" / "current"
         manifest_check = health_mod.check_release_manifest(rel_dir)
         health_v5_check = health_mod._check_player_plan(
-            WORKTREE / "deploy" / "player_dossier" / "plan.daily_r16.v5_p5_native_types.json",
+            WORKTREE / "deploy" / "player_dossier" / "plan.daily_r16.v6_financial_verdict.json",
             dossier_root=dos_root,
         )
 
@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
                 and not forbidden_hits
                 and not missing_units
                 and not check_has_legacy_env
-                and (manifest.get("module_versions") or {}).get("player_plan") == "daily_r16@5"
+                and (manifest.get("module_versions") or {}).get("player_plan") == "daily_r16@6"
                 and rec_up["ok"] and ver_up["ok"]
                 and all(dropins_preserved.values())
                 and cap_preserved
@@ -228,9 +228,9 @@ def main(argv: list[str] | None = None) -> int:
                 and health_v5_check["ok"]
                 and "immutable_plan_conflict" in (conflict_err or "")
                 and bool((safety_res or {}).get("active_episode_hotfix_override"))
-                and "plan.daily_r16.v5_p5_native_types.json" in prewarm_unit
+                and "plan.daily_r16.v6_financial_verdict.json" in prewarm_unit
                 and "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_unit
-                and "plan.daily_r16.v5_p5_native_types.json" in deal_unit
+                and "plan.daily_r16.v6_financial_verdict.json" in deal_unit
             ),
             "release_id": rel_summary["release_id"],
             "source_commit": rel_summary["source_commit"],
@@ -240,8 +240,8 @@ def main(argv: list[str] | None = None) -> int:
             "file_count": rel_summary["file_count"],
             "forbidden_hits": forbidden_hits,
             "missing_units": missing_units,
-            "prewarm_unit_has_v5_and_root": ("plan.daily_r16.v5_p5_native_types.json" in prewarm_unit and "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_unit),
-            "deal_unit_has_v5": ("plan.daily_r16.v5_p5_native_types.json" in deal_unit),
+            "prewarm_unit_has_active_plan_and_root": ("plan.daily_r16.v6_financial_verdict.json" in prewarm_unit and "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_unit),
+            "deal_unit_has_active_plan": ("plan.daily_r16.v6_financial_verdict.json" in deal_unit),
             "install_upgrade_ok": rec_up["ok"] and ver_up["ok"],
             "conflicting_inherited_v5_blocked_pre_switch": conflict_err,
             "dropins_90_live_preserved": dropins_preserved,

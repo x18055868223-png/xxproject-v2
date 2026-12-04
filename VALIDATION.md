@@ -26,10 +26,12 @@ Executable standalone checks with zero personal paths or scratch dependencies:
 - `python tests/stress/scale_90d_sim.py`: Full 90-day / 180-episode simulations (`1pt`, `1440/16h`, `1440/24h`, `3000/36h`), 2,000-event scaling + 60 dossiers, 220 settled ledger episodes + memo invalidation, and 150 lossless admission rejects.
 - `python tests/stress/release_upgrade_rollback_check.py [--baseline-dir <path>]`: Clean tarball build, isolated install/upgrade/rollback, conflicting `daily_r16@5` pre-switch block, capital auth + `90-live-production.conf` + `daily_r16@3` SHA-256 preservation.
 
+The V2.0.4 joint suite exercises the structured verdict via auto-deal, candidate lock, frozen P5 conditions and the simulated Coordinator at 0.1 BTC for both sides. Reject and Unknown stop before lock.
+
 ## 4. Natural-Cycle Post-Deploy Production Verification (`xx-eu`)
 
 After `deploy_release.py install` and root `xxproject_server_health_v1.py` pass:
 1. **Daemon & Projection Health**: `current` symlink points to new V2 release ID; `astra-execution-coordinator`, `astra-workbench-v20`, and `astra-player-settle.timer` are `active`; `hand_admission_rejects.json` (`0o644`) exists; Workbench v3 loads cleanly over HTTPS with zero console errors.
-2. **Prewarm (`15:50Z–15:58Z`)**: `astra-player-prewarm.service` (`--root`, `plan.daily_r16.v5_p5_native_types.json`) exits `0` (`READY_FOR_DEAL`).
+2. **Prewarm (`15:50Z–15:58Z`)**: `astra-player-prewarm.service` (`--root`, `plan.daily_r16.v6_financial_verdict.json`) exits `0` (`READY_FOR_DEAL`).
 3. **Deal & Admission (`16:02Z+`)**: `astra-player-deal.service` freezes next dossier (`Deribit_BTC_<YYYYMMDD>T080000Z`) with zero `daily_r16@3` conflict; historical `plans/daily_r16@3.json` SHA-256 remains unchanged; coordinator either admits cleanly or persists explicit per-hand rejects (`hand_admission_rejects.json`).
 4. **Execution & Settlement (`08:00Z+`)**: Filled trades manage TP/M1/P5 normally; `astra-player-settle.service` publishes `OFFICIAL outcome.json` (backfilling any unsettled historical `11/29–12/01` dossiers); `bitnami` `sync_open` archives `LIVE_EXECUTION_SETTLED` or `UNENTERED_EXPIRED_OFFICIAL`; RO Workbench `compact_locked` stamps `cold_archived_at_ms` and frees hot capacity for the next cycle.

@@ -231,7 +231,7 @@ DAILY_SCHEDULES = {
     'r2': (14 * 60 * MINUTE, 18 * 60 * MINUTE),
     'r16': (16 * 60 * MINUTE, 16 * 60 * MINUTE),
 }
-ACTIVE_PLAYER_PLAN_FILENAME = 'plan.daily_r16.v5_p5_native_types.json'
+ACTIVE_PLAYER_PLAN_FILENAME = 'plan.daily_r16.v6_financial_verdict.json'
 PLAYER_PLAN_FALLBACK_ORDER = (
     ACTIVE_PLAYER_PLAN_FILENAME,
     'plan.daily_r16.v3_p5.json',
@@ -278,13 +278,21 @@ def check_plan_compatibility(root, plan, *, now_ms=None):
             from . import astra_player_review_v1 as review_mod
         else:
             import astra_player_review_v1 as review_mod
-        if prompt_version not in review_mod.INITIAL_SYSTEM_PROMPTS:
+        if not isinstance(prompt_version, str) or prompt_version not in review_mod.INITIAL_SYSTEM_PROMPTS:
             return {
                 'ok': False,
                 'reason': 'unsupported_prompt_version',
                 'plan_id': raw_pid,
                 'detail': f'unsupported plan prompt_version: {prompt_version!r}',
             }
+        if (review_mod.uses_financial_verdict(prompt_version)
+                and plan.get('input_profile') not in (None, player.INPUT_PROFILE_P0_STRICT)):
+            return dict(ok=False, reason='unsupported_input_profile', plan_id=raw_pid,
+                        detail='financial verdict requires the strict as-of input profile')
+    mechanical_version = plan.get('mechanical_contract_version')
+    if mechanical_version is not None and mechanical_version != condition.MECHANICAL_CONTRACT_VERSION:
+        return dict(ok=False, reason='unsupported_mechanical_contract', plan_id=raw_pid,
+                    detail=f'unsupported mechanical contract {mechanical_version!r}')
     input_profile = plan.get('input_profile')
     supported_profiles = getattr(player, 'SUPPORTED_INPUT_PROFILES', ('legacy_v1', 'p0_strict@1'))
     if input_profile is not None and input_profile not in supported_profiles:
@@ -1023,7 +1031,7 @@ class Dossiers:
                 from . import astra_player_review_v1 as review_mod
             else:
                 import astra_player_review_v1 as review_mod
-            if plan_pv in getattr(review_mod, 'P5_STRICT_PROMPT_VERSIONS', ()):
+            if review_mod.uses_p5_contract(plan_pv):
                 return getattr(player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
         return legacy_profile
 
@@ -1096,10 +1104,10 @@ class Dossiers:
         judgment, error = None, None
         hand_sides = _hand_available_sides(hand)
         try:
-            judgment = parse(raw, annotation, available_sides=hand_sides)
+            judgment = parse(raw, annotation, available_sides=hand_sides, prompt_version=original.get('prompt_version'))
         except (ValueError, UnicodeError, TypeError) as exc:
             error = str(exc)
-        data = dict(prior_attempt=attempt, parser=PARSER, raw_sha256=original['raw_sha256'], reason=reason,
+        data = dict(prior_attempt=attempt, parser=original.get('parser', PARSER), raw_sha256=original['raw_sha256'], reason=reason,
                     judgment=judgment, error=error, annotation=annotation, changes_selected_decision=False)
         path = target / 'derivations' / (identity('parse', data) + '.json')
         if not path.exists():
@@ -1120,7 +1128,11 @@ class Dossiers:
         p0_profile = getattr(player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
         plan_pv = (exp.get('plan') or {}).get('prompt_version')
         req_pv = request_payload.get('prompt_version') if isinstance(request_payload, dict) else None
-        caller_req_pv_mismatch = prompt_version is not None and req_pv is not None and prompt_version != req_pv
+        if __package__:
+            from . import astra_player_review_v1 as review_mod
+        else:
+            import astra_player_review_v1 as review_mod
+        caller_req_pv_mismatch = prompt_version is not None and req_pv is not None and not review_mod.same_initial_prompt(prompt_version, req_pv)
         eff_prompt_version = prompt_version if prompt_version is not None else req_pv
         eff_system_sha256 = system_sha256 if system_sha256 is not None else (
             request_payload.get('system_sha256') if isinstance(request_payload, dict) else None
@@ -1169,7 +1181,7 @@ class Dossiers:
         hand_sides = _hand_available_sides(hand)
         if status == 'RECEIVED' and raw is not None:
             try:
-                judgment = parse(raw, annotation, available_sides=hand_sides)
+                judgment = parse(raw, annotation, available_sides=hand_sides, prompt_version=eff_prompt_version)
             except (UnicodeError, ValueError, TypeError) as exc:
                 status, record_error = 'PARSE_FAILED', str(exc)
             else:
@@ -1196,11 +1208,11 @@ class Dossiers:
                     status, record_error = 'PARSE_FAILED', 'missing_prompt_version'
                     eff_error_code = eff_error_code or 'CONTRACT_VALIDATION_FAILED'
                     is_non_legacy = True
-                elif plan_pv is not None and eff_prompt_version != plan_pv:
+                elif plan_pv is not None and not review_mod.same_initial_prompt(eff_prompt_version, plan_pv):
                     status, record_error = 'PARSE_FAILED', f'prompt_version_plan_mismatch:{eff_prompt_version}!={plan_pv}'[:240]
                     eff_error_code = eff_error_code or 'CONTRACT_VALIDATION_FAILED'
                     is_non_legacy = True
-                elif meta.get('input_profile') == p0_profile and eff_prompt_version == 'player_initial_system@1.0':
+                elif meta.get('input_profile') == p0_profile and review_mod.same_initial_prompt(eff_prompt_version, review_mod.INITIAL_SYSTEM_PROMPT_VERSION):
                     status, record_error = 'PARSE_FAILED', 'p0_strict_forbids_legacy_v10_prompt'
                     eff_error_code = eff_error_code or 'CONTRACT_VALIDATION_FAILED'
                     is_non_legacy = True
@@ -1211,15 +1223,11 @@ class Dossiers:
                         or eff_cv is not None
                     )
                     if need_review_mod:
-                        if __package__:
-                            from . import astra_player_review_v1 as review_mod
-                        else:
-                            import astra_player_review_v1 as review_mod
                         if eff_prompt_version is not None and eff_prompt_version not in review_mod.INITIAL_SYSTEM_PROMPTS:
                             status, record_error = 'PARSE_FAILED', f'unknown_prompt_version:{eff_prompt_version}'
                             eff_error_code = eff_error_code or 'CONTRACT_VALIDATION_FAILED'
                             is_non_legacy = True
-                        elif eff_prompt_version in review_mod.CANDIDATE_STRICT_PROMPT_VERSIONS:
+                        elif review_mod.uses_candidate_contract(eff_prompt_version):
                             is_non_legacy = True
                             if eff_cv is not None and eff_cv.get('status') != 'PASSED':
                                 errs = ', '.join(((eff_cv.get('layer1_deterministic') or {}).get('blocking_errors') or []))
@@ -1238,7 +1246,7 @@ class Dossiers:
                                 }
                                 plan_to_check = condition_plan
                                 if (isinstance(condition_plan, dict)
-                                        and eff_prompt_version not in getattr(review_mod, 'P5_STRICT_PROMPT_VERSIONS', ())
+                                        and not review_mod.uses_p5_contract(eff_prompt_version)
                                         and 'require_outside_at_t0' not in condition_plan):
                                     plan_to_check = dict(condition_plan, require_outside_at_t0=True)
                                 try:
@@ -1247,18 +1255,39 @@ class Dossiers:
                                         if isinstance(eff_cv, dict) and isinstance(eff_cv.get('lossless_repairs'), list)
                                         else None
                                     )
-                                    eff_cv = review_mod.validate_initial_reply_contract(
-                                        {
-                                            'raw_text': raw.decode('utf-8'),
-                                            'decision': judgment,
-                                            'condition_plan': plan_to_check,
-                                            **({'lossless_repairs': prior_repairs} if prior_repairs else {}),
-                                        },
-                                        contracts_pair,
-                                        strict_clock_5m=True,
-                                        check_excerpt_completeness=True,
-                                        require_outside_at_t0=True,
-                                    )
+                                    if review_mod.uses_financial_verdict(eff_prompt_version):
+                                        if eff_input_profile != p0_profile or meta.get('input_profile') != p0_profile:
+                                            raise ValueError('financial verdict input profile differs from frozen hand')
+                                        if request_payload is not None:
+                                            if request_payload.get('packet_hash') not in (None, meta['input_sha256']):
+                                                raise ValueError('request packet differs from frozen hand')
+                                            receipt = review_mod.parse_initial_reply(
+                                                {'text': raw.decode(), 'model': model}, dict(request_payload),
+                                                contracts=contracts_pair,
+                                            )
+                                            if receipt['decision'] != judgment:
+                                                raise ValueError('request and stored judgment differ')
+                                            bound = receipt['condition_plan']
+                                            eff_cv = receipt['contract_validation']
+                                        else:
+                                            _, source_plan = review_mod.financial_verdict(raw.decode(), hand_sides)
+                                            bound = review_mod.bind_financial_plan(judgment, source_plan, contracts_pair)
+                                            eff_cv = {"status": "PASSED", "audit_scope": "FINANCIAL_VERDICT"}
+                                        if condition_plan != bound:
+                                            raise ValueError("condition plan differs from authoritative reply")
+                                    else:
+                                        eff_cv = review_mod.validate_initial_reply_contract(
+                                            {
+                                                'raw_text': raw.decode('utf-8'),
+                                                'decision': judgment,
+                                                'condition_plan': plan_to_check,
+                                                **({'lossless_repairs': prior_repairs} if prior_repairs else {}),
+                                            },
+                                            contracts_pair,
+                                            strict_clock_5m=True,
+                                            check_excerpt_completeness=True,
+                                            require_outside_at_t0=True,
+                                        )
                                 except (ValueError, TypeError, KeyError) as exc:
                                     eff_cv = {
                                         'status': 'CONTRACT_FAILED',
@@ -1292,7 +1321,7 @@ class Dossiers:
             config_id = identity('config', RESEARCH, exp['plan'] and exp['plan']['plan_id'],
                                  meta['generator'], meta['rules_sha256'], model, configuration, channel)
         record = dict(declared, status=status, attempt_id=attempt, ordinal=len(siblings) + 1,
-                      recorded_at_ms=at, input_sha256=meta['input_sha256'], parser=PARSER,
+                      recorded_at_ms=at, input_sha256=meta['input_sha256'], parser=('financial-verdict@1' if (eff_cv or {}).get('audit_scope') == 'FINANCIAL_VERDICT' else PARSER),
                       configuration_id=config_id, judgment=judgment, error=record_error, hand_id=hand.name)
         if eff_prompt_version is not None and (is_non_legacy or plan_pv is not None) and 'prompt_version' not in record:
             record['prompt_version'] = eff_prompt_version
@@ -1335,16 +1364,16 @@ class Dossiers:
             from . import astra_player_review_v1 as review_mod
         else:
             import astra_player_review_v1 as review_mod
-        if req_pv is not None and att_rec.get('prompt_version') is not None and req_pv != att_rec.get('prompt_version'):
+        if req_pv is not None and att_rec.get('prompt_version') is not None and not review_mod.same_initial_prompt(req_pv, att_rec['prompt_version']):
             raise ValueError('selected attempt prompt_version differs from request.json')
-        if meta.get('input_profile') == p0_profile and (not att_pv or att_pv == 'player_initial_system@1.0'):
+        if meta.get('input_profile') == p0_profile and (not att_pv or review_mod.same_initial_prompt(att_pv, review_mod.INITIAL_SYSTEM_PROMPT_VERSION)):
             raise ValueError('candidate p0_strict@1 hand requires non-legacy prompt_version before freeze')
-        if plan_pv is not None and att_pv != plan_pv:
+        if plan_pv is not None and not review_mod.same_initial_prompt(att_pv, plan_pv):
             raise ValueError(f'selected attempt prompt_version {att_pv!r} does not match plan prompt_version {plan_pv!r}')
         if att_pv is not None and att_pv not in review_mod.INITIAL_SYSTEM_PROMPTS:
             raise ValueError(f'unknown prompt_version on selected attempt: {att_pv!r}')
-        is_candidate_prompt = att_pv in review_mod.CANDIDATE_STRICT_PROMPT_VERSIONS
-        is_p5_strict = att_pv in getattr(review_mod, 'P5_STRICT_PROMPT_VERSIONS', ())
+        is_candidate_prompt = review_mod.uses_candidate_contract(att_pv)
+        is_p5_strict = review_mod.uses_p5_contract(att_pv)
         require_candidate_gate = (
             is_candidate_prompt
             or frozen.get('require_outside_at_t0') is True
@@ -1388,16 +1417,21 @@ class Dossiers:
                 if frozen.get('ard_basis') and isinstance(frozen['ard_basis'], dict):
                     manual_plan['ard_responsibility_meaning'] = frozen['ard_basis'].get('responsibility_meaning', '')
                     manual_plan['ard_review_on'] = frozen['ard_basis'].get('review_on', '')
-                cv = review_mod.validate_initial_reply_contract(
-                    {'raw_text': raw_path.read_text(encoding='utf-8'), 'decision': decision['judgment'], 'condition_plan': manual_plan},
-                    contracts_pair,
-                    strict_clock_5m=True,
-                    check_excerpt_completeness=True,
-                    require_outside_at_t0=True,
-                )
-                if cv.get('status') != 'PASSED':
-                    errs = ', '.join((cv.get('layer1_deterministic') or {}).get('blocking_errors') or [])
-                    raise ValueError(f"candidate manual freeze contract validation failed: {errs}")
+                if review_mod.uses_financial_verdict(att_pv):
+                    judgment, source_plan = review_mod.financial_verdict(raw_path.read_text(), contracts_pair)
+                    if manual_plan != review_mod.bind_financial_plan(judgment, source_plan, contracts_pair):
+                        raise ValueError("manual freeze differs from authoritative reply")
+                else:
+                    cv = review_mod.validate_initial_reply_contract(
+                        {'raw_text': raw_path.read_text(encoding='utf-8'), 'decision': decision['judgment'], 'condition_plan': manual_plan},
+                        contracts_pair,
+                        strict_clock_5m=True,
+                        check_excerpt_completeness=True,
+                        require_outside_at_t0=True,
+                    )
+                    if cv.get('status') != 'PASSED':
+                        errs = ', '.join((cv.get('layer1_deterministic') or {}).get('blocking_errors') or [])
+                        raise ValueError(f"candidate manual freeze contract validation failed: {errs}")
         if tracking is not None:
             if __package__:
                 from . import astra_player_tracking_v13 as tracking_core
@@ -2482,7 +2516,14 @@ def find_public_decision_lines(text, *, include_incomplete_markdown=False):
     return headings, fallback
 
 
-def parse(raw, annotation, *, available_sides=None):
+def parse(raw, annotation, *, available_sides=None, prompt_version=None):
+    if prompt_version is not None:
+        if __package__:
+            from . import astra_player_review_v1 as review
+        else:
+            import astra_player_review_v1 as review
+        if review.uses_financial_verdict(prompt_version):
+            return review.financial_verdict(raw.decode("utf-8"), _normalize_available_sides(available_sides))[0]
     text = raw.decode('utf-8')
     allowed_sides = _normalize_available_sides(available_sides)
     headings, fallback = find_public_decision_lines(text)
@@ -2623,7 +2664,7 @@ def main():
             plan_pv = (exp.get('plan') or {}).get('prompt_version')
             p0_profile = getattr(player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
             hand_profile = meta.get('input_profile')
-            pv = args.prompt_version
+            pv = args.prompt_version or plan_pv
             raw_bytes = args.raw.read_bytes() if args.raw else None
             ann_obj = read(args.annotation) if args.annotation else None
             c_plan_obj = read(args.condition_plan) if args.condition_plan else None
@@ -2665,9 +2706,9 @@ def main():
                 gate_err = None
                 if not pv or pv not in review_mod.INITIAL_SYSTEM_PROMPTS:
                     gate_err = f'candidate response requires a known --prompt-version (got {pv!r})'
-                elif hand_profile == p0_profile and pv == 'player_initial_system@1.0':
+                elif hand_profile == p0_profile and review_mod.same_initial_prompt(pv, review_mod.INITIAL_SYSTEM_PROMPT_VERSION):
                     gate_err = 'p0_strict@1 hand forbids legacy player_initial_system@1.0 --prompt-version'
-                elif plan_pv is not None and pv != plan_pv:
+                elif plan_pv is not None and not review_mod.same_initial_prompt(pv, plan_pv):
                     gate_err = f'--prompt-version {pv!r} does not match plan prompt_version {plan_pv!r}'
                 if gate_err is not None:
                     if args.status == 'RECEIVED' and raw_bytes is not None:
@@ -2689,7 +2730,7 @@ def main():
                             pass
                     parser.exit(2, f'{gate_err}\n')
                 sys_sha = sha(review_mod.INITIAL_SYSTEM_PROMPTS[pv].encode('utf-8'))
-                if args.status == 'RECEIVED' and raw_bytes is not None and pv in review_mod.CANDIDATE_STRICT_PROMPT_VERSIONS:
+                if args.status == 'RECEIVED' and raw_bytes is not None and review_mod.uses_candidate_contract(pv):
                     src = read(hand / 'evidence' / 'source.json')
                     contracts_pair = {
                         c['side']: player.bind(cs, c, c['side'])
@@ -2697,7 +2738,7 @@ def main():
                         if c.get('side') in {'put', 'call'}
                     }
                     raw_text = raw_bytes.decode('utf-8')
-                    if '<ANNOTATION_JSON>' in raw_text or re.search(r'```json\s*[\s\S]*?```', raw_text, re.IGNORECASE):
+                    if review_mod.uses_financial_verdict(pv) or '<ANNOTATION_JSON>' in raw_text or re.search(r'```json\s*[\s\S]*?```', raw_text, re.IGNORECASE):
                         llm_text = raw_text
                     elif isinstance(ann_obj, dict):
                         merged_ann = dict(ann_obj)

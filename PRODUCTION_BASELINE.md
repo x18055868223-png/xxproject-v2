@@ -28,12 +28,12 @@ Do NOT edit or remove existing host systemd drop-ins or overwrite capital author
 
 ## 3. Quiet-Window Deployment & Rollback Protocol
 
-- **Authoritative Release Source**: Build official production artifacts exclusively from `https://github.com/x18055868223-png/xxproject-v2` (`v2.0.0-8cce39fb` / `8cce39fbeaa772a11b1a77a4722813eea8e18e3a`, `release_id: xxproject-server-8cce39fbeaa7-c324b1ea6f58`); never cut new production releases from archived V1 `xxproject`.
+- **Authoritative Release Source**: Build official production artifacts exclusively from `https://github.com/x18055868223-png/xxproject-v2`; never cut new production releases from archived V1 `xxproject`.
 - **Allowed Cutover Window**: `08:05 UTC – 15:50 UTC` (Beijing Time `16:05 – 23:50`), strictly after `08:00Z` expiry settlement and before `15:50Z` prewarm.
 - **Pre-Cutover Liveness Check (Beyond `active_episode=None`)**: Verify `public_status.json` `mode=LIVE`, `active_episode=None`, zero open positions and zero open/untriggered venue orders in `exec_store.sqlite`, and zero pending coordinator commands before switching `/opt/xxproject/current`.
 - **Standard Deployment Sequence (as `root`)**:
-  1. Build clean release tarball (`allow_dirty=False`): verifies `signal_core` v2.0.7 (`read_only_demo=True`), KPF vendor SHA-256s, and single `daily_r16@5` plan authority.
-  2. `python3 deploy/xxproject_server/deploy_release.py preflight --package <tar.gz> --prefix /`: extracts package tools into isolated temp dir and verifies `plan.daily_r16.v5_p5_native_types.json` compatibility against live `/var/lib/xxproject/workbench/shadow_dossiers/plans/`.
+  1. Build clean release tarball (`allow_dirty=False`): verifies `signal_core` v2.0.7 (`read_only_demo=True`), KPF vendor SHA-256s, and single `daily_r16@6` plan authority.
+  2. `python3 deploy/xxproject_server/deploy_release.py preflight --package <tar.gz> --prefix /`: extracts package tools into isolated temp dir and verifies `plan.daily_r16.v6_financial_verdict.json` compatibility against live `/var/lib/xxproject/workbench/shadow_dossiers/plans/`.
   3. `python3 deploy/xxproject_server/deploy_release.py install --package <tar.gz> --prefix / --apply-units --with-execution`: atomically flips `current`/`previous`, links `/opt/signal-audit/workbench-v3`, restarts daemons (`settle_timeout_s=15.0`), preserves all drop-ins, and enables timers (`astra-player-settle.timer`).
   4. `python3 /opt/xxproject/current/tools/xxproject_server_health_v1.py --dossier-root /var/lib/xxproject/workbench/shadow_dossiers` (as `root`, so `/proc/<pid>/cwd` is readable without `daemon_cwd_permission_denied_requires_root`).
 - **Rollback**:

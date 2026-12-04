@@ -1496,3 +1496,107 @@ def test_real_december_incident_to_coordinator(tmp_path, monkeypatch, container,
         assert st.get_latest_episode().hand_id == hand.name
     finally:
         st.close()
+
+
+@pytest.mark.parametrize(("action", "side", "rule"), [
+    ("Accept", "put", "new_entry"), ("Accept", "call", "entry_not_returned"),
+    ("Reject", None, None), ("Unknown", None, None),
+])
+def test_financial_verdict_deal_to_coordinator(tmp_path, monkeypatch, action, side, rule):
+    slot, _, spot, _, _ = p5_e2e._nov26_27nov26_chain()
+    clk = [slot + 2 * M]
+    wb, archive, root, _, _, expiry, _, sync_market = p5_e2e._setup_nov26_workbench_and_archive(
+        tmp_path, monkeypatch, clock=clk,
+    )
+    template = dossier.read(ROOT / "deploy/player_dossier" / dossier.ACTIVE_PLAYER_PLAN_FILENAME)
+    plan = dict(template, effective_at_ms=slot, plan_id="isolated-slot@107")
+    sync_market()
+    wb.refresh(now_ms=clk[0], record_daily=False)
+    d = dossier.Dossiers(root, clock=lambda: clk[0], require_reply_provenance=True)
+    payload = {"action": action}
+    if side:
+        payload.update(action=" Accept ", side=side.title(), depends_on_ard=False,
+                       comparison="所选侧到短腿前留有可观测余量。",
+                       condition_plan={"historical_facts": "冻结窗口内回到中轴。",
+                                       "accepted_conditions": "承担短暂背离；同源流持续扩大且余量耗尽时复核。",
+                                       "invalidation": rule, "confirmation_excerpt": "每小时检查。"})
+        payload[side + "_counter"] = "余量已经收窄。"
+    text = "审计附注。\n<ANNOTATION_JSON>" + json.dumps(payload, ensure_ascii=False) + "</ANNOTATION_JSON>"
+    with serving(wb) as url, p5_e2e._sse_mock_server(
+        lambda *_: {"status": 200, "text": text, "finish_reason": "stop"}
+    ) as (endpoint, calls):
+        result, = tracking.auto_deal(d, plan, archive, post(url, wb),
+                                     llm_config={"api_key": "mock", "model": "fixture", "endpoint": endpoint})
+        assert len(calls) == 1
+        assert result["status"] == "VALID" and result["decision"] == action, result
+    hand = d.path(expiry) / "hands" / result["hand_id"]
+    saved, attempt, raw = tracking.selected(hand)
+    if side == "put":
+        folder = hand / "responses" / saved["attempt_id"]
+        request = dossier.read(folder / "request.json")
+        request["input_profile"] = "legacy_v1"
+        bad = d.respond(hand, "conflicting-receipt", "RECEIVED", raw + b"\n", saved["judgment"],
+                        requested=attempt["requested_at_ms"], decided=attempt["decided_at_ms"],
+                        model=attempt["model"], request_payload=request,
+                        condition_plan=dossier.read(folder / "condition_plan.json"))
+        assert bad["status"] == "PARSE_FAILED"
+        assert d.select(hand) == saved
+    assert raw == text.encode() and saved["judgment"]["side"] == side
+    if not side:
+        assert not (hand / "tracking/request.json").exists()
+        return
+    episode = d.path(expiry) / "episodes" / result["link"]["origin"]["dossier_episode_id"]
+    frozen = dossier.read(episode / "condition.json")
+    assert frozen["confirmation_excerpt"] == dossier.condition.canonical_confirmation_text(frozen["contract"], rule)
+    assert frozen["accepted_conditions"] == payload["condition_plan"]["accepted_conditions"]
+    assert frozen["require_outside_at_t0"] is True and frozen["check_clock"]["interval_ms"] == 300_000
+    contract = frozen["contract"]
+    venue = _new_venue_from_p5_contract(contract, now_ms=clk[0], spot_usd=spot)
+    st, _, coord = _new_armed_coord(tmp_path / "exec", venue, root, qty_btc="0.1", slice_btc="0.1")
+    try:
+        exec_p2._drive(coord, venue, contract["short_instrument"], contract["long_instrument"], n=4, dt_ms=50)
+        assert st.get_latest_episode().phase == contracts.LifecyclePhase.TP_MANAGED
+        assert _venue_pos_map(venue) == {contract["short_instrument"]: D("-0.1"), contract["long_instrument"]: D("0.1")}
+    finally:
+        st.close()
+
+
+def test_structured_verdict_fails_closed_on_financial_conflicts(monkeypatch):
+    fixture = ROOT / "tests/fixtures/dec01_incident_fixture/api_calls"
+    req = dossier.read(fixture / "request.json")
+    pair = req["metadata"]["contract_pair"]
+    # Same instructions under a different release label are compatible.
+    monkeypatch.setitem(review.INITIAL_SYSTEM_PROMPTS, "compatible-alias", review.FINANCIAL_VERDICT_PROMPT)
+    request = review.build_initial_request_payload("test", contract_pair=pair, prompt_version="compatible-alias")
+    request["expected_prompt_version"] = review.FINANCIAL_VERDICT_PROMPT_VERSION
+    with pytest.raises(review.ContractValidationError, match="prompt_version_system_mismatch"):
+        review.parse_initial_reply({"text": '{"action":"Reject"}'}, dict(request, messages=[]))
+
+    def parse(text):
+        return review.parse_initial_reply({"text": text}, request)["decision"]
+    assert parse('{"action":"Unknown"}')["action"] == "Unknown"
+    for raw in ('{"action":"Reject","action":"Accept"}', '{"action":"Accept"}',
+                '{"action":"Reject","side":"call"}', '{"action":"Accept","side":"put","depends_on_ard":false}',
+                '{"action":"Accept"}<ANNOTATION_JSON>{"action":"Reject"}</ANNOTATION_JSON>',
+                '<ANNOTATION_JSON>{"action":"Reject"}</ANNOTATION_JSON><ANNOTATION_JSON>{"action":"Accept"}</ANNOTATION_JSON>'):
+        with pytest.raises(review.ContractValidationError):
+            parse(raw)
+    real = dossier.read(fixture / "reply.json")
+    _, annotation = review._split_tagged_json(real["text"], "ANNOTATION_JSON")
+    historical = review.parse_initial_reply(real, req)
+    selected = historical["decision"]["side"]
+    financial = dict(annotation, action="Accept", side=selected)
+    normalized = parse(json.dumps(financial))
+    assert normalized[selected + "_counter"] == historical["decision"][selected + "_counter"]
+    for missing in ("accepted_conditions", "historical_facts", "invalidation"):
+        plan = dict(financial["condition_plan"])
+        del plan[missing]
+        with pytest.raises(review.ContractValidationError):
+            parse(json.dumps(dict(financial, condition_plan=plan)))
+    with pytest.raises(review.ContractValidationError):
+        parse(json.dumps(dict(financial, depends_on_ard=True, condition_plan={
+            k: v for k, v in financial["condition_plan"].items() if not k.startswith("ard_")
+        })))
+    with pytest.raises(review.ContractValidationError):
+        review.parse_initial_reply({"text": json.dumps(financial)}, request,
+                                   contracts={s: c for s, c in pair.items() if s != selected})

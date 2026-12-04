@@ -5,9 +5,9 @@
 1. **Observation & Market Archive (`astra_signal_producer_v1.py`, `astra_kpf_light_v1.py`, `astra_map_data_server_v24.py`, `astra_research_archive_v1.py`)**:
    - Consumes read-only FMZ signal snapshots (`neutral_regulation_demo_fmz.py` v2.0.7, `read_only_demo=True`), Deribit books/index/options chain, KPF light metrics, and MAP levels into `/var/lib/xxproject/research_archive`.
 2. **Prewarm & Scheduled Deal (`astra_player_tracking_v13.py` `prewarm` / `auto-deal`, `astra_player_dossier_v1.py`)**:
-   - Daily schedule follows active plan `daily_r16@5` (`deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json`, effective `2026-12-02T16:00:00Z`).
-   - `15:50Z`: `prewarm` validates archive readability, compatibility of `plan.daily_r16.v5_p5_native_types.json` against `shadow_dossiers/plans/`, and readiness.
-   - `16:02Z–16:17Z`: `auto-deal` builds frozen `evidence/{input.md, source.json, identity.json}`, requests the AI player under strict `p0_strict@1` / `p2_strict@1` contracts, and validates excerpts and condition plans (`parse()`).
+   - Daily schedule follows active plan `daily_r16@6` (`deploy/player_dossier/plan.daily_r16.v6_financial_verdict.json`, effective `2026-12-04T16:00:00Z`).
+   - `15:50Z`: `prewarm` validates archive readability, compatibility of `plan.daily_r16.v6_financial_verdict.json` against `shadow_dossiers/plans/`, and readiness.
+   - `16:02Z–16:17Z`: `auto-deal` builds frozen `evidence/{input.md, source.json, identity.json}`, requests the AI player under strict `p0_strict@1` / `p2_strict@1` contracts, and binds the structured financial verdict to the frozen contract and canonical M1 condition.
    - Historical missed slots (`> deal_grace_ms`) are never backfilled automatically.
 3. **Quote-Lock Handoff & Tracking (`astra_player_tracking_v13.py`, `astra_workbench_v20.py`, `astra_locked_candidate_store_v1.py`)**:
    - First valid `Accept` writes `tracking/request.json` and calls Workbench HTTP `POST /api/workbench/shadow-tracking` (`lock`) within the `60m` retry handoff window (`HANDOFF_MS`).
@@ -31,7 +31,7 @@
 
 | Concern | Authoritative Source / Entrypoint | Secondary Consumers (Read-Only) |
 | :--- | :--- | :--- |
-| Active Schedule & Prompt Identity | `ACTIVE_PLAYER_PLAN_FILENAME` in `tools/astra_player_dossier_v1.py` (`plan.daily_r16.v5_p5_native_types.json`, `daily_r16@5`) | `build_release.py`, `deploy_release.py`, `xxproject_server_health_v1.py`, systemd `prewarm`/`deal` |
+| Active Schedule & Prompt Identity | `ACTIVE_PLAYER_PLAN_FILENAME` in `tools/astra_player_dossier_v1.py` (`plan.daily_r16.v6_financial_verdict.json`, `daily_r16@6`) | `build_release.py`, `deploy_release.py`, `xxproject_server_health_v1.py`, systemd `prewarm`/`deal` |
 | Live Execution State & Capital Auth | `exec_store.sqlite` (`astra_execution_coordinator_v1.py`) | `public_status.json`, `settled_ledger.json`, `hand_admission_rejects.json`, Workbench v20/v3 |
 | Live Exec Health & LIVE Mode Gate | `is_healthy_live_exec_status()` & `resolve_runtime_exec_mode()` (`tools/astra_exec_contracts_v1.py`) | `astra_player_tracking_v13.py`, `astra_workbench_v20.py` |
 | Live Settlement Revisions | `valid_live_settlement_revisions()` (`tools/astra_player_dossier_v1.py`) | `archive_settled_live_executions()`, `audit_record()`, `episode_management_summary()`, `summary()` |

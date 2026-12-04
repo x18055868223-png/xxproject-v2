@@ -1679,10 +1679,11 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
     assert v5_plan["supersedes"] == "daily_r16@3"
     assert v5_plan["research"] == dossier.RESEARCH
     assert v5_plan["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
-    assert manifest["p5_release_candidate"]["promotion_plan_id"] == "daily_r16@5"
-    assert manifest["p5_release_candidate"]["prompt_version"] == v5_plan["prompt_version"]
+    active = json.loads((deploy_dir / dossier.ACTIVE_PLAYER_PLAN_FILENAME).read_text())
+    assert manifest["p5_release_candidate"]["promotion_plan_id"] == active["plan_id"] == "daily_r16@6"
+    assert manifest["p5_release_candidate"]["prompt_version"] == active["prompt_version"]
     assert manifest["p5_release_candidate"]["prompt_sha256"] == review.build_initial_request_payload(
-        "# test", prompt_version=v5_plan["prompt_version"],
+        "# test", prompt_version=active["prompt_version"],
     )["system_sha256"]
     assert v3_plan["input_profile"] == player.INPUT_PROFILE_P0_STRICT
     assert v3_plan["mechanical_contract_version"] == condition.MECHANICAL_CONTRACT_VERSION
@@ -2135,7 +2136,7 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
 
     monkeypatch.setattr(dossier, "Dossiers", _ClockedDossiers)
 
-    # 1. daily_r16@4 MANUAL_IMPORT: omitting --prompt-version exits 2 AND persists PARSE_FAILED + error_code
+    # 1. daily_r16@4 MANUAL_IMPORT: a conflicting --prompt-version exits 2 AND persists PARSE_FAILED + error_code
     root_v4 = tmp_path / "cli_v4"
     slot_v4 = v4_plan["effective_at_ms"]
     exp_v4 = slot_v4 + v4_plan["expiry_offset_ms"]
@@ -2150,8 +2151,9 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
         "argv",
         [
             "astra_player_dossier_v1.py", "--root", str(root_v4), "response",
-            "--expiry-ms", str(exp_v4), "--hand", h4.name, "--attempt", "manual_no_pv",
+            "--expiry-ms", str(exp_v4), "--hand", h4.name, "--attempt", "manual_conflicting_pv",
             "--status", "RECEIVED", "--raw", str(legacy_raw_file), "--annotation", str(legacy_ann_file),
+            "--prompt-version", review.FINANCIAL_VERDICT_PROMPT_VERSION,
             "--model", "deepseek-v4-pro",
             "--requested-ms", str(slot_v4 + 2 * M + 1_000), "--decided-ms", str(slot_v4 + 2 * M + 5_000),
         ],
@@ -2159,11 +2161,11 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
     with pytest.raises(SystemExit) as sysexc:
         dossier.main()
     assert sysexc.value.code == 2
-    att_no_pv = dossier.read(h4 / "responses" / "manual_no_pv" / "attempt.json")
-    assert att_no_pv["status"] == "PARSE_FAILED"
-    assert att_no_pv["error_code"] == "CONTRACT_VALIDATION_FAILED"
+    att_conflicting_pv = dossier.read(h4 / "responses" / "manual_conflicting_pv" / "attempt.json")
+    assert att_conflicting_pv["status"] == "PARSE_FAILED"
+    assert att_conflicting_pv["error_code"] == "CONTRACT_VALIDATION_FAILED"
 
-    # Passing explicit --prompt-version player_initial_system@1.0 succeeds and episode()/accepted() preserve @1.0
+    # Inheriting the frozen plan prompt succeeds and episode()/accepted() preserve @1.0
     slot_v4_2 = slot_v4 + DAY
     exp_v4_2 = slot_v4_2 + v4_plan["expiry_offset_ms"]
     cli_clock.ms = slot_v4_2 + 2 * M
@@ -2177,7 +2179,7 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
             "astra_player_dossier_v1.py", "--root", str(root_v4), "response",
             "--expiry-ms", str(exp_v4_2), "--hand", h4_ok.name, "--attempt", "manual_with_pv",
             "--status", "RECEIVED", "--raw", str(legacy_raw_file), "--annotation", str(legacy_ann_file),
-            "--model", "deepseek-v4-pro", "--prompt-version", review.INITIAL_SYSTEM_PROMPT_VERSION,
+            "--model", "deepseek-v4-pro",
             "--requested-ms", str(slot_v4_2 + 2 * M + 1_000), "--decided-ms", str(slot_v4_2 + 2 * M + 5_000),
         ],
     )
