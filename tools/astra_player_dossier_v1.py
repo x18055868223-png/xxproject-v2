@@ -1270,9 +1270,13 @@ class Dossiers:
                                             bound = receipt['condition_plan']
                                             eff_cv = receipt['contract_validation']
                                         else:
-                                            _, source_plan = review_mod.financial_verdict(raw.decode(), hand_sides)
+                                            repairs = []
+                                            _, source_plan = review_mod.financial_verdict(
+                                                raw.decode(), hand_sides, lossless_repairs=repairs,
+                                            )
                                             bound = review_mod.bind_financial_plan(judgment, source_plan, contracts_pair)
-                                            eff_cv = {"status": "PASSED", "audit_scope": "FINANCIAL_VERDICT"}
+                                            eff_cv = {"status": "PASSED", "audit_scope": "FINANCIAL_VERDICT",
+                                                      "lossless_repairs": repairs}
                                         if condition_plan != bound:
                                             raise ValueError("condition plan differs from authoritative reply")
                                     else:

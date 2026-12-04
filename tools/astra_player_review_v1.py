@@ -1670,7 +1670,27 @@ def _resolve_reply_prompt_version(req_payload: Mapping[str, Any]) -> str:
     return resolved_pv
 
 
-def financial_verdict(raw, available_sides):
+_ARD_BOOLEAN_STRINGS = {"true": True, "false": False}
+
+
+def _repair_exact_json_scalar(owner, key, field, equivalents):
+    before = owner.get(key) if isinstance(owner, dict) else None
+    if type(before) is not str or before not in equivalents:
+        return None
+    after = equivalents[before]
+    owner[key] = after
+    return {
+        "kind": "exact_json_scalar_representation",
+        "field": field,
+        "protocol_version": "p5_initial_scalar_repairs@1",
+        "original_value": before,
+        "original_type": "str",
+        "normalized_value": after,
+        "normalized_type": type(after).__name__,
+    }
+
+
+def financial_verdict(raw, available_sides, *, lossless_repairs=None):
     body = _strip_code_fence(raw.strip())
     if body.startswith("{"):
         payload, _ = _loads_json_object_with_minimal_repair(body, strict_object=True)
@@ -1689,6 +1709,9 @@ def financial_verdict(raw, available_sides):
     if action == "Accept":
         if side not in ("put", "call") or side not in available_sides:
             raise ValueError("Accept requires an available candidate side")
+        repair = _repair_exact_json_scalar(payload, "depends_on_ard", "depends_on_ard", _ARD_BOOLEAN_STRINGS)
+        if repair is not None and lossless_repairs is not None:
+            lossless_repairs.append(repair)
         if type(payload.get("depends_on_ard")) is not bool:
             raise ValueError("Accept requires depends_on_ard")
     elif side is not None or payload.get("condition_plan") is not None:
@@ -1810,14 +1833,17 @@ def parse_initial_reply(
         public_text = llm_result.get("text") or ""
         raw_bytes = public_text.encode("utf-8")
         try:
-            decision, source = financial_verdict(public_text, _available_sides_from_contracts(eff_contracts))
+            decision, source = financial_verdict(
+                public_text, _available_sides_from_contracts(eff_contracts), lossless_repairs=lossless_repairs,
+            )
             plan = bind_financial_plan(decision, source, eff_contracts)
         except (TypeError, ValueError, KeyError) as exc:
             _raise_strict_contract_precheck(str(exc), str(exc), audit_scope="FINANCIAL_VERDICT")
         return {**llm_result, "raw_text": public_text, "raw_bytes": raw_bytes, "annotation": decision,
                 "decision": decision, "condition_plan": plan, "request_payload": req_payload,
-                "model": llm_result.get("model") or req_payload["model"], "lossless_repairs": [],
+                "model": llm_result.get("model") or req_payload["model"], "lossless_repairs": lossless_repairs,
                 "contract_validation": {"status": "PASSED", "audit_scope": "FINANCIAL_VERDICT",
+                                        "lossless_repairs": lossless_repairs,
                                         "layer1_deterministic": {"valid": True, "blocking_errors": []},
                                         "canonical_confirmation": plan["confirmation_excerpt"] if plan else None}}
     try:
@@ -1836,24 +1862,13 @@ def parse_initial_reply(
     lossless_repairs.extend({"kind": kind} for kind in format_repairs)
     if is_p5:
         equivalents = (
-            (payload, "depends_on_ard", "depends_on_ard", {"true": True, "false": False}),
+            (payload, "depends_on_ard", "depends_on_ard", _ARD_BOOLEAN_STRINGS),
             (payload.get("condition_plan"), "check_interval_ms", "condition_plan.check_interval_ms", {"300000": 300_000}),
             (payload.get("condition_plan"), "require_outside_at_t0", "condition_plan.require_outside_at_t0", {"true": True}),
         )
         for owner, key, field, accepted in equivalents:
-            before = owner.get(key) if isinstance(owner, dict) else None
-            if type(before) is str and before in accepted:
-                after = accepted[before]
-                owner[key] = after
-                lossless_repairs.append({
-                    "kind": "exact_json_scalar_representation",
-                    "field": field,
-                    "protocol_version": "p5_initial_scalar_repairs@1",
-                    "original_value": before,
-                    "original_type": "str",
-                    "normalized_value": after,
-                    "normalized_type": type(after).__name__,
-                })
+            if repair := _repair_exact_json_scalar(owner, key, field, accepted):
+                lossless_repairs.append(repair)
     section_occurrences = dossier.extract_labeled_section_occurrences(public_text) if effective_strict else {}
 
     available_sides = _available_sides_from_contracts(eff_contracts)

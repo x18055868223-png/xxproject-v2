@@ -1515,12 +1515,16 @@ def test_financial_verdict_deal_to_coordinator(tmp_path, monkeypatch, action, si
     d = dossier.Dossiers(root, clock=lambda: clk[0], require_reply_provenance=True)
     payload = {"action": action}
     if side:
-        payload.update(action=" Accept ", side=side.title(), depends_on_ard=False,
+        uses_ard = side == "call"
+        payload.update(action=" Accept ", side=side.title(), depends_on_ard="true" if uses_ard else "false",
                        comparison="所选侧到短腿前留有可观测余量。",
                        condition_plan={"historical_facts": "冻结窗口内回到中轴。",
                                        "accepted_conditions": "承担短暂背离；同源流持续扩大且余量耗尽时复核。",
                                        "invalidation": rule, "confirmation_excerpt": "每小时检查。"})
         payload[side + "_counter"] = "余量已经收窄。"
+        if uses_ard:
+            payload["condition_plan"].update(ard_responsibility_meaning="Pin 迁移与短腿间余量有关。",
+                                             ard_review_on="本期 Pin 向短腿迁移时复核。")
     text = "审计附注。\n<ANNOTATION_JSON>" + json.dumps(payload, ensure_ascii=False) + "</ANNOTATION_JSON>"
     with serving(wb) as url, p5_e2e._sse_mock_server(
         lambda *_: {"status": 200, "text": text, "finish_reason": "stop"}
@@ -1547,6 +1551,33 @@ def test_financial_verdict_deal_to_coordinator(tmp_path, monkeypatch, action, si
         return
     episode = d.path(expiry) / "episodes" / result["link"]["origin"]["dossier_episode_id"]
     frozen = dossier.read(episode / "condition.json")
+    attempt_dir = hand / "responses" / saved["attempt_id"]
+    assert (attempt_dir / "response.full.raw").read_bytes() == raw
+    request = dossier.read(attempt_dir / "request.json")
+    native_text = json.dumps(dict(payload, depends_on_ard=uses_ard), ensure_ascii=False)
+    native = review.parse_initial_reply({"text": native_text}, request)
+    proof, lock_request = tracking.request_proof(hand)
+    assert native["decision"] == saved["judgment"]
+    assert native["condition_plan"] == lock_request["condition"]
+    assert native["lossless_repairs"] == []
+    assert attempt["contract_validation"]["lossless_repairs"] == [{
+        "kind": "exact_json_scalar_representation", "field": "depends_on_ard",
+        "protocol_version": "p5_initial_scalar_repairs@1",
+        "original_value": payload["depends_on_ard"], "original_type": "str",
+        "normalized_value": uses_ard, "normalized_type": "bool",
+    }]
+    native_proof = dict(proof, raw=native_text)
+    snapshot = {"market": {"reference_price_usd": frozen["entry_index_usd"]}}
+    native_frozen = tracking.condition_at_t0(native_proof, native["condition_plan"], snapshot, frozen["entry_at_ms"])
+    assert dossier.encode(native_frozen) == dossier.encode(frozen)
+    assert ("ard_basis" in frozen) is uses_ard
+    manual = d.respond(hand, "manual-verdict", "RECEIVED", raw + b"\n\n", saved["judgment"],
+                       requested=attempt["requested_at_ms"], decided=attempt["decided_at_ms"],
+                       model=attempt["model"], prompt_version=attempt["prompt_version"],
+                       condition_plan=native["condition_plan"])
+    assert manual["status"] == "VALID"
+    assert manual["contract_validation"]["lossless_repairs"] == attempt["contract_validation"]["lossless_repairs"]
+    assert d.select(hand) == saved
     assert frozen["confirmation_excerpt"] == dossier.condition.canonical_confirmation_text(frozen["contract"], rule)
     assert frozen["accepted_conditions"] == payload["condition_plan"]["accepted_conditions"]
     assert frozen["require_outside_at_t0"] is True and frozen["check_clock"]["interval_ms"] == 300_000
@@ -1588,13 +1619,17 @@ def test_structured_verdict_fails_closed_on_financial_conflicts(monkeypatch):
     financial = dict(annotation, action="Accept", side=selected)
     normalized = parse(json.dumps(financial))
     assert normalized[selected + "_counter"] == historical["decision"][selected + "_counter"]
+    missing_ard = {k: v for k, v in financial.items() if k != "depends_on_ard"}
+    for invalid in (missing_ard, *(dict(financial, depends_on_ard=v) for v in (None, 0, 1, "yes", "TRUE", [], {}))):
+        with pytest.raises(review.ContractValidationError, match="Accept requires depends_on_ard"):
+            parse(json.dumps(invalid))
     for missing in ("accepted_conditions", "historical_facts", "invalidation"):
         plan = dict(financial["condition_plan"])
         del plan[missing]
         with pytest.raises(review.ContractValidationError):
             parse(json.dumps(dict(financial, condition_plan=plan)))
     with pytest.raises(review.ContractValidationError):
-        parse(json.dumps(dict(financial, depends_on_ard=True, condition_plan={
+        parse(json.dumps(dict(financial, depends_on_ard="true", condition_plan={
             k: v for k, v in financial["condition_plan"].items() if not k.startswith("ard_")
         })))
     with pytest.raises(review.ContractValidationError):
