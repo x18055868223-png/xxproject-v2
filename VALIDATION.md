@@ -20,7 +20,7 @@ On December 5 the acceptance criterion was revised to local financial uniqueness
 
 The independent loopback suite exercises the formal request builder, actual HTTP streaming client, Dossier, Workbench HTTP and simulated Coordinator. Both candidate sides reached TP_MANAGED with two 0.1 BTC simulated fills. The suite covers equivalent duplicates, conflicting terms, missing or mismatched stream items, malformed input, provider-confirmed truncation, HTTP 429/503 cooldown, ambiguous EOF and local timeout. Injected crashes before bundle publication and before decision projection recovered from the archived reply without a second POST. Disabling the parser after the freeze preserved execution. These tests cover transport and execution behavior under controlled faults. They do not measure model cognition.
 
-The isolated migration exercise installed Plan 7, upgraded to Plan 8 and rolled back to Plan 7 under a disposable prefix. It verified byte preservation of 15 selected state files and blocked operations with outstanding responsibilities. This rehearsal used a loopback control endpoint. Linux systemd, host ACLs, the real-model comparison and the prospective unseen sample are separate evidence.
+The qualifying evidence below distinguishes controlled fault injection, real model responses, simulated fills, Linux package rehearsal and read-only production observations.
 
 ### Real DeepSeek comparison on two archived boards
 
@@ -28,7 +28,40 @@ The December 3 and 4 boards used identical frozen evidence across arms, one offi
 
 The follow-up kept the same financial rules and gave the tool schema the full existing semantics of each M1 choice and the relationship between C and M1. Two new V2.1 replies on those same boards chose `entry_not_returned` and reached simulated `TP_MANAGED`. The earlier temporary-crossing conflict did not recur. Independent review still flagged a reversed description of short-leg clearance and an overly narrow description of P5 exit authority on December 3, and an imprecise distance attribution and weak ARD dependence justification on December 4. The execution records retain the actual M1 and P5 rules. These repeated boards provide local comparison evidence and are excluded from prospective acceptance. The comparison archive SHA-256 is `3055bcf6621a4077e7010a553e62247aca3f876e99f4cc4ebd30078f4127f33e`. The follow-up archive SHA-256 is `d8b4eecd9dbd05793ea999292c1187ce17a49d5c139811f691d1ce085274edf8`. A production projection check for the comparison found zero matches across 2,590 dossier and candidate files and four production application views.
 
-The POSIX ownership and ACL test passed on Linux in a separate mount and network namespace. It exercises the production unit-file installer with the `systemctl` call stubbed. The remaining release evidence includes a frozen candidate run on prospective unseen boards and the final release-qualification review.
+The POSIX ownership and ACL test passed on Linux in a separate mount and network namespace. It exercises the production unit-file installer with the `systemctl` call stubbed.
+
+### Prospective verification of the frozen candidate
+
+Commit `0a395cd8c012eadc3f0d3de7198dd3e4c9024e15` was frozen before opening the three boards. The package SHA-256 was `90f9b4bdb720591b9761471daf6382d392af4181f0c268219ecbaf83250f225b`. The packaged request builder emitted the exact two request bodies used in the real-model follow-up. The December 5 incident board was excluded from prospective selection.
+
+| Board expiry UTC | Provider elapsed | Decision | Mechanical rule | Simulated outcome |
+| --- | ---: | --- | --- | --- |
+| 2026-11-28 08:00 | 147.847 s | Accept Call | `entry_not_returned` | Two 0.1 BTC legs, `TP_MANAGED` |
+| 2026-11-25 08:00 | 97.447 s | Accept Put | `new_entry` | Two 0.1 BTC legs, `TP_MANAGED` |
+| 2026-11-18 08:00 | 219.028 s | Accept Put | `new_entry` | Two 0.1 BTC legs, `TP_MANAGED` |
+
+The first two inputs are the original frozen P0 packets. The November 18 P0 packet was generated using the formal board builder, original archived market facts with an identical source digest, and the original scheduled hand identity and clock. The three POSTs reached the official DeepSeek endpoint. All three produced one completed function item and one sealed decision. Redispatch with the reducers unavailable reused the freeze. Model Reject and Unknown are covered by independent controlled tests. The natural sample produced no Reject or Unknown. The recorded provider times include reasoning and delivery. At simulated Coordinator admission the decisions were 0.754, 0.852 and 0.763 seconds old, respectively. The arm ran under a 600-second provider timeout and an 810-second application budget, consistent with the packaged deal service's 900-second systemd timeout. The account returned token usage and did not return a billed amount.
+
+The worker ran without trading credentials and with only loopback network interfaces. A separate restricted relay forwarded only the three approved model requests. Zero isolated fingerprints appeared across 2,652 production files and four production application views. The production version pointers, service identities and PIDs, configuration permissions, historical records, execution guard and ledger were preserved. The evidence archive SHA-256 is `34d3209ccbbc01c173576209b0c8a63fbeeff8621e432a8078baa63a2fa3e67d`.
+
+Independent review found no material regression in safety or underwriting cognition within the registered sample. Both `new_entry` decisions confined ordinary tolerance to the strict outside region. The `entry_not_returned` decision preserved the fixed checkpoint and strict return semantics. All three supported their ARD independence with the offered candidate's path. The reviewer recorded residual weaknesses in the chronology of a November 28 market observation and in November 18 wording about unobserved intervals and available exits. The latter omitted an explicit reference to independently authorized P5 REVOKE. Existing P5 authority remains independent of initial C wording. The sample does not estimate future participation, long-run response quality, or live hold-review behavior.
+
+### Frozen-package Linux migration rehearsal
+
+Using the official V2.0.5 package and the frozen V2.1 package, the standard deployer installed Plan 7, upgraded to Plan 8 and restored Plan 7 under a disposable Linux root. Fifteen state files remained byte-identical. A conflicting Plan ID, missing inventory fields and each of four outstanding exposure or responsibility conditions blocked upgrade. A pending command blocked rollback. This rehearsal used a loopback health endpoint and did not activate production systemd.
+
+The frozen Plan 8 compatibility check also passed against the actual production dossier root in read-only mode. On December 5 production `current` still pointed to `xxproject-server-8afb0986aa38-4c1ec33a0b2c` and `previous` to `xxproject-server-2fd7cadedca2-cb8feb14de91`.
+
+### Qualification record
+
+| Gate | Evidence on the frozen runtime |
+| --- | --- |
+| G1 and G2 | The new deal path accepts the named function only. Independent tests catch duplicate keys, candidate injection, conflicting responsibility, mixed event identities and contradictory terminal arguments. Equivalent instructions yield one stable result. |
+| G3 and G4 | Put and Call reach both simulated fills. Reject, Unknown, missing authority and conflicting responsibility yield no entry. A changed frozen T0 condition fails even when its own file digest is recomputed. |
+| G5 | Independent comparison and three prospective calls support qualification for the tested scope. A Prompt revision through the normal request builder changes the recorded Prompt without disturbing the financial interface. |
+| G6 | Plan 8 has one model delivery protocol and one Dossier admission owner. The former reply normalizer remains available for historical formats. Downstream delivery works with old and new reducers unavailable. |
+| G7 | Confirmed 429, 503 and token-limit recovery is bounded. Local timeout and ambiguous delivery do not resend. Interrupted freeze and projection recover idempotently. The three prospective calls completed without observed application timeouts, duplicate HTTP posts or frozen-decision drift. |
+| G8 | Isolated Linux upgrade, rollback and ACL tests and read-only production checks passed within their stated scope. No test-origin writes or projections were observed in production. |
 
 ### December 5 delayed lock
 
