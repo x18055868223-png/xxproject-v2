@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
 try:
+    from . import astra_decision_seal_v1 as seal
     from . import astra_evidence_qual_v1 as evidence_qual
     from . import astra_exec_contracts_v1 as exec_contracts
     from . import astra_locked_candidate_compare_v1 as locked_compare
@@ -25,6 +26,7 @@ try:
     from . import astra_underwriting_v20 as underwriting
     from . import signal_llm_review
 except ImportError:
+    import astra_decision_seal_v1 as seal
     import astra_evidence_qual_v1 as evidence_qual
     import astra_exec_contracts_v1 as exec_contracts
     import astra_locked_candidate_compare_v1 as locked_compare
@@ -51,6 +53,13 @@ SHADOW_EXIT_SCHEMA = 'shadow_exit_snapshot@1'
 VALUATION_TIERS = ('EXECUTABLE_TWO_LEG_QUOTE', 'INDICATIVE_MARK_ONLY', 'UNPRICED')
 INDICATIVE_MARK_MAX_AGE_MS = 30_000
 PRE_REVOKE_REF_MAX_AGE_MS = 10 * 60_000
+RETIRED_V22_COMMANDS = frozenset({'auto-deal', 'prewarm', 'check-open', 'sync-open'})
+_LEGACY_V21_EXECUTION_ALLOWED = False
+
+
+def _require_legacy_v21_allowed(entrypoint):
+    if not _LEGACY_V21_EXECUTION_ALLOWED:
+        raise Blocked(f'v22_legacy_path_retired:{entrypoint}')
 
 
 class Blocked(ValueError):
@@ -120,7 +129,7 @@ def _selected_bundle(hand):
     attempts = [load(p) for p in original.parent.glob('*/attempt.json') if not p.parent.name.startswith('.')]
     first = min((x for x in attempts if x['status'] == 'VALID'), key=lambda x: x['ordinal'], default=None)
     raw = bounded(original / 'response.raw')
-    if (not first or first['hand_id'] != hand.name or first['raw_sha256'] != dossier.sha(raw)
+    if (not first or first['hand_id'] != hand.name or not seal.sha_matches(raw, first['raw_sha256'])
             or saved != dossier.decision_projection(first)):
         raise Blocked('reply_identity_mismatch')
     try:
@@ -138,8 +147,8 @@ def evidence(hand):
     bundle = hand / 'evidence'
     identity = load(bundle / 'identity.json')
     raw, source_bytes = bounded(bundle / 'input.md'), bounded(bundle / 'source.json')
-    if (identity['research'] != dossier.RESEARCH or identity['input_sha256'] != dossier.sha(raw)
-            or identity['source_sha256'] != dossier.sha(source_bytes)):
+    if (identity.get('research') not in (None, dossier.RESEARCH) or not seal.sha_matches(raw, identity['input_sha256'])
+            or not seal.sha_matches(source_bytes, identity['source_sha256'])):
         raise Blocked('hand_identity_mismatch')
     return identity, raw, json.loads(source_bytes)
 
@@ -178,8 +187,9 @@ def accepted(hand):
         raise Blocked('non_forward_hand')
     meta, _, source = evidence(hand)
     model = attempt['model']
-    frozen, requested, decided, recorded = (meta['hand_frozen_at_ms'], attempt['requested_at_ms'],
-                                             attempt['decided_at_ms'], attempt['recorded_at_ms'])
+    frozen, decided, recorded = (meta['hand_frozen_at_ms'], attempt['decided_at_ms'], attempt['recorded_at_ms'])
+    raw_req = attempt.get('requested_at_ms')
+    requested = raw_req if isinstance(raw_req, int) and not isinstance(raw_req, bool) else decided
     deadline = dossier.Dossiers.reply_deadline(expected, meta)
     if (not dossier.model_identity(model)
             or any(type(t) is not int for t in (frozen, requested, decided, recorded, deadline))
@@ -223,7 +233,7 @@ def accepted(hand):
     plan_pv = plan_cfg.get('prompt_version')
     if attempt['parser'] == dossier.VERDICT_SEAL:
         # The selected bundle already verified the original exact request and immutable evidence.
-        pv = attempt['prompt_version']
+        pv = attempt.get('prompt_version')
     elif verdict_interface is not None:
         try:
             req_saved = dossier.saved_financial_request(hand, attempt, contracts_map, verdict_interface)
@@ -1985,6 +1995,7 @@ def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive
 
 def check_open(d, archive_root, *, exec_status_path=None):
     """Publish native checks from frozen dossiers without exporting UI data or running reviews."""
+    _require_legacy_v21_allowed('check_open')
     at = d.clock()
     mode = exec_contracts.resolve_runtime_exec_mode(exec_status_path=exec_status_path, now_ms=at) or ''
     # A missing coordinator snapshot cannot make an old shadow marker authoritative for a real hand.
@@ -5981,6 +5992,7 @@ def _recover_condition_plan(hand, decision):
 
 def auto_deal(d, plan, archive_root, service, *, llm_config=None, clock=dossier.now_ms):
     """Run scheduled initial deal -> AI decision -> shadow tracking link when Accept."""
+    _require_legacy_v21_allowed('auto_deal')
     with ExitStack() as lease:
         try:
             lease.enter_context(dossier.writer(d.root / '.auto-deal'))
@@ -6515,6 +6527,9 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                     with _short_writer(d):
                         state = 'POLICY_BLOCKED' if isinstance(exc, dossier.player.HandNotDealt) else 'DATA_BLOCKED'
                         _call_with_supported_kwargs(d.note, hand, state, str(exc), diagnostics=diag)
+            if not _LEGACY_V21_EXECUTION_ALLOWED:
+                results.append(dict(hand_id=hand.name, status='PREPARED_ONLY_LEGACY_DEAL_RETIRED'))
+                continue
             deal_res = _deal_hand(
                 d, hand, service, eff_cfg,
                 prompt_version=prompt_version, input_profile=input_profile,
@@ -6850,319 +6865,330 @@ def _deal_hand(
     llm_input = None
     retry_parse_failed = False
     retry_provider_overload = False
-    with _short_writer(d):
-        _reconcile_unfinished_initial_calls(d, hand)
-        if not (hand / 'decision.json').is_file():
-            d.select(hand)
-        now = d.clock()
-        if (hand / 'decision.json').is_file():
-            decision = load(hand / 'decision.json')
-            action = decision['judgment']['action']
-            blocked_link = None
-            if action == 'Accept' and now < exp['expiry_ms'] and not (hand / 'tracking' / 'link.json').is_file() and not _link_blocked(hand / 'tracking'):
-                req = optional(hand / 'tracking' / 'request.json')
-                c_plan = (req.get('condition') if isinstance(req, dict) else None) or _recover_condition_plan(hand, decision)
-                if c_plan:
-                    link_todo = c_plan
+    pending_link_c_plan = None
+    inline_retry_call = False
+    with seal.hand_exclusive_lock(hand, timeout_s=60.0):
+        with _short_writer(d):
+            _reconcile_unfinished_initial_calls(d, hand)
+            if not (hand / 'decision.json').is_file():
+                d.select(hand)
+            now = d.clock()
+            if (hand / 'decision.json').is_file():
+                decision = load(hand / 'decision.json')
+                action = decision['judgment']['action']
+                blocked_link = None
+                if (
+                    _LEGACY_V21_EXECUTION_ALLOWED
+                    and action == 'Accept'
+                    and now < exp['expiry_ms']
+                    and not (hand / 'tracking' / 'link.json').is_file()
+                    and not _link_blocked(hand / 'tracking')
+                ):
+                    req = optional(hand / 'tracking' / 'request.json')
+                    c_plan = (req.get('condition') if isinstance(req, dict) else None) or _recover_condition_plan(hand, decision)
+                    if c_plan:
+                        link_todo = c_plan
+                    else:
+                        blocked_link = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
+                if link_todo is None:
+                    result = dict(hand_id=hand.name, status='ALREADY_DECIDED', decision=action, link=blocked_link)
+            elif not (hand / 'evidence' / 'input.md').is_file():
+                issuance_notes = sorted(
+                    (load(p) for p in (hand / 'issuance').glob('*.json')),
+                    key=lambda n: (int(n.get('recorded_at_ms') or 0), str(n.get('state') or '')),
+                )
+                if issuance_notes:
+                    last_note = issuance_notes[-1]
+                    plan_cfg_n = exp.get('plan') if isinstance(exp.get('plan'), dict) else None
+                    sched_ms = exp.get('scheduled_at_ms')
+                    grace_ms = plan_cfg_n.get('deal_grace_ms') if isinstance(plan_cfg_n, dict) else None
+                    win_closed = bool(
+                        last_note.get('window_closed_at_ms')
+                        or (type(sched_ms) is int and type(grace_ms) is int and now >= sched_ms + grace_ms)
+                    )
+                    result = dict(
+                        hand_id=hand.name,
+                        status='NO_EVIDENCE',
+                        block_state=last_note.get('state'),
+                        reason=last_note.get('reason'),
+                        attempts=last_note.get('attempt_count', 1),
+                        window_closed=win_closed,
+                    )
                 else:
-                    blocked_link = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
-            if link_todo is None:
-                result = dict(hand_id=hand.name, status='ALREADY_DECIDED', decision=action, link=blocked_link)
-        elif not (hand / 'evidence' / 'input.md').is_file():
-            issuance_notes = sorted(
-                (load(p) for p in (hand / 'issuance').glob('*.json')),
-                key=lambda n: (int(n.get('recorded_at_ms') or 0), str(n.get('state') or '')),
-            )
-            if issuance_notes:
-                last_note = issuance_notes[-1]
-                plan_cfg_n = exp.get('plan') if isinstance(exp.get('plan'), dict) else None
-                sched_ms = exp.get('scheduled_at_ms')
-                grace_ms = plan_cfg_n.get('deal_grace_ms') if isinstance(plan_cfg_n, dict) else None
-                win_closed = bool(
-                    last_note.get('window_closed_at_ms')
-                    or (type(sched_ms) is int and type(grace_ms) is int and now >= sched_ms + grace_ms)
-                )
-                result = dict(
-                    hand_id=hand.name,
-                    status='NO_EVIDENCE',
-                    block_state=last_note.get('state'),
-                    reason=last_note.get('reason'),
-                    attempts=last_note.get('attempt_count', 1),
-                    window_closed=win_closed,
-                )
+                    result = dict(hand_id=hand.name, status='NO_EVIDENCE')
             else:
-                result = dict(hand_id=hand.name, status='NO_EVIDENCE')
+                meta = d.verify_evidence(hand)
+                deadline = dossier.Dossiers.reply_deadline(exp, meta)
+                existing_auto = _auto_attempts(hand)
+                notes = [load(p) for p in (hand / 'issuance').glob('*.json')]
+                bjt_today = (now + 8 * 3_600_000) // dossier.DAY
+                max_initial_attempts = _max_initial_attempts(cfg)
+                last_auto = existing_auto[-1] if existing_auto else None
+                last_cfg = (last_auto.get('configuration') if isinstance(last_auto, dict) and isinstance(last_auto.get('configuration'), dict) else {})
+                elig = _initial_dispatch_eligibility(
+                    hand,
+                    existing_auto,
+                    now_ms=now,
+                    deadline_ms=deadline,
+                    max_attempts=max_initial_attempts,
+                    recover_only=recover_only,
+                )
+                retry_parse_failed = elig['retry_parse_failed']
+                retry_provider_overload = elig['retry_provider_overload']
+                can_retry_initial = elig['can_retry']
+                reply_window_open = elig['reply_window_open']
+                budget_exhausted_today = any(
+                    n.get('state') == 'DAILY_BUDGET_EXHAUSTED'
+                    and ((n.get('recorded_at_ms') or 0) + 8 * 3_600_000) // dossier.DAY == bjt_today
+                    for n in notes
+                )
+                rem_service_s = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
+                if deadline is not None and now >= deadline:
+                    result = dict(hand_id=hand.name, status='REPLY_WINDOW_CLOSED')
+                elif existing_auto and not can_retry_initial:
+                    result = dict(hand_id=hand.name, status='AUTO_ATTEMPTED', last_status=existing_auto[-1].get('status'))
+                elif budget_exhausted_today:
+                    result = dict(hand_id=hand.name, status='DAILY_BUDGET_EXHAUSTED')
+                elif recover_only:
+                    return dict(hand_id=hand.name, status='NOT_DISPATCHED')
+                elif not reply_window_open:
+                    result = dict(hand_id=hand.name, status='REPLY_WINDOW_CLOSED')
+                elif not cfg.get('api_key') and cfg.get('transport') is None:
+                    d.note(hand, 'LLM_NOT_CONFIGURED', 'missing_api_key')
+                    result = dict(hand_id=hand.name, status='LLM_NOT_CONFIGURED')
+                elif not recover_only and not _LEGACY_V21_EXECUTION_ALLOWED:
+                    result = dict(hand_id=hand.name, status='LEGACY_DEAL_RETIRED_IN_V22')
+                elif rem_service_s is not None and rem_service_s <= min_service_s:
+                    d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
+                    result = dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
+                else:
+                    _, input_bytes, source = evidence(hand)
+                    contracts_pair = [contract_fields(dossier.player.bind(case, card, card['side']))
+                                      for case, card in zip(source['cases'], source['cards'])]
+                    llm_input = (meta, input_bytes, contracts_pair)
+        if link_todo is not None:
+            pass
+        elif llm_input is None:
+            with _short_writer(d):
+                _safe_summary(d, exp['expiry_ms'])
+            return result
         else:
-            meta = d.verify_evidence(hand)
-            deadline = dossier.Dossiers.reply_deadline(exp, meta)
-            existing_auto = _auto_attempts(hand)
-            notes = [load(p) for p in (hand / 'issuance').glob('*.json')]
-            bjt_today = (now + 8 * 3_600_000) // dossier.DAY
-            max_initial_attempts = _max_initial_attempts(cfg)
-            last_auto = existing_auto[-1] if existing_auto else None
-            last_cfg = (last_auto.get('configuration') if isinstance(last_auto, dict) and isinstance(last_auto.get('configuration'), dict) else {})
-            elig = _initial_dispatch_eligibility(
-                hand,
-                existing_auto,
-                now_ms=now,
-                deadline_ms=deadline,
-                max_attempts=max_initial_attempts,
-                recover_only=recover_only,
-            )
-            retry_parse_failed = elig['retry_parse_failed']
-            retry_provider_overload = elig['retry_provider_overload']
-            can_retry_initial = elig['can_retry']
-            reply_window_open = elig['reply_window_open']
-            budget_exhausted_today = any(
-                n.get('state') == 'DAILY_BUDGET_EXHAUSTED'
-                and ((n.get('recorded_at_ms') or 0) + 8 * 3_600_000) // dossier.DAY == bjt_today
-                for n in notes
-            )
+            meta, input_bytes, contracts_pair = llm_input
+            req_ms = d.clock()
+            if not _initial_reply_window_open(req_ms, deadline, typed):
+                return dict(
+                    hand_id=hand.name,
+                    status='AUTO_ATTEMPTED' if existing_auto else 'REPLY_WINDOW_CLOSED',
+                    **({'last_status': existing_auto[-1].get('status')} if existing_auto else {}),
+                )
             rem_service_s = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
-            if deadline is not None and now >= deadline:
-                result = dict(hand_id=hand.name, status='REPLY_WINDOW_CLOSED')
-            elif existing_auto and not can_retry_initial:
-                result = dict(hand_id=hand.name, status='AUTO_ATTEMPTED', last_status=existing_auto[-1].get('status'))
-            elif budget_exhausted_today:
-                result = dict(hand_id=hand.name, status='DAILY_BUDGET_EXHAUSTED')
-            elif recover_only:
-                return dict(hand_id=hand.name, status='NOT_DISPATCHED')
-            elif not reply_window_open:
-                result = dict(hand_id=hand.name, status='REPLY_WINDOW_CLOSED')
-            elif not cfg.get('api_key') and cfg.get('transport') is None:
-                d.note(hand, 'LLM_NOT_CONFIGURED', 'missing_api_key')
-                result = dict(hand_id=hand.name, status='LLM_NOT_CONFIGURED')
-            elif rem_service_s is not None and rem_service_s <= min_service_s:
-                d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
-                result = dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
+            if rem_service_s is not None and rem_service_s <= min_service_s:
+                with _short_writer(d):
+                    d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
+                    _safe_summary(d, exp['expiry_ms'])
+                return dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
+            p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
+            legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
+            retry_request = None
+            if typed and existing_auto:
+                first_attempt = dossier.key(existing_auto[0]['attempt_id'])
+                retry_request = load(hand / 'api_calls' / first_attempt / 'request.json')
+                # Keep recovery on the originally authorized provider route.
+                endpoint = review.instruction.responses_endpoint(review._normalize_endpoint(cfg.get('endpoint')))
+                if retry_request['endpoint'] != endpoint:
+                    return dict(hand_id=hand.name, status='AUTO_ATTEMPTED', error='initial_retry_provider_changed')
+            eff_prompt_version = prompt_version or plan_cfg.get('prompt_version')
+            if verdict_interface is None and eff_prompt_version is None:
+                eff_prompt_version = review.INITIAL_SYSTEM_PROMPT_VERSION
+            eff_input_profile = input_profile or meta.get('input_profile') or plan_cfg.get('input_profile') or (
+                p0_profile if review.uses_p5_contract(eff_prompt_version) else legacy_profile
+            )
+            req_input_profile = eff_input_profile if eff_input_profile != legacy_profile else None
+            fb_target = None if typed else _standby_model_target(cfg)
+            already_used_fallback = any((a.get('configuration') or {}).get('is_fallback') is True for a in existing_auto)
+            use_fallback = bool(
+                (retry_parse_failed or retry_provider_overload)
+                and fb_target is not None
+                and not already_used_fallback
+            )
+            if use_fallback:
+                active_model = fb_target['model']
+                active_endpoint = fb_target['endpoint']
+                active_key = fb_target['api_key']
+                active_effort = fb_target['reasoning_effort']
+                active_transport = fb_target['transport']
+                call_timeout_s = float(fb_target['timeout_s'])
+                budget_role = 'astra_player_initial_fallback'
+                fallback_context = {
+                    'is_fallback': True,
+                    'fallback_from_model': (last_auto or {}).get('model') or cfg.get('model'),
+                    'fallback_from_attempt_id': (last_auto or {}).get('attempt_id'),
+                    'fallback_reason': (f"HTTP_{last_cfg.get('http_status')}" if retry_provider_overload
+                                        else (last_auto or {}).get('error_code') or 'PARSE_FAILED'),
+                }
             else:
-                _, input_bytes, source = evidence(hand)
-                contracts_pair = [contract_fields(dossier.player.bind(case, card, card['side']))
-                                  for case, card in zip(source['cases'], source['cards'])]
-                llm_input = (meta, input_bytes, contracts_pair)
+                active_model = retry_request['model'] if retry_request else cfg['model']
+                active_endpoint = retry_request['endpoint'] if retry_request else cfg.get('endpoint')
+                active_key = cfg.get('api_key')
+                active_effort = retry_request['parameters']['reasoning_effort'] if retry_request else cfg.get('reasoning_effort')
+                active_transport = cfg.get('transport')
+                call_timeout_s = float(cfg.get('initial_timeout_s') or cfg.get('timeout_s', 300))
+                is_heavy_model = ('pro' in str(active_model or '').lower() or 'reasoner' in str(active_model or '').lower())
+                if not cfg.get('timeout_explicit') and is_heavy_model:
+                    call_timeout_s = max(call_timeout_s, 600.0)
+                budget_role = 'astra_player_initial'
+                fallback_context = None
+            call_timeout_s = min(call_timeout_s, 720.0)
+            if rem_service_s is not None:
+                call_timeout_s = min(call_timeout_s, rem_service_s if typed else rem_service_s - 20.0)
+            if deadline is not None:
+                remaining_reply_s = (deadline - req_ms) / 1000.0
+                call_timeout_s = min(call_timeout_s, remaining_reply_s if typed else remaining_reply_s - 15.0)
+            eff_stream = retry_request['parameters']['stream'] if retry_request else _stream_enabled(cfg)
+            attempt_id = dossier.identity('auto', hand.name, req_ms, active_model, len(existing_auto))
+            request_metadata = None
+            if verdict_interface is not None:
+                contracts_pair = dossier.hand_contract_pair(hand)
+                request_metadata = dict(initial_context=dict(
+                    dossier_id=exp['dossier_id'], hand_id=hand.name, attempt_id=attempt_id,
+                ))
+            if retry_request is not None:
+                dossier.verify_financial_hand_request(hand, first_attempt, retry_request, contracts_pair, verdict_interface)
+                req_payload = review.reissue_financial_request(retry_request, attempt_id, req_ms)
+            else:
+                req_payload = review.build_initial_request_payload(
+                    input_bytes.decode('utf-8'),
+                    contract_pair=contracts_pair,
+                    model=active_model,
+                    prompt_version=eff_prompt_version,
+                    verdict_interface=verdict_interface,
+                    input_profile=req_input_profile,
+                    reasoning_effort=active_effort,
+                    stream=eff_stream,
+                    endpoint=review._normalize_endpoint(active_endpoint),
+                    packet_hash=meta['input_sha256'],
+                    requested_at_ms=req_ms,
+                    fidelity='EXACT',
+                    metadata=request_metadata,
+                )
+            if fallback_context is not None:
+                req_payload['fallback_context'] = dict(fallback_context)
+            call = hand / 'api_calls' / attempt_id
+            dispatch_files = {
+                'request.json': dossier.encode(review.sanitize_model_request(req_payload)),
+                'dispatch.json': dossier.encode(dict(
+                    started_at_ms=d.clock(),
+                    requested_at_ms=req_ms,
+                    model=active_model,
+                    timeout_s=call_timeout_s,
+                )),
+            }
+            if verdict_interface == review.instruction.INTERFACE:
+                body = review.instruction.request_body(req_payload)
+                dispatch_files['provider_request.json'] = review.instruction.canonical(body).encode('utf-8')
+            dossier.publish(call, dispatch_files)
+            attempt_start_mono = time.monotonic()
+            try:
+                ai_res = _call_with_supported_kwargs(
+                    review.decide_initial_hand,
+                    input_bytes.decode('utf-8'),
+                    contract_pair=contracts_pair,
+                    api_key=active_key or 'test-key',
+                    model=active_model,
+                    prompt_version=req_payload['prompt_version'],
+                    request_payload=req_payload,
+                    input_profile=req_input_profile,
+                    endpoint=active_endpoint,
+                    timeout_s=call_timeout_s,
+                    retries=0,  # The dossier decides whether another delivery attempt is eligible.
+                    reasoning_effort=active_effort,
+                    stream=eff_stream,
+                    budget=cfg.get('budget'),
+                    budget_role=budget_role,
+                    packet_hash=meta['input_sha256'],
+                    transport=active_transport,
+                    on_partial=lambda partial: _remember_partial(call, d, partial),
+                    on_response=lambda reply: _remember_reply(call, d, reply,
+                                                             received_at_ms=reply.get('received_at_ms') if typed else None),
+                    receipt_only=verdict_interface is not None,
+                    receipt_clock=d.clock if typed else None,
+                )
+            except signal_llm_review.DailyBudgetExceeded as exc:
+                with _short_writer(d):
+                    dossier.write(call / 'not_sent.json', dossier.encode(dict(reason='DAILY_BUDGET_EXHAUSTED')))
+                    d.note(hand, 'DAILY_BUDGET_EXHAUSTED', str(exc)[:180])
+                result = dict(hand_id=hand.name, status='DAILY_BUDGET_EXHAUSTED', error=str(exc))
+            except Exception as exc:
+                elapsed_s = time.monotonic() - attempt_start_mono
+                with _short_writer(d):
+                    att = _record_initial_reply(d, hand, call, req_payload, error=exc)
+                result = dict(hand_id=hand.name, status=att['status'], error=att.get('error'))
+                if att['status'] == 'VALID':
+                    result['decision'] = att['judgment']['action']
+                    with _short_writer(d):
+                        d.note(hand, 'POST_RESPONSE_ERROR', type(exc).__name__)
+                    if result['decision'] == 'Accept':
+                        pending_link_c_plan = _recover_condition_plan(hand, load(hand / 'decision.json'))
+                        if not pending_link_c_plan:
+                            with _short_writer(d):
+                                result['link'] = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
+                elif (
+                    not _inline_failover_used
+                    and len(existing_auto) == 0
+                    and max_initial_attempts >= 2
+                    and fb_target is not None
+                    and elapsed_s < 30.0
+                ):
+                    now_after = d.clock()
+                    fb_dec = _initial_retry_decision(
+                        hand,
+                        [att],
+                        now_ms=now_after,
+                        deadline_ms=deadline,
+                        max_attempts=max_initial_attempts,
+                        recover_only=False,
+                        ignore_retry_after=True,
+                    )
+                    ra_val = fb_dec['ra_ms'] / 1000.0
+                    fb_room_s = 65.0 + ra_val
+                    rem_svc_after = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
+                    if (
+                        fb_dec['retry_provider_overload']
+                        and ra_val <= 5.0
+                        and (rem_svc_after is None or rem_svc_after >= fb_room_s)
+                        and (deadline is None or (deadline - now_after) >= int(fb_room_s * 1000))
+                    ):
+                        if 0 < ra_val <= 5.0 and fb_target['transport'] is None:
+                            time.sleep(ra_val)
+                        if d.clock() >= fb_dec['last_rec_ms'] + fb_dec['ra_ms']:
+                            inline_retry_call = True
+            else:
+                with _short_writer(d):
+                    att = _record_initial_reply(d, hand, call, req_payload, result=ai_res)
+                    verdict = (att.get('judgment') or {}).get('action')
+                link_res = None
+                if att.get('status') == 'VALID' and verdict == 'Accept':
+                    legacy_plan = ai_res.get('condition_plan') if att['parser'] != dossier.VERDICT_SEAL else None
+                    pending_link_c_plan = legacy_plan or _recover_condition_plan(hand, load(hand / 'decision.json'))
+                    if not pending_link_c_plan:
+                        with _short_writer(d):
+                            link_res = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
+                result = dict(hand_id=hand.name, status=att.get('status'), decision=verdict,
+                              error=att.get('error'), link=link_res)
+    if inline_retry_call:
+        return _deal_hand(
+            d, hand, service, cfg,
+            recover_only=False,
+            prompt_version=prompt_version,
+            input_profile=input_profile,
+            service_deadline_mono=eff_service_deadline,
+            _inline_failover_used=True,
+        )
     if link_todo is not None:
         link_res = _link_deal_accept(d, hand, service, link_todo, eff_service_deadline)
         result = dict(hand_id=hand.name, status='ALREADY_DECIDED', decision='Accept', link=link_res)
-        with _short_writer(d):
-            _safe_summary(d, exp['expiry_ms'])
-        return result
-    if llm_input is None:
-        with _short_writer(d):
-            _safe_summary(d, exp['expiry_ms'])
-        return result
-    meta, input_bytes, contracts_pair = llm_input
-    req_ms = d.clock()
-    if not _initial_reply_window_open(req_ms, deadline, typed):
-        return dict(
-            hand_id=hand.name,
-            status='AUTO_ATTEMPTED' if existing_auto else 'REPLY_WINDOW_CLOSED',
-            **({'last_status': existing_auto[-1].get('status')} if existing_auto else {}),
-        )
-    rem_service_s = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
-    if rem_service_s is not None and rem_service_s <= min_service_s:
-        with _short_writer(d):
-            d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
-            _safe_summary(d, exp['expiry_ms'])
-        return dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
-    p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
-    legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
-    retry_request = None
-    if typed and existing_auto:
-        first_attempt = dossier.key(existing_auto[0]['attempt_id'])
-        retry_request = load(hand / 'api_calls' / first_attempt / 'request.json')
-        # Keep recovery on the originally authorized provider route.
-        endpoint = review.instruction.responses_endpoint(review._normalize_endpoint(cfg.get('endpoint')))
-        if retry_request['endpoint'] != endpoint:
-            return dict(hand_id=hand.name, status='AUTO_ATTEMPTED', error='initial_retry_provider_changed')
-    eff_prompt_version = prompt_version or plan_cfg.get('prompt_version')
-    if verdict_interface is None and eff_prompt_version is None:
-        eff_prompt_version = review.INITIAL_SYSTEM_PROMPT_VERSION
-    eff_input_profile = input_profile or meta.get('input_profile') or plan_cfg.get('input_profile') or (
-        p0_profile if review.uses_p5_contract(eff_prompt_version) else legacy_profile
-    )
-    req_input_profile = eff_input_profile if eff_input_profile != legacy_profile else None
-    fb_target = None if typed else _standby_model_target(cfg)
-    already_used_fallback = any((a.get('configuration') or {}).get('is_fallback') is True for a in existing_auto)
-    use_fallback = bool(
-        (retry_parse_failed or retry_provider_overload)
-        and fb_target is not None
-        and not already_used_fallback
-    )
-    if use_fallback:
-        active_model = fb_target['model']
-        active_endpoint = fb_target['endpoint']
-        active_key = fb_target['api_key']
-        active_effort = fb_target['reasoning_effort']
-        active_transport = fb_target['transport']
-        call_timeout_s = float(fb_target['timeout_s'])
-        budget_role = 'astra_player_initial_fallback'
-        fallback_context = {
-            'is_fallback': True,
-            'fallback_from_model': (last_auto or {}).get('model') or cfg.get('model'),
-            'fallback_from_attempt_id': (last_auto or {}).get('attempt_id'),
-            'fallback_reason': (f"HTTP_{last_cfg.get('http_status')}" if retry_provider_overload
-                                else (last_auto or {}).get('error_code') or 'PARSE_FAILED'),
-        }
-    else:
-        active_model = retry_request['model'] if retry_request else cfg['model']
-        active_endpoint = retry_request['endpoint'] if retry_request else cfg.get('endpoint')
-        active_key = cfg.get('api_key')
-        active_effort = retry_request['parameters']['reasoning_effort'] if retry_request else cfg.get('reasoning_effort')
-        active_transport = cfg.get('transport')
-        call_timeout_s = float(cfg.get('initial_timeout_s') or cfg.get('timeout_s', 300))
-        is_heavy_model = ('pro' in str(active_model or '').lower() or 'reasoner' in str(active_model or '').lower())
-        if not cfg.get('timeout_explicit') and is_heavy_model:
-            call_timeout_s = max(call_timeout_s, 600.0)
-        budget_role = 'astra_player_initial'
-        fallback_context = None
-    call_timeout_s = min(call_timeout_s, 720.0)
-    if rem_service_s is not None:
-        call_timeout_s = min(call_timeout_s, rem_service_s if typed else rem_service_s - 20.0)
-    if deadline is not None:
-        remaining_reply_s = (deadline - req_ms) / 1000.0
-        call_timeout_s = min(call_timeout_s, remaining_reply_s if typed else remaining_reply_s - 15.0)
-    eff_stream = retry_request['parameters']['stream'] if retry_request else _stream_enabled(cfg)
-    attempt_id = dossier.identity('auto', hand.name, req_ms, active_model, len(existing_auto))
-    request_metadata = None
-    if verdict_interface is not None:
-        contracts_pair = dossier.hand_contract_pair(hand)
-        request_metadata = dict(initial_context=dict(
-            dossier_id=exp['dossier_id'], hand_id=hand.name, attempt_id=attempt_id,
-        ))
-    if retry_request is not None:
-        dossier.verify_financial_hand_request(hand, first_attempt, retry_request, contracts_pair, verdict_interface)
-        req_payload = review.reissue_financial_request(retry_request, attempt_id, req_ms)
-    else:
-        req_payload = review.build_initial_request_payload(
-            input_bytes.decode('utf-8'),
-            contract_pair=contracts_pair,
-            model=active_model,
-            prompt_version=eff_prompt_version,
-            verdict_interface=verdict_interface,
-            input_profile=req_input_profile,
-            reasoning_effort=active_effort,
-            stream=eff_stream,
-            endpoint=review._normalize_endpoint(active_endpoint),
-            packet_hash=meta['input_sha256'],
-            requested_at_ms=req_ms,
-            fidelity='EXACT',
-            metadata=request_metadata,
-        )
-    if fallback_context is not None:
-        req_payload['fallback_context'] = dict(fallback_context)
-    call = hand / 'api_calls' / attempt_id
-    dispatch_files = {
-        'request.json': dossier.encode(review.sanitize_model_request(req_payload)),
-        'dispatch.json': dossier.encode(dict(
-            started_at_ms=d.clock(),
-            requested_at_ms=req_ms,
-            model=active_model,
-            timeout_s=call_timeout_s,
-        )),
-    }
-    if verdict_interface == review.instruction.INTERFACE:
-        body = review.instruction.request_body(req_payload)
-        dispatch_files['provider_request.json'] = review.instruction.canonical(body).encode('utf-8')
-    dossier.publish(call, dispatch_files)
-    attempt_start_mono = time.monotonic()
-    try:
-        ai_res = _call_with_supported_kwargs(
-            review.decide_initial_hand,
-            input_bytes.decode('utf-8'),
-            contract_pair=contracts_pair,
-            api_key=active_key or 'test-key',
-            model=active_model,
-            prompt_version=req_payload['prompt_version'],
-            request_payload=req_payload,
-            input_profile=req_input_profile,
-            endpoint=active_endpoint,
-            timeout_s=call_timeout_s,
-            retries=0,  # The dossier decides whether another delivery attempt is eligible.
-            reasoning_effort=active_effort,
-            stream=eff_stream,
-            budget=cfg.get('budget'),
-            budget_role=budget_role,
-            packet_hash=meta['input_sha256'],
-            transport=active_transport,
-            on_partial=lambda partial: _remember_partial(call, d, partial),
-            on_response=lambda reply: _remember_reply(call, d, reply,
-                                                     received_at_ms=reply.get('received_at_ms') if typed else None),
-            receipt_only=verdict_interface is not None,
-            receipt_clock=d.clock if typed else None,
-        )
-    except signal_llm_review.DailyBudgetExceeded as exc:
-        with _short_writer(d):
-            dossier.write(call / 'not_sent.json', dossier.encode(dict(reason='DAILY_BUDGET_EXHAUSTED')))
-            d.note(hand, 'DAILY_BUDGET_EXHAUSTED', str(exc)[:180])
-        result = dict(hand_id=hand.name, status='DAILY_BUDGET_EXHAUSTED', error=str(exc))
-    except Exception as exc:
-        elapsed_s = time.monotonic() - attempt_start_mono
-        with _short_writer(d):
-            att = _record_initial_reply(d, hand, call, req_payload, error=exc)
-        result = dict(hand_id=hand.name, status=att['status'], error=att.get('error'))
-        if att['status'] == 'VALID':
-            result['decision'] = att['judgment']['action']
-            with _short_writer(d):
-                d.note(hand, 'POST_RESPONSE_ERROR', type(exc).__name__)
-            if result['decision'] == 'Accept':
-                c_plan = _recover_condition_plan(hand, load(hand / 'decision.json'))
-                if c_plan:
-                    result['link'] = _link_deal_accept(d, hand, service, c_plan, eff_service_deadline)
-                else:
-                    with _short_writer(d):
-                        result['link'] = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
-        elif (
-            not _inline_failover_used
-            and len(existing_auto) == 0
-            and max_initial_attempts >= 2
-            and fb_target is not None
-            and elapsed_s < 30.0
-        ):
-            now_after = d.clock()
-            fb_dec = _initial_retry_decision(
-                hand,
-                [att],
-                now_ms=now_after,
-                deadline_ms=deadline,
-                max_attempts=max_initial_attempts,
-                recover_only=False,
-                ignore_retry_after=True,
-            )
-            ra_val = fb_dec['ra_ms'] / 1000.0
-            fb_room_s = 65.0 + ra_val
-            rem_svc_after = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
-            if (
-                fb_dec['retry_provider_overload']
-                and ra_val <= 5.0
-                and (rem_svc_after is None or rem_svc_after >= fb_room_s)
-                and (deadline is None or (deadline - now_after) >= int(fb_room_s * 1000))
-            ):
-                if 0 < ra_val <= 5.0 and fb_target['transport'] is None:
-                    time.sleep(ra_val)
-                if d.clock() >= fb_dec['last_rec_ms'] + fb_dec['ra_ms']:
-                    return _deal_hand(
-                        d, hand, service, cfg,
-                        recover_only=False,
-                        prompt_version=prompt_version,
-                        input_profile=input_profile,
-                        service_deadline_mono=eff_service_deadline,
-                        _inline_failover_used=True,
-                    )
-    else:
-        with _short_writer(d):
-            att = _record_initial_reply(d, hand, call, req_payload, result=ai_res)
-            verdict = (att.get('judgment') or {}).get('action')
-        link_res = None
-        if att.get('status') == 'VALID' and verdict == 'Accept':
-            legacy_plan = ai_res.get('condition_plan') if att['parser'] != dossier.VERDICT_SEAL else None
-            c_plan = legacy_plan or _recover_condition_plan(hand, load(hand / 'decision.json'))
-            if c_plan:
-                link_res = _link_deal_accept(d, hand, service, c_plan, eff_service_deadline)
-            else:
-                with _short_writer(d):
-                    link_res = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
-        result = dict(hand_id=hand.name, status=att.get('status'), decision=verdict,
-                            error=att.get('error'), link=link_res)
+    elif pending_link_c_plan is not None:
+        result['link'] = _link_deal_accept(d, hand, service, pending_link_c_plan, eff_service_deadline)
     with _short_writer(d):
         _safe_summary(d, exp['expiry_ms'])
     return result
@@ -7175,6 +7201,8 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
     Review sync can continue a typed delivery inside the original reply window.
     Both recovery modes reconcile archived receipts under the deal lock first.
     """
+    if allow_post_window_retry:
+        _require_legacy_v21_allowed('recover_initial_post')
     out = []
     eff_cfg = _llm_settings(llm_config) if allow_post_window_retry else {}
     eff_service_deadline = service_deadline_mono
@@ -9390,6 +9418,7 @@ def _archive_hour_case_counts(archive_root, hour_ms):
 
 
 def prewarm(plan, archive, service, *, root=None, clock=dossier.now_ms, public=dossier.public, dry_run=False):
+    _require_legacy_v21_allowed('prewarm')
     verdict_interface = plan.get('verdict_interface')
     prompt_version = plan.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
     if verdict_interface is not None:
@@ -9739,6 +9768,7 @@ def sync_open(
     live_budget_path=None,
 ):
     """Service open hands and current handoffs before historical maintenance."""
+    _require_legacy_v21_allowed('sync_open')
     eff_cfg = _llm_settings(llm_config) if run_review else None
     service_deadline_mono = None
     if run_review and isinstance(eff_cfg, dict):
@@ -10012,6 +10042,8 @@ def main(argv=None):
     reval.add_argument('--archive', type=Path, default=None)
     reval.add_argument('--min-dte-ms', type=int, default=1_800_000)
     args = parser.parse_args(argv)
+    if args.command in RETIRED_V22_COMMANDS and not _LEGACY_V21_EXECUTION_ALLOWED:
+        parser.exit(2, f'V22_LEGACY_PATH_RETIRED: {args.command} is retired in V2.2\n')
     if args.command == 'check-open':
         rows = check_open(dossier.Dossiers(args.root), args.archive, exec_status_path=args.exec_status_path)
         print(dossier.encode(rows).decode('utf-8'), end='')

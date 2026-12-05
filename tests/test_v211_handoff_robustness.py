@@ -12,6 +12,14 @@ from tools import astra_player_dossier_v1 as dossier
 from tools import astra_player_tracking_v13 as tracking
 
 
+@pytest.fixture(autouse=True)
+def _allow_legacy_v21_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import astra_workbench_v20 as wb_mod
+
+    monkeypatch.setattr(tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+
+
 def _assert_sim_fill(d, hand, spot, now, tmp_path):
     link = dossier.read(hand / "tracking/link.json")
     condition = dossier.read(hand.parent.parent / "episodes" / link["origin"]["dossier_episode_id"] / "condition.json")

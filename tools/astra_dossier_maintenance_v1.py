@@ -12,6 +12,11 @@ from pathlib import Path
 import time
 from typing import Any, Mapping
 
+try:
+    from . import astra_decision_seal_v1 as seal
+except ImportError:
+    import astra_decision_seal_v1 as seal
+
 
 def archive_hand_admission_rejects(
     dossier_root: Path,
@@ -39,22 +44,26 @@ def archive_hand_admission_rejects(
         if not hand_dir.is_dir():
             continue
         target = hand_dir / "tracking" / "admission_reject.json"
-        if target.is_file():
-            try:
-                cur = json.loads(target.read_bytes().decode("utf-8"))
-                if isinstance(cur, Mapping) and cur.get("kind") == "TERMINAL":
-                    continue
-            except (OSError, ValueError):
-                pass
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.time_ns()}")
-        payload = (json.dumps(dict(rec), ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        with tmp.open("wb") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-        archived += 1
+        try:
+            with seal.hand_exclusive_lock(hand_dir, timeout_s=0.0):
+                if target.is_file():
+                    try:
+                        cur = json.loads(target.read_bytes().decode("utf-8"))
+                        if isinstance(cur, Mapping) and cur.get("kind") == "TERMINAL":
+                            continue
+                    except (OSError, ValueError):
+                        pass
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.time_ns()}")
+                payload = (json.dumps(dict(rec), ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+                with tmp.open("wb") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, target)
+                archived += 1
+        except BlockingIOError:
+            continue
     return {"archived": archived, "error": None}
 
 

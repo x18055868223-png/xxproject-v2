@@ -255,27 +255,8 @@ def writer(root, *, timeout_s: float = 0.0):
     root.mkdir(parents=True, exist_ok=True)
     if (root / 'chain.jsonl').exists() or (root / '_state' / 'state.json').exists():
         raise ValueError('choose a separate local dossier directory')
-    with (root / '.writer.lock').open('a+b') as lock:
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
-        while True:
-            try:
-                if os.name == 'nt':
-                    import msvcrt
-
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except (BlockingIOError, PermissionError) as exc:
-                if time.monotonic() >= deadline:
-                    if isinstance(exc, BlockingIOError):
-                        raise
-                    raise BlockingIOError('writer lock busy') from exc
-                time.sleep(0.25)
-        yield  # closing the descriptor also releases the lock after process failure
+    with _seal.hand_exclusive_lock(root, timeout_s=timeout_s):
+        yield
 
 
 def _serialize_admission(method):
@@ -1479,11 +1460,11 @@ class Dossiers:
             status = 'DUPLICATE'
         if is_non_legacy:
             config_id = identity('config', RESEARCH, exp['plan'] and exp['plan']['plan_id'],
-                                 meta['generator'], meta['rules_sha256'], model, configuration, channel,
+                                 meta.get('generator'), meta.get('rules_sha256'), model, configuration, channel,
                                  eff_prompt_version, eff_system_sha256, eff_input_profile)
         else:
             config_id = identity('config', RESEARCH, exp['plan'] and exp['plan']['plan_id'],
-                                 meta['generator'], meta['rules_sha256'], model, configuration, channel)
+                                 meta.get('generator'), meta.get('rules_sha256'), model, configuration, channel)
         record = dict(declared, status=status, attempt_id=attempt, ordinal=len(siblings) + 1,
                       recorded_at_ms=at, input_sha256=meta['input_sha256'], parser=('financial-verdict@1' if (eff_cv or {}).get('audit_scope') == 'FINANCIAL_VERDICT' else PARSER),
                       configuration_id=config_id, judgment=judgment, error=record_error, hand_id=hand.name)

@@ -30,6 +30,12 @@ HOLD_SYSTEM_PROMPT = (
     "你是中性回路实盘持仓复核 AI。只可调用 deliver_hold_verdict 输出 HOLD、REVOKE 或 UNKNOWN，"
     "严禁改选 Put/Call；REVOKE 必须同时具备真实短腿已触及证据与独立 C 条款破坏。"
 )
+# Aligned with ExecutionCoordinator ExecConfig.status_stale_age_ms (45s: covers 5s active / 30s+15s idle flush cadence).
+DEFAULT_MAX_STATUS_AGE_MS = contracts.ExecConfig().status_stale_age_ms
+
+
+class StaleExecStatusError(ValueError):
+    """Raised when Coordinator `public_status.json` fails timestamp freshness validation."""
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -41,6 +47,44 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _record_hold_review_failure(
+    hand_dir: Path,
+    *,
+    episode: contracts.EpisodeState,
+    review_id: str,
+    stage: str,
+    exc: Exception,
+    now_ms: int,
+) -> dict[str, Any]:
+    fail_id = f"hold_fail_{review_id}_{now_ms}"
+    ev_dir = hand_dir / "events"
+    err_str = f"{type(exc).__name__}:{exc}"[:240]
+    with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
+        _atomic_write_json(
+            ev_dir / f"{fail_id}.json",
+            {
+                "event_id": fail_id,
+                "kind": "HOLD_REVIEW_FAILED",
+                "episode_id": episode.p5_episode_id,
+                "recorded_at_ms": int(now_ms),
+                "body": {
+                    "review_id": review_id,
+                    "stage": stage,
+                    "exec_episode_id": episode.episode_id,
+                    "hand_id": hand_dir.name,
+                    "error": err_str,
+                },
+            },
+        )
+    return {
+        "status": "HOLD_REVIEW_FAILED",
+        "review_id": review_id,
+        "stage": stage,
+        "event_id": fail_id,
+        "error": str(exc),
+    }
 
 
 def evaluate_post_es_touch(
@@ -95,13 +139,33 @@ def review_active_episode(
     if episode.cashflow_settled or episode.exit_latched:
         return {"status": "SKIPPED_TERMINAL", "episode_id": episode.episode_id}
 
-    sealed = seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=episode.dossier_id)
+    review_id = seal.identity("rev", episode.episode_id, hand_dir.name, now_ms)
+    try:
+        sealed = seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=episode.dossier_id)
+    except Exception as exc:
+        return _record_hold_review_failure(
+            hand_dir,
+            episode=episode,
+            review_id=review_id,
+            stage="sealed_evidence_verify",
+            exc=exc,
+            now_ms=now_ms,
+        )
     cond_plan = sealed["condition_plan"] or {}
     c_text = str(cond_plan.get("accepted_conditions") or "")
     cond_sha = str(sealed["condition_sha256"])
 
     post_es = episode.matched_qty_btc > contracts.ZERO or episode.entry_closed
     es_fill_ms = episode.m1_entry_at_ms or episode.entry_closed_at_ms
+    if spot_usd <= contracts.ZERO or not index_points:
+        return _record_hold_review_failure(
+            hand_dir,
+            episode=episode,
+            review_id=review_id,
+            stage="incomplete_evidence",
+            exc=ValueError("empty_or_invalid_market_index_data"),
+            now_ms=now_ms,
+        )
     if post_es and episode.matched_qty_btc > contracts.ZERO:
         position_scope = "POST_ES_POSITION"
         touch_eval = evaluate_post_es_touch(
@@ -110,11 +174,18 @@ def review_active_episode(
             es_fill_at_ms=es_fill_ms,
             index_points=index_points,
         )
+        if touch_eval.get("status") == "UNKNOWN":
+            return _record_hold_review_failure(
+                hand_dir,
+                episode=episode,
+                review_id=review_id,
+                stage="incomplete_evidence",
+                exc=ValueError(str(touch_eval.get("reason") or "post_es_touch_unknown")),
+                now_ms=now_ms,
+            )
     else:
         position_scope = "PRE_ES_ENTRY"
         touch_eval = {"status": "PRE_ES_UNFILLED", "qualified": False}
-
-    review_id = seal.identity("rev", episode.episode_id, hand_dir.name, now_ms)
     prompt_body = (
         f"Episode: {episode.episode_id} ({episode.short_instrument} / {episode.long_instrument})\n"
         f"Side: {episode.side}, Short Strike: {episode.short_strike_usd}, Spot: {spot_usd}\n"
@@ -153,48 +224,46 @@ def review_active_episode(
         )
         verdict, detail = instruction.reduce_hold_response(instruction.unwrap_terminal_response(reply["text"]))
     except Exception as exc:
-        fail_id = f"hold_fail_{review_id}_{now_ms}"
-        _atomic_write_json(
-            ev_dir / f"{fail_id}.json",
-            {
-                "event_id": fail_id,
-                "kind": "HOLD_REVIEW_FAILED",
-                "episode_id": episode.p5_episode_id,
-                "recorded_at_ms": int((clock or (lambda: time.time_ns() // 1_000_000))()),
-                "body": {"review_id": review_id, "error": f"{type(exc).__name__}:{exc}"[:240]},
-            },
+        return _record_hold_review_failure(
+            hand_dir,
+            episode=episode,
+            review_id=review_id,
+            stage="llm_delivery",
+            exc=exc,
+            now_ms=int((clock or (lambda: time.time_ns() // 1_000_000))()),
         )
-        return {"status": "HOLD_REVIEW_FAILED", "review_id": review_id, "error": str(exc)}
 
     fin_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     if verdict == "HOLD":
         ev_id = f"hold_{review_id}_{fin_ms}"
-        _atomic_write_json(
-            ev_dir / f"{ev_id}.json",
-            {
-                "event_id": ev_id,
-                "kind": "AI_HOLD",
-                "episode_id": episode.p5_episode_id,
-                "decided_at_ms": fin_ms,
-                "recorded_at_ms": fin_ms,
-                "body": {"review_id": review_id, "verdict": "HOLD", **detail},
-            },
-        )
+        with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
+            _atomic_write_json(
+                ev_dir / f"{ev_id}.json",
+                {
+                    "event_id": ev_id,
+                    "kind": "AI_HOLD",
+                    "episode_id": episode.p5_episode_id,
+                    "decided_at_ms": fin_ms,
+                    "recorded_at_ms": fin_ms,
+                    "body": {"review_id": review_id, "verdict": "HOLD", **detail},
+                },
+            )
         return {"status": "AI_HOLD", "review_id": review_id, "verdict": "HOLD"}
 
     if verdict == "UNKNOWN":
         ev_id = f"unknown_{review_id}_{fin_ms}"
-        _atomic_write_json(
-            ev_dir / f"{ev_id}.json",
-            {
-                "event_id": ev_id,
-                "kind": "AI_HOLD_UNKNOWN",
-                "episode_id": episode.p5_episode_id,
-                "decided_at_ms": fin_ms,
-                "recorded_at_ms": fin_ms,
-                "body": {"review_id": review_id, "verdict": "UNKNOWN", **detail},
-            },
-        )
+        with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
+            _atomic_write_json(
+                ev_dir / f"{ev_id}.json",
+                {
+                    "event_id": ev_id,
+                    "kind": "AI_HOLD_UNKNOWN",
+                    "episode_id": episode.p5_episode_id,
+                    "decided_at_ms": fin_ms,
+                    "recorded_at_ms": fin_ms,
+                    "body": {"review_id": review_id, "verdict": "UNKNOWN", **detail},
+                },
+            )
         return {"status": "AI_HOLD_UNKNOWN", "review_id": review_id, "verdict": "UNKNOWN"}
 
     # REVOKE: strict dual-proof authorization (NEVER auto-unlock exit on unconfirmed touch!)
@@ -265,30 +334,51 @@ def review_active_episode(
         }
         auth_status = "AI_REVOKE_UNVERIFIED"
 
-    _atomic_write_json(
-        ev_dir / f"{ev_id}.json",
-        {
-            "event_id": ev_id,
-            "kind": "AI_REVOKE",
-            "episode_id": episode.p5_episode_id,
-            "decided_at_ms": fin_ms,
-            "recorded_at_ms": fin_ms,
-            "observed_at_ms": fin_ms,
-            "body": body,
-        },
-    )
+    with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
+        _atomic_write_json(
+            ev_dir / f"{ev_id}.json",
+            {
+                "event_id": ev_id,
+                "kind": "AI_REVOKE",
+                "episode_id": episode.p5_episode_id,
+                "decided_at_ms": fin_ms,
+                "recorded_at_ms": fin_ms,
+                "observed_at_ms": fin_ms,
+                "body": body,
+            },
+        )
     return {"status": auth_status, "review_id": review_id, "verdict": "REVOKE"}
 
 
-def _episode_from_public_status(status_path: Path) -> contracts.EpisodeState | None:
-    """Reconstruct read-only EpisodeState from Coordinator `public_status.json` (`0o644`)."""
+def _episode_from_public_status(
+    status_path: Path,
+    *,
+    now_ms: int | None = None,
+    max_age_ms: int = DEFAULT_MAX_STATUS_AGE_MS,
+) -> contracts.EpisodeState | None:
+    """Reconstruct read-only EpisodeState from Coordinator `public_status.json` (`0o644`) after freshness validation."""
     doc = json.loads(status_path.read_bytes().decode("utf-8"))
-    active = doc.get("active_episode") if isinstance(doc, Mapping) else None
+    if not isinstance(doc, Mapping):
+        raise StaleExecStatusError("public_status_not_mapping")
+    gen_ms = doc.get("generated_at_ms")
+    if type(gen_ms) is not int or gen_ms <= 0:
+        raise StaleExecStatusError("missing_or_invalid_generated_at_ms")
+    if doc.get("stale") is True or str(doc.get("health") or "").upper() == "STALE":
+        raise StaleExecStatusError("status_marked_stale")
+    ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
+    age_ms = ref_now - gen_ms
+    if age_ms < -5_000:
+        raise StaleExecStatusError(f"future_status_timestamp:age_ms={age_ms}")
+    limit_ms = max(1, int(max_age_ms))
+    if age_ms > limit_ms:
+        raise StaleExecStatusError(f"status_expired:age_ms={age_ms}>max_age_ms={limit_ms}")
+    active = doc.get("active_episode")
     if not isinstance(active, Mapping):
         return None
     D = contracts.D
     m1 = active.get("m1_status") if isinstance(active.get("m1_status"), Mapping) else {}
     tp = active.get("tp") if isinstance(active.get("tp"), Mapping) else {}
+    raw_interval = m1.get("check_interval_ms")
     return contracts.EpisodeState(
         episode_id=str(active["episode_id"]),
         env=str(active.get("env") or ""),
@@ -309,6 +399,7 @@ def _episode_from_public_status(status_path: Path) -> contracts.EpisodeState | N
         link_recorded_at_ms=int(active.get("link_recorded_at_ms") or 0),
         auth_epoch=int(active.get("auth_epoch") or 0),
         target_qty_btc=D(str(active.get("target_qty_btc") or "0.1")),
+        entry_spot_usd=D(str(active.get("entry_spot_usd") or "0")),
         entry_started_at_ms=active.get("entry_started_at_ms"),
         entry_halted=bool(active.get("entry_halted", False)),
         entry_halt_reason=active.get("entry_halt_reason"),
@@ -329,7 +420,7 @@ def _episode_from_public_status(status_path: Path) -> contracts.EpisodeState | N
         cashflow_settled=bool(active.get("cashflow_settled", False)),
         terminal_outcome=active.get("terminal_outcome"),
         m1_invalidation=m1.get("invalidation"),
-        m1_check_interval_ms=m1.get("check_interval_ms"),
+        m1_check_interval_ms=int(raw_interval) if isinstance(raw_interval, int) and raw_interval > 0 else 300_000,
         m1_entry_at_ms=m1.get("entry_at_ms"),
         m1_entry_index_usd=D(str(m1["entry_index_usd"])) if m1.get("entry_index_usd") is not None else None,
         m1_last_checked_at_ms=m1.get("last_checked_at_ms"),
@@ -344,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dossier-root", required=True)
     parser.add_argument("--cooldown-file", default=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE"))
     parser.add_argument("--deribit-base-url", default=None)
+    parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -352,7 +444,55 @@ def main(argv: list[str] | None = None) -> int:
         if not status_path.is_file():
             print(json.dumps({"status": "NO_EXEC_STATUS", "exec_status": str(status_path)}, ensure_ascii=False))
             return 0
-        ep = _episode_from_public_status(status_path)
+        try:
+            ep = _episode_from_public_status(status_path, max_age_ms=int(args.max_status_age_ms))
+        except (StaleExecStatusError, ValueError, json.JSONDecodeError, OSError) as exc:
+            try:
+                raw_st = json.loads(status_path.read_bytes().decode("utf-8"))
+                act = raw_st.get("active_episode") if isinstance(raw_st, Mapping) else None
+                if isinstance(act, Mapping) and act.get("dossier_id") and act.get("hand_id") and act.get("episode_id"):
+                    stale_hand = Path(args.dossier_root) / "dossiers" / str(act["dossier_id"]) / "hands" / str(act["hand_id"])
+                    if stale_hand.is_dir():
+                        st_now = int(time.time() * 1000)
+                        st_ep = contracts.EpisodeState(
+                            episode_id=str(act["episode_id"]),
+                            env=str(act.get("env") or ""),
+                            subaccount_id=str(raw_st.get("subaccount_id") or ""),
+                            dossier_id=str(act["dossier_id"]),
+                            hand_id=str(act["hand_id"]),
+                            p5_episode_id=str(act.get("p5_episode_id") or ""),
+                            side=str(act.get("side") or "put"),
+                            short_instrument=str(act.get("short_instrument") or ""),
+                            long_instrument=str(act.get("long_instrument") or ""),
+                            short_strike_usd=contracts.D("0"),
+                            long_strike_usd=contracts.D("0"),
+                            expiry_ms=int(act.get("expiry_ms") or 0),
+                            contract_hash="",
+                            phase=contracts.LifecyclePhase.TP_MANAGED,
+                            created_at_ms=int(act.get("created_at_ms") or 0),
+                            decided_at_ms=int(act.get("decided_at_ms") or 0),
+                            link_recorded_at_ms=0,
+                            auth_epoch=0,
+                            target_qty_btc=contracts.D("0.1"),
+                            entry_spot_usd=contracts.D("0"),
+                        )
+                        _record_hold_review_failure(
+                            stale_hand,
+                            episode=st_ep,
+                            review_id=seal.identity("rev", st_ep.episode_id, stale_hand.name, st_now),
+                            stage="stale_exec_status",
+                            exc=exc,
+                            now_ms=st_now,
+                        )
+            except Exception:
+                pass
+            print(
+                json.dumps(
+                    {"status": "STALE_EXEC_STATUS", "reason": str(exc), "exec_status": str(status_path)},
+                    ensure_ascii=False,
+                )
+            )
+            return 0
     else:
         exec_db = Path(args.exec_db)
         if not exec_db.is_file():
@@ -395,8 +535,24 @@ def main(argv: list[str] | None = None) -> int:
         base_url=args.deribit_base_url or MAINNET_BASE_URL,
         cooldown_path=args.cooldown_file,
     )
-    spot_usd = client.get_index_price("btc_usd")
-    index_points = client.get_index_chart_data("btc_usd", "1d")
+    fetch_now_ms = int(time.time() * 1000)
+    try:
+        spot_usd = client.get_index_price("btc_usd")
+        index_points = client.get_index_chart_data("btc_usd", "1d")
+        if spot_usd <= 0 or not index_points:
+            raise ValueError("empty_or_invalid_deribit_index_data")
+    except Exception as exc:
+        fail_res = _record_hold_review_failure(
+            hand_dir,
+            episode=ep,
+            review_id=seal.identity("rev", ep.episode_id, hand_dir.name, fetch_now_ms),
+            stage="deribit_market_fetch",
+            exc=exc,
+            now_ms=fetch_now_ms,
+        )
+        print(json.dumps(fail_res, ensure_ascii=False))
+        return 0
+
     res = review_active_episode(
         episode=ep,
         hand_dir=hand_dir,

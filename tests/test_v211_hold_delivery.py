@@ -9,6 +9,14 @@ from tools import astra_player_review_v1 as review
 from tools import astra_player_tracking_v13 as tracking
 
 
+@pytest.fixture(autouse=True)
+def _allow_legacy_v21_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import astra_workbench_v20 as wb_mod
+
+    monkeypatch.setattr(tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+
+
 def hold_block(verdict, *, reference="E1", counter_ref="K2", remark="条件复核"):
     decision = dict(verdict=verdict, affected_conditions=["C1"], public_reply=remark,
                     key_facts={"new_refs": [reference], "counter_refs": [counter_ref]})

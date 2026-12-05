@@ -116,13 +116,17 @@ def test_install_upgrade_rollback_preserves_state_and_secrets(tmp_path: Path):
     inst1 = deployer.cmd_install(pkg_v1, prefix, apply_units=True, no_systemd=True)
     assert inst1["ok"] is True
     assert "astra-signal-producer.service" in inst1["installed_units"]
-    assert "astra-player-deal.service" in inst1["installed_units"]
+    assert "astra-player-deal.service" not in inst1["installed_units"]
+    assert "astra-player-prewarm.service" not in inst1["installed_units"]
+    assert "astra-player-sync.service" not in inst1["installed_units"]
+    assert "astra-player-check.service" not in inst1["installed_units"]
+    assert "astra-player-settle.service" in inst1["installed_units"]
     assert "signal-audit-materialize.service" in inst1["installed_units"]
     assert "signal-audit-materialize.timer" in inst1["installed_units"]
     assert "astra-deal-runner.service" in inst1["installed_units"]
     assert "astra-hold-reviewer.service" in inst1["installed_units"]
     assert "astra-dossier-maintenance.service" in inst1["installed_units"]
-    assert len(inst1["installed_units"]) == 29
+    assert len(inst1["installed_units"]) == 21
     ver1 = deployer.cmd_verify(prefix)
     assert ver1["ok"] is True
     assert ver1["release_id"] == r1["release_id"]
@@ -360,15 +364,15 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
         "ExecStart=/usr/bin/env ASTRA_WORKBENCH_FRONTEND_DIR=/opt/xxproject/current/deploy/astra_workbench_v3 "
         "/usr/bin/python3 /opt/xxproject/current/tools/astra_workbench_v20.py"
     ) in unit_text
-    prewarm_text = (
-        ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-prewarm.service"
+    deal_runner_text = (
+        ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-deal-runner.service"
     ).read_text(encoding="utf-8")
-    deal_text = (
-        ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-deal.service"
+    hold_rev_text = (
+        ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-hold-reviewer.service"
     ).read_text(encoding="utf-8")
-    assert "plan.daily_r16.v8_financial_instruction.json" in prewarm_text
-    assert "--root /var/lib/xxproject/workbench/shadow_dossiers" in prewarm_text
-    assert "plan.daily_r16.v8_financial_instruction.json" in deal_text
+    assert "astra_deal_runner_v1.py" in deal_runner_text
+    assert "--schedule /opt/xxproject/current/deploy/player_dossier/schedule.json" in deal_runner_text
+    assert "--exec-status /var/lib/xxproject/execution/public_status.json" in hold_rev_text
 
     # Seed offline health/data files and valid live_public_read_only snapshot
     sig_logs = tmp_path / "logs"
@@ -1235,6 +1239,8 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
             unit = cmd[2]
             if unit == "astra-player-settle.timer":
                 return _FakeCompleted(f"{settle_status[0]}\n")
+            if unit in health_v1.V21_RETIRED_TIMERS:
+                return _FakeCompleted("inactive\n")
             return _FakeCompleted("active\n")
         if cmd[:2] == ["systemctl", "show"]:
             return _FakeCompleted("12345\n")
@@ -1251,6 +1257,20 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
     res_bad = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
     assert res_bad["ok"] is False
     assert "timer_inactive:astra-player-settle.timer:inactive" in res_bad["failures"]
+
+    # Fail when any retired V2.1 timer is still active on a V2.2 host
+    settle_status[0] = "active"
+    monkeypatch.setattr(
+        health_v1.subprocess,
+        "run",
+        lambda cmd, **_kw: _FakeCompleted(
+            "active\n" if (cmd[:2] == ["systemctl", "is-active"]) else "12345\n"
+        ),
+    )
+    res_retired_active = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    assert res_retired_active["ok"] is False
+    assert "retired_timer_still_active:astra-player-deal.timer:active" in res_retired_active["failures"]
+    monkeypatch.setattr(health_v1.subprocess, "run", _fake_health_run)
 
     # _sync_managed_timers enables/keeps astra-player-settle.timer active on a LIVE host
     prefix = tmp_path / "live_host"
@@ -1307,8 +1327,23 @@ def test_player_check_units_install_upgrade_restart_and_rollback(tmp_path, monke
     base = "deploy/xxproject_server/systemd_units_unified/"
     collect_entries = builder._collect_entries
 
-    def collect_single_worker(root):
+    def _v21_unit_bytes(unit_name: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", f"v2.1.1-ec70314:{base}{unit_name}"]
+        )
+
+    def collect_v21_with_check(root):
         files, transformations, versions = collect_entries(root)
+        for u in deployer.V22_ONLY_UNITS:
+            files.pop(base + u, None)
+        for u in ("astra-player-deal.service", "astra-player-deal.timer", "astra-player-prewarm.service",
+                  "astra-player-prewarm.timer", "astra-player-sync.service", "astra-player-sync.timer",
+                  "astra-player-check.service", "astra-player-check.timer"):
+            files[base + u] = _v21_unit_bytes(u)
+        return files, transformations, versions
+
+    def collect_single_worker(root):
+        files, transformations, versions = collect_v21_with_check(root)
         for name in deployer.PLAYER_CHECK_UNITS:
             del files[base + name]
         name = base + "astra-player-sync.service"
@@ -1319,7 +1354,9 @@ def test_player_check_units_install_upgrade_restart_and_rollback(tmp_path, monke
     with monkeypatch.context() as patch:
         patch.setattr(builder, "_collect_entries", collect_single_worker)
         before = builder.build_release(ROOT, old, source_commit="a" * 40, allow_dirty=True)["release_id"]
-    after = builder.build_release(ROOT, new, source_commit="b" * 40, allow_dirty=True)["release_id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(builder, "_collect_entries", collect_v21_with_check)
+        after = builder.build_release(ROOT, new, source_commit="b" * 40, allow_dirty=True)["release_id"]
     active, enabled = set(), set()
     calls = []
     sync, check = "astra-player-sync.timer", "astra-player-check.timer"
@@ -1438,7 +1475,10 @@ def test_player_check_units_install_upgrade_restart_and_rollback(tmp_path, monke
     assert deployer.cmd_status(prefix)["current"] == before
     assert active & player_timers == enabled & player_timers == {sync}
     assert all(not (units_dir / unit).exists() for unit in deployer.PLAYER_CHECK_UNITS)
-    assert ["stop", "astra-player-sync.service", "astra-player-check.service"] in calls
+    assert any(
+        cmd[:1] == ["stop"] and {"astra-player-sync.service", "astra-player-check.service"}.issubset(cmd[1:])
+        for cmd in calls
+    )
     assert ["disable", check] in calls
     assert "--check-due --review" in (units_dir / "astra-player-sync.service").read_text()
     assert not any(x[:1] == ["start"] and any(u.endswith(".service") for u in x[1:]) for x in calls)
@@ -1608,3 +1648,106 @@ def test_same_execution_generation_preserves_runtime_permissions_and_dropins(tmp
         assert [path.read_bytes() for path in (dropin, custom_dropin)] == dropins
         if acl is not None:
             assert os.getxattr(state, "system.posix_acl_access") == acl
+
+
+def test_cross_platform_posix_permission_bit_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lock 0o600 / 0o644 / 0o755 / UMask=0077 permission contracts across platforms even without WSL."""
+    builder = _load_script("perm_matrix_builder", BUILD_SCRIPT)
+    deployer = _load_script("perm_matrix_deployer", DEPLOY_SCRIPT)
+
+    # 1. Tarball mode invariants + UMask=0077 on coordinator unit + build_release rejects retired V2.1 units
+    pkg = tmp_path / "matrix.tar.gz"
+    builder.build_release(ROOT, pkg, source_commit="c" * 40, allow_dirty=True)
+    with tarfile.open(pkg, "r:gz") as tf:
+        sh_member = tf.getmember("tools/server_self_check_signal_stack.sh")
+        py_member = tf.getmember("tools/astra_deal_runner_v1.py")
+        assert (sh_member.mode & 0o777) == 0o755
+        assert (py_member.mode & 0o777) == 0o644
+        coord_txt = tf.extractfile("deploy/xxproject_server/systemd_units_execution/astra-execution-coordinator.service").read().decode("utf-8")
+        assert "UMask=0077" in coord_txt
+
+    orig_collect = builder._collect_entries
+
+    def bad_entries(root_dir):
+        files, tr, vers = orig_collect(root_dir)
+        files["deploy/xxproject_server/systemd_units_unified/astra-player-deal.service"] = b"[Service]\n"
+        return files, tr, vers
+
+    with monkeypatch.context() as mp:
+        mp.setattr(builder, "_collect_entries", bad_entries)
+        with pytest.raises(ValueError, match="RETIRED_V21_UNIT_PACKAGED_IN_V22"):
+            builder.build_release(ROOT, tmp_path / "bad.tar.gz", source_commit="c" * 40, allow_dirty=True)
+
+    # 2. Deployer mode map for 0o600 secrets, 0o644 config, 0o755 execution dir
+    assert deployer._expected_env_file_mode("llm.env") == 0o600
+    assert deployer._expected_env_file_mode("workbench-v20.env") == 0o600
+    assert deployer._expected_env_file_mode("exec-coordinator.env") == 0o600
+    assert deployer._expected_env_file_mode("config.json") == 0o644
+    assert deployer._expected_env_file_mode("gexmonitorapi.env") == 0o640
+
+    import types
+
+    def _posix_os_proxy(*, chmod_fn, open_fn=None):
+        ns = {k: getattr(os, k) for k in dir(os) if not k.startswith("__")}
+        ns["name"] = "posix"
+        ns["chmod"] = chmod_fn
+        if open_fn is not None:
+            ns["open"] = open_fn
+        return types.SimpleNamespace(**ns)
+
+    chmod_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(deployer, "os", _posix_os_proxy(chmod_fn=lambda p, m: chmod_calls.append((Path(p).name, int(m)))))
+    rel_dir = tmp_path / "rel_perm"
+    (rel_dir / "deploy" / "signal_audit").mkdir(parents=True)
+    (rel_dir / "deploy" / "signal_audit" / "signal-audit-llm.env.example").write_text("KEY=1\n", encoding="utf-8")
+    (rel_dir / "deploy" / "signal_audit" / "workbench-v20.env.example").write_text("TOK=1\n", encoding="utf-8")
+    (rel_dir / "deploy" / "astra_map_data").mkdir(parents=True)
+    (rel_dir / "deploy" / "astra_map_data" / "config.example.json").write_text("{}\n", encoding="utf-8")
+    (rel_dir / "deploy" / "xxproject_server" / "systemd_units_unified").mkdir(parents=True)
+    (rel_dir / "deploy" / "xxproject_server" / "systemd_units_execution").mkdir(parents=True)
+    (rel_dir / "deploy" / "xxproject_server" / "systemd_units_execution" / "astra-execution-coordinator.service").write_text("[Unit]\n", encoding="utf-8")
+    (rel_dir / "deploy" / "xxproject_server" / "systemd_units_execution" / "exec-coordinator.env.example").write_text("X=1\n", encoding="utf-8")
+
+    pref = tmp_path / "perm_prefix"
+    deployer._install_env_examples(rel_dir, pref)
+    assert ("llm.env", 0o600) in chmod_calls
+    assert ("workbench-v20.env", 0o600) in chmod_calls
+    assert ("config.json", 0o644) in chmod_calls
+
+    chmod_calls.clear()
+    monkeypatch.setattr(deployer, "_validate_systemd_prereqs", lambda *_a, **_kw: None)
+    monkeypatch.setattr(deployer, "_ensure_materialize_bitnami_writable", lambda *_a, **_kw: None)
+    deployer._install_systemd_units(
+        rel_dir, pref, pref / "opt" / "xxproject", "rel-perm", apply_units=True, no_systemd=True, with_execution=True
+    )
+    assert ("exec-coordinator.env", 0o600) in chmod_calls
+
+    # 3. Runtime ExecutionStore (0o600 sqlite) and Coordinator _atomic_write_json (0o644 public_status/ledgers)
+    from tools import astra_exec_store_v1 as store_mod
+    from tools import astra_execution_coordinator_v1 as coord_mod
+
+    rt_chmod: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        store_mod,
+        "os",
+        _posix_os_proxy(
+            chmod_fn=lambda p, m: rt_chmod.append((Path(p).name, int(m))),
+            open_fn=lambda path, flags, mode=0o777: (rt_chmod.append((Path(path).name, int(mode))), os.open(path, flags))[1] if os.name == "nt" else os.open(path, flags, mode),
+        ),
+    )
+    st = store_mod.ExecutionStore(tmp_path / "exec_perm.sqlite")
+    try:
+        assert ("exec_perm.writer.lock", 0o600) in rt_chmod
+        assert ("exec_perm.sqlite", 0o600) in rt_chmod
+    finally:
+        st.close()
+
+    coord_chmod: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        coord_mod,
+        "os",
+        _posix_os_proxy(chmod_fn=lambda p, m: coord_chmod.append((Path(p).name, int(m)))),
+    )
+    pub_p = tmp_path / "public_status.json"
+    coord_mod._atomic_write_json(pub_p, {"ok": True}, mode=0o644)
+    assert any(name.startswith(".public_status.json.tmp-") and mode == 0o644 for name, mode in coord_chmod)

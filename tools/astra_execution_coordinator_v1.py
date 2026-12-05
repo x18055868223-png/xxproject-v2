@@ -2821,32 +2821,12 @@ class ExecutionCoordinator:
         self._m1_fetch_timeout_s: float = 3.0
         self._m1_retry_cooldown_ms: int = 15_000
         self._m1_last_failed_fetch: dict[str, int] = {}
+        self._m1_inflight_fetch: dict[str, dict[str, Any]] = {}
         self._events_dir_fast_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], bool]] = {}
         self._evidence = CriticalEventEvidenceRecorder(self.status_path.parent / "evidence")
 
-    def _fetch_m1_index_points_nonblocking(self, *, timeout_s: float) -> tuple[tuple[int, Decimal], ...] | None:
-        fn = getattr(self.adapter, "get_index_chart_data", None)
-        if not callable(fn):
-            return None
-        box: dict[str, Any] = {}
-
-        def _worker() -> None:
-            try:
-                box["res"] = fn(index_name="btc_usd", range_name="1d", timeout_s=timeout_s)
-            except TypeError:
-                try:
-                    box["res"] = fn("btc_usd", "1d")
-                except Exception:
-                    box["res"] = None
-            except Exception:
-                box["res"] = None
-
-        th = threading.Thread(target=_worker, daemon=True)
-        th.start()
-        th.join(timeout=max(0.01, float(timeout_s)))
-        if th.is_alive():
-            return None
-        res = box.get("res")
+    @staticmethod
+    def _parse_m1_points(res: Any) -> tuple[tuple[int, Decimal], ...] | None:
         if res is None:
             return None
         pts: list[tuple[int, Decimal]] = []
@@ -2857,6 +2837,63 @@ class ExecutionCoordinator:
                 if ts is not None and px is not None and px > ZERO:
                     pts.append((ts, px))
         return tuple(pts)
+
+    def _poll_m1_index_points_nonblocking(
+        self,
+        episode_id: str,
+        t_now: int,
+    ) -> tuple[str, tuple[tuple[int, Decimal], ...] | None]:
+        """Launch or harvest an async background index-chart fetch without blocking the main loop."""
+        fn = getattr(self.adapter, "get_index_chart_data", None)
+        if not callable(fn):
+            return "failed", None
+        hard_timeout_s = max(0.05, float(self._m1_fetch_timeout_s))
+        rec = self._m1_inflight_fetch.get(episode_id)
+        if rec is not None:
+            done_evt = rec["done"]
+            if done_evt.is_set():
+                self._m1_inflight_fetch.pop(episode_id, None)
+                pts = self._parse_m1_points(rec["box"].get("res"))
+                return ("ready", pts) if pts is not None else ("failed", None)
+            if (time.monotonic() - rec["started_mono"]) >= hard_timeout_s:
+                # Keep rec in _m1_inflight_fetch while thread is still alive so <=1 M1 fetch exists per episode.
+                rec["timed_out"] = True
+                return "failed", None
+            return "pending", None
+
+        box: dict[str, Any] = {}
+        done_evt = threading.Event()
+
+        def _worker() -> None:
+            try:
+                box["res"] = fn(index_name="btc_usd", range_name="1d", timeout_s=hard_timeout_s)
+            except TypeError:
+                try:
+                    box["res"] = fn("btc_usd", "1d")
+                except Exception:
+                    box["res"] = None
+            except Exception:
+                box["res"] = None
+            finally:
+                done_evt.set()
+
+        th = threading.Thread(target=_worker, daemon=True)
+        rec = {
+            "thread": th,
+            "box": box,
+            "done": done_evt,
+            "started_mono": time.monotonic(),
+            "started_ms": t_now,
+            "timed_out": False,
+            "logged_pending": False,
+        }
+        self._m1_inflight_fetch[episode_id] = rec
+        th.start()
+        if done_evt.is_set():
+            self._m1_inflight_fetch.pop(episode_id, None)
+            pts = self._parse_m1_points(box.get("res"))
+            return ("ready", pts) if pts is not None else ("failed", None)
+        return "pending", None
 
     def _run_in_process_m1_check(self, ep: EpisodeState, t_now: int) -> EpisodeState:
         """Evaluate due 5m UTC-minute M1 boundary checks in-process without blocking TP/emergency exits."""
@@ -2869,6 +2906,7 @@ class ExecutionCoordinator:
             or ep.m1_entry_index_usd is None
             or ep.m1_entry_index_usd <= ZERO
         ):
+            self._m1_inflight_fetch.pop(ep.episode_id, None)
             return ep
 
         interval_ms = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
@@ -2884,11 +2922,30 @@ class ExecutionCoordinator:
             return ep
 
         prev_fail = self._m1_last_failed_fetch.get(ep.episode_id)
-        if prev_fail is not None and 0 <= (t_now - prev_fail) < self._m1_retry_cooldown_ms:
-            return ep
+        if prev_fail is not None:
+            if 0 <= (t_now - prev_fail) < self._m1_retry_cooldown_ms:
+                return ep
+            self._m1_last_failed_fetch.pop(ep.episode_id, None)
 
-        raw_points = self._fetch_m1_index_points_nonblocking(timeout_s=self._m1_fetch_timeout_s)
-        if raw_points is None:
+        fetch_state, raw_points = self._poll_m1_index_points_nonblocking(ep.episode_id, t_now)
+        if fetch_state == "pending":
+            rec = self._m1_inflight_fetch.get(ep.episode_id)
+            if rec is not None and not rec.get("logged_pending"):
+                rec["logged_pending"] = True
+                self._emit_critical_evidence(
+                    "M1_CHECK",
+                    now_ms=t_now,
+                    episode_id=ep.episode_id,
+                    hand_id=ep.hand_id,
+                    dossier_id=ep.dossier_id,
+                    detail={
+                        "status": "uncheckable",
+                        "reason": "index_chart_fetch_pending",
+                        "due_checkpoints": due,
+                    },
+                )
+            return ep
+        if fetch_state != "ready" or raw_points is None:
             self._m1_last_failed_fetch[ep.episode_id] = t_now
             self._emit_critical_evidence(
                 "M1_CHECK",
@@ -4484,7 +4541,18 @@ class ExecutionCoordinator:
             events = self.store.get_venue_events(ep.episode_id)
             foreign_uids, foreign_oids = self.store.get_foreign_attribution_ids(ep.episode_id)
             auth_cur, _pnl_s, b_eff = self.store.get_effective_budget_state()
+            prev_m1_sig = (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms)
             ep = self._run_in_process_m1_check(ep, t_now)
+            if (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms) != prev_m1_sig:
+                self._emit_status(
+                    ep,
+                    self._last_facts,
+                    c_map,
+                    aux_map,
+                    writes_off=writes_off,
+                    writes_off_reason=writes_off_reason,
+                    now_ms=t_now,
+                )
             # Re-read the active hand's P5 facts AFTER venue/probe queries so concurrent revokes or read failures take effect immediately!
             p5c = read_hand_p5_state(
                 self.dossier_root,
@@ -4546,6 +4614,17 @@ class ExecutionCoordinator:
                     )
             self.store.apply_episode_patch(ep.episode_id, res.episode_patch, now_ms=t_now)
             patch = res.episode_patch
+            if patch.phase == LifecyclePhase.TP_MANAGED and ep.phase != LifecyclePhase.TP_MANAGED:
+                ep_tp = self.store.get_episode(ep.episode_id) or ep
+                self._emit_status(
+                    ep_tp,
+                    self._last_facts,
+                    c_map,
+                    aux_map,
+                    writes_off=writes_off,
+                    writes_off_reason=writes_off_reason,
+                    now_ms=t_now,
+                )
             milestone_changes: dict[str, Any] = {}
             if patch.exit_latched and not ep.exit_latched:
                 milestone_changes["exit_latched"] = patch.exit_latch_reason or "EXIT_LATCHED"

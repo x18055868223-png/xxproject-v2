@@ -10,6 +10,14 @@ from tests.test_v21_instruction_joint import (
 from tests.test_v21_local_reduction import _call, _accept, RATIONALE
 
 
+@pytest.fixture(autouse=True)
+def _allow_legacy_v21_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import astra_workbench_v20 as wb_mod
+
+    monkeypatch.setattr(tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+
+
 @pytest.mark.parametrize(("receipt_offset", "recovery_offset", "timely"), [
     (-20_000, 1_000, True),
     (0, 1_000, False),

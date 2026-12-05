@@ -1151,6 +1151,9 @@ def test_pause_entry_armed_false_halts_new_opens_while_active_completes(tmp_path
 
 def test_p5_cli_sync_open_reads_public_status_and_bypasses_exhausted_shadow_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from tests import test_astra_player_tracking_v13 as pt13_test
+    from tools import astra_workbench_v20 as wb_mod
+    monkeypatch.setattr(p5_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
 
     # 1. Real Workbench + P5 Dossiers hand linked through real tracker service
     wb, d, hand, now, expiry = pt13_test.sample(tmp_path, action="Accept / Call")
@@ -3180,6 +3183,9 @@ def test_real_p5_latest_dossier_contract_case_file_l1_and_ai_hold_unknown_recove
 ):
     """End-to-end contract test wiring real P5 auto_deal() case_file@0.1 output + 2c329f27 note/event shapes into ExecutionCoordinator."""
     from tests import test_player_e2e_robustness_matrix as p5_e2e
+    from tools import astra_workbench_v20 as wb_mod
+    monkeypatch.setattr(p5_e2e.tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
 
     slot_ms, expiry_ms, spot, _rows, _cd = p5_e2e._nov26_27nov26_chain()
     clock = [slot_ms + 180_000]

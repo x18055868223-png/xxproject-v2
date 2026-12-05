@@ -8,11 +8,15 @@ idempotency fences, and atomic sealing to `decision.json` (`financial-verdict-fr
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import gzip
 import json
 import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 try:
     from . import astra_decision_seal_v1 as seal
@@ -29,6 +33,7 @@ except ImportError:
 DEFAULT_DEAL_RETRY_BUDGET_MS = 300_000
 DEFAULT_NTP_MAX_SKEW_MS = 5_000
 MIN_DEAL_DTE_MS = 30 * 60_000
+DAY_MS = 86_400_000
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -76,6 +81,13 @@ def _seal_attempt_and_decision(
         _atomic_write_bytes(bundle_dir / "condition_plan.json", plan_bytes)
 
     siblings = sorted(p for p in (hand_dir / "responses").glob("*/attempt.json") if not p.parent.name.startswith("."))
+    req_ts = request_payload.get("requested_at_ms")
+    eff_requested = int(req_ts) if isinstance(req_ts, int) and not isinstance(req_ts, bool) else int(decided_at_ms)
+    packet_hash = str(request_payload.get("packet_hash") or "")
+    if not packet_hash:
+        id_doc = _read_optional(hand_dir / "evidence" / "identity.json")
+        if isinstance(id_doc, Mapping):
+            packet_hash = str(id_doc.get("input_sha256") or "")
     attempt: dict[str, Any] = {
         "attempt_id": attempt_id,
         "ordinal": len(siblings) + 1,
@@ -86,12 +98,17 @@ def _seal_attempt_and_decision(
         "judgment": dict(judgment),
         "raw_sha256": seal.sha(raw_bytes),
         "request_sha256": seal.sha(req_bytes),
+        "input_sha256": packet_hash,
         "configuration_id": configuration_id,
+        "requested_at_ms": eff_requested,
         "decided_at_ms": int(decided_at_ms),
         "recorded_at_ms": int(recorded_at_ms),
         "channel": channel,
         "model": model,
     }
+    pv = request_payload.get("prompt_version") or (request_payload.get("metadata") or {}).get("prompt_version")
+    if pv:
+        attempt["prompt_version"] = str(pv)
     attempt["verdict_sha256"] = seal.verdict_digest(hand_dir, attempt, plan_bytes)
     _atomic_write_bytes(bundle_dir / "attempt.json", seal.encode(attempt))
     decision = seal.decision_projection(attempt)
@@ -145,46 +162,170 @@ def _reduce_and_seal_saved_reply(
     }
 
 
-def _acquire_hand_lock(hand_dir: Path):
-    """Best-effort exclusive non-blocking per-hand lock preventing duplicate LLM dispatch."""
-    lock_path = hand_dir / ".deal_runner.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        import fcntl
+def _frozen_evidence_dir_write(
+    dossier_root: Path,
+    *,
+    dossier_id: str,
+    hand_id: str,
+    expiry_ms: int,
+    source: Mapping[str, Any],
+    plugin: Any,
+    now_ms: int,
+    slot_ms: int | None = None,
+) -> Path:
+    """Write `expected.json` + `evidence/` deterministically if not yet frozen (caller holds hand lock)."""
+    hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
+    ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
+    if not (hand_dir / "evidence" / "identity.json").is_file():
+        ev_dir = hand_dir / "evidence"
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        rendered = str(plugin.render_evidence(source, ctx))
+        input_bytes = rendered.encode("utf-8")
+        source_bytes = seal.encode(dict(source))
+        identity_doc = {
+            "input_sha256": seal.sha(input_bytes),
+            "source_sha256": seal.sha(source_bytes),
+            "hand_frozen_at_ms": now_ms,
+            "cognitive_plugin": getattr(plugin, "name", "custom"),
+            "cognitive_version": getattr(plugin, "version", "v2.2"),
+        }
+        expected_doc: dict[str, Any] = {
+            "dossier_id": dossier_id,
+            "hand_id": hand_id,
+            "expiry_ms": int(expiry_ms),
+            "verdict_seal": seal.VERDICT_SEAL,
+            "plan": {
+                "plan_id": f"cog:{getattr(plugin, 'name', 'custom')}",
+                "verdict_interface": instruction.INTERFACE,
+            },
+        }
+        if slot_ms is not None:
+            expected_doc["sample"] = "SCHEDULED"
+            expected_doc["scheduled_at_ms"] = int(slot_ms)
+        _atomic_write_bytes(ev_dir / "input.md", input_bytes)
+        _atomic_write_bytes(ev_dir / "source.json", source_bytes)
+        _atomic_write_bytes(ev_dir / "identity.json", seal.encode(identity_doc))
+        _atomic_write_bytes(hand_dir / "expected.json", seal.encode(expected_doc))
+    return hand_dir
 
-        fh = lock_path.open("a+", encoding="utf-8")
+
+def _due_scheduled_slots(schedule_doc: Mapping[str, Any] | None, now_ms: int) -> list[tuple[int, int]]:
+    if not isinstance(schedule_doc, Mapping):
+        return []
+    first = schedule_doc.get("effective_at_ms")
+    exp_off = schedule_doc.get("expiry_offset_ms")
+    grace = schedule_doc.get("deal_grace_ms")
+    if any(type(v) is not int or v <= 0 for v in (first, exp_off, grace)):
+        return []
+    out: list[tuple[int, int]] = []
+    for slot_ms in range(int(first), int(now_ms) + 1, DAY_MS):
+        expiry_ms = slot_ms + int(exp_off)
+        if slot_ms <= now_ms < (slot_ms + int(grace)) and expiry_ms > now_ms:
+            out.append((slot_ms, expiry_ms))
+    return out
+
+
+def _http_get_json(url: str, *, token: str = "", timeout_s: float = 5.0) -> Any:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers, method="GET")
+    with urlopen(req, timeout=timeout_s) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _collect_scheduled_market_cases(
+    *,
+    slot_ms: int,
+    expiry_ms: int,
+    now_ms: int,
+    archive_root: Path | None,
+    workbench_url: str | None,
+    workbench_token: str = "",
+) -> dict[str, Any] | None:
+    """Gather & qualify foreground put/call market cases from local archive or read-only Workbench HTTP GET."""
+    cases_by_side: dict[str, dict[str, Any]] = {}
+    slot_dt = dt.datetime.fromtimestamp(slot_ms / 1000.0, tz=dt.timezone.utc)
+    if archive_root is not None:
+        case_dir = Path(archive_root) / "cases" / slot_dt.date().isoformat()
+        if case_dir.is_dir():
+            for side in ("put", "call"):
+                matches = sorted(case_dir.glob(f"{slot_dt:%H}_{side}_*.json.gz"))
+                if len(matches) == 1:
+                    try:
+                        with gzip.open(matches[0], "rt", encoding="utf-8") as fh:
+                            loaded = json.loads(fh.read())
+                        if isinstance(loaded, dict):
+                            cases_by_side[side] = loaded
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
+
+    absent_sides: dict[str, dict[str, Any]] = {}
+    wb_base = (workbench_url or "").strip().rstrip("/")
+    if wb_base and wb_base.lower() not in {"none", "off"} and len(cases_by_side) < 2:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return ("posix", fh, lock_path)
-        except OSError:
-            fh.close()
-            return None
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(fd)
-        return ("win", None, lock_path)
-    except FileExistsError:
-        return None
-
-
-def _release_hand_lock(token: Any) -> None:
-    if token is None:
-        return
-    kind, fh, lock_path = token
-    if fh is not None:
-        if kind == "posix":
-            try:
-                import fcntl
-
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        fh.close()
-    elif kind == "win":
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
+            view = _http_get_json(f"{wb_base}/api/workbench?view=full", timeout_s=5.0)
+            if isinstance(view, Mapping):
+                for row in view.get("candidates") or []:
+                    if not isinstance(row, Mapping):
+                        continue
+                    side = row.get("side")
+                    if side not in {"put", "call"} or side in cases_by_side:
+                        continue
+                    snap = row.get("snapshot") if isinstance(row.get("snapshot"), Mapping) else {}
+                    sid = snap.get("snapshot_id")
+                    if isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
+                        case_doc = _http_get_json(
+                            f"{wb_base}/api/workbench/case-file/{quote(sid, safe='')}",
+                            token=workbench_token,
+                            timeout_s=8.0,
+                        )
+                        if isinstance(case_doc, dict):
+                            cases_by_side[side] = case_doc
+        except Exception:
             pass
+
+    if not cases_by_side:
+        return None
+    qual = market_snap.qualify_foreground_deal_pair(
+        cases_by_side,
+        absent_sides=absent_sides or None,
+        target_expiry_ms=expiry_ms,
+        slot_ms=slot_ms,
+        now_ms=now_ms,
+        allow_single_side=False,
+    )
+    if not qual.get("ready"):
+        return None
+    cases_list = [qual["cases"][s] for s in ("put", "call") if s in qual["cases"]]
+    cards_list: list[dict[str, Any]] = []
+    for case in cases_list:
+        l1_c = seal.extract_case_entry(case, "L1.contract").get("values") or {}
+        side_str = str(l1_c.get("side") or "")
+        card_stub = {
+            "schema": "level_card@0.1",
+            "case_id": case.get("case_id"),
+            "side": side_str,
+            "expiry_ms": l1_c.get("expiry_ms"),
+            "contract_key": f"{l1_c.get('short_instrument')}|{l1_c.get('long_instrument')}",
+        }
+        contract, _ = seal.extract_source_contract({"cases": [case], "cards": [card_stub]}, side_str)
+        l2_q = seal.extract_case_entry(case, "L2.quote").get("values") or {}
+        cards_list.append({
+            "schema": "level_card@0.1",
+            "case_id": case["case_id"],
+            "side": contract["side"],
+            "expiry_ms": contract["expiry_ms"],
+            "contract_key": f"{contract['short_instrument']}|{contract['long_instrument']}",
+            "read_at_ms": (case.get("build") or {}).get("built_at_ms") or now_ms,
+            "index_usd": l2_q.get("index_usd") or case.get("index_usd"),
+        })
+    return {
+        "cases": cases_list,
+        "cards": cards_list,
+        "received_at_ms": now_ms,
+        "source": "deal_runner_foreground_market",
+    }
 
 
 def advance_hand(
@@ -199,26 +340,25 @@ def advance_hand(
     max_ntp_skew_ms: int = DEFAULT_NTP_MAX_SKEW_MS,
     include_cognitive_notes: bool = False,
     retry_unknown: bool = False,
+    lock_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
     """Unified initial-deal, transient-retry, and crash-recovery progression for one frozen hand."""
-    lock_token = _acquire_hand_lock(hand_dir)
-    if lock_token is None:
-        return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
     try:
-        return _advance_hand_locked(
-            hand_dir,
-            llm_config=llm_config,
-            prompt_spec=prompt_spec,
-            clock=clock,
-            ntp_checker=ntp_checker,
-            check_ntp=check_ntp,
-            retry_budget_ms=retry_budget_ms,
-            max_ntp_skew_ms=max_ntp_skew_ms,
-            include_cognitive_notes=include_cognitive_notes,
-            retry_unknown=retry_unknown,
-        )
-    finally:
-        _release_hand_lock(lock_token)
+        with seal.hand_exclusive_lock(hand_dir, timeout_s=lock_timeout_s):
+            return _advance_hand_locked(
+                hand_dir,
+                llm_config=llm_config,
+                prompt_spec=prompt_spec,
+                clock=clock,
+                ntp_checker=ntp_checker,
+                check_ntp=check_ntp,
+                retry_budget_ms=retry_budget_ms,
+                max_ntp_skew_ms=max_ntp_skew_ms,
+                include_cognitive_notes=include_cognitive_notes,
+                retry_unknown=retry_unknown,
+            )
+    except BlockingIOError:
+        return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
 
 
 def _advance_hand_locked(
@@ -303,24 +443,22 @@ def _advance_hand_locked(
                 status="RECOVERED_FROM_SAVED_REPLY",
             )
         disp = _read_optional(call_dir / "dispatch.json")
-        if (
-            isinstance(disp, dict)
-            and disp.get("delivery_state") in {"DELIVERY_UNKNOWN", "DISPATCHED"}
-            and not retry_unknown
-        ):
-            return {
-                "status": "DELIVERY_UNKNOWN_FENCED",
-                "hand_id": hand_dir.name,
-                "attempt_id": call_dir.name,
-                "reason": str(disp.get("error") or "prior_delivery_unknown"),
-            }
-        if isinstance(req_doc, dict) and reply_doc is None and disp is None and not retry_unknown:
-            return {
-                "status": "DELIVERY_UNKNOWN_FENCED",
-                "hand_id": hand_dir.name,
-                "attempt_id": call_dir.name,
-                "reason": "inflight_or_incomplete_dispatch_request",
-            }
+        if not retry_unknown and not (call_dir / "not_sent.json").is_file() and reply_doc is None:
+            if isinstance(disp, dict):
+                if disp.get("delivery_state") not in {"PROVIDER_REJECTED"}:
+                    return {
+                        "status": "DELIVERY_UNKNOWN_FENCED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "reason": str(disp.get("error") or "prior_delivery_unknown"),
+                    }
+            elif isinstance(req_doc, dict):
+                return {
+                    "status": "DELIVERY_UNKNOWN_FENCED",
+                    "hand_id": hand_dir.name,
+                    "attempt_id": call_dir.name,
+                    "reason": "inflight_or_incomplete_dispatch_request",
+                }
 
     # 3. Single live provider request via unified transport
     existing_calls = [p for p in api_calls_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
@@ -336,6 +474,7 @@ def _advance_hand_locked(
         "verdict_interface": instruction.INTERFACE,
         "stage": "initial",
         "fidelity": "EXACT",
+        "requested_at_ms": int(now_ms),
         "packet_hash": meta["input_sha256"],
         "model": str(llm_config["model"]),
         "endpoint": endpoint,
@@ -432,44 +571,31 @@ def freeze_and_advance_hand(
     ntp_checker: Callable[[], Mapping[str, Any]] | None = None,
     check_ntp: bool = False,
     retry_budget_ms: int = DEFAULT_DEAL_RETRY_BUDGET_MS,
+    slot_ms: int | None = None,
+    lock_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Freeze evidence via any CognitivePlugin and advance directly to sealed decision.json."""
+    """Freeze evidence via any CognitivePlugin and advance directly to sealed decision.json under one lock."""
     now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
     ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
-
-    if not (hand_dir / "evidence" / "identity.json").is_file():
-        ev_dir = hand_dir / "evidence"
-        ev_dir.mkdir(parents=True, exist_ok=True)
-        rendered = str(plugin.render_evidence(source, ctx))
-        input_bytes = rendered.encode("utf-8")
-        source_bytes = seal.encode(dict(source))
-        identity_doc = {
-            "input_sha256": seal.sha(input_bytes),
-            "source_sha256": seal.sha(source_bytes),
-            "hand_frozen_at_ms": now_ms,
-            "cognitive_plugin": getattr(plugin, "name", "custom"),
-            "cognitive_version": getattr(plugin, "version", "v2.2"),
-        }
-        expected_doc = {
-            "dossier_id": dossier_id,
-            "hand_id": hand_id,
-            "expiry_ms": int(expiry_ms),
-            "verdict_seal": seal.VERDICT_SEAL,
-            "plan": {
-                "plan_id": f"cog:{getattr(plugin, 'name', 'custom')}",
-                "verdict_interface": instruction.INTERFACE,
-            },
-        }
-        _atomic_write_bytes(ev_dir / "input.md", input_bytes)
-        _atomic_write_bytes(ev_dir / "source.json", source_bytes)
-        _atomic_write_bytes(ev_dir / "identity.json", seal.encode(identity_doc))
-        _atomic_write_bytes(hand_dir / "expected.json", seal.encode(expected_doc))
-
     prompt_spec = {
         "prompt_version": str(getattr(plugin, "version", "v2.2")),
         "system_prompt": str(plugin.system_prompt(ctx)),
     }
+    try:
+        with seal.hand_exclusive_lock(dossier_root, timeout_s=lock_timeout_s):
+            _frozen_evidence_dir_write(
+                dossier_root,
+                dossier_id=dossier_id,
+                hand_id=hand_id,
+                expiry_ms=expiry_ms,
+                source=source,
+                plugin=plugin,
+                now_ms=now_ms,
+                slot_ms=slot_ms,
+            )
+    except BlockingIOError:
+        return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
     return advance_hand(
         hand_dir,
         llm_config=llm_config,
@@ -479,6 +605,7 @@ def freeze_and_advance_hand(
         check_ntp=check_ntp,
         retry_budget_ms=retry_budget_ms,
         include_cognitive_notes=bool(getattr(plugin, "include_cognitive_notes", False)),
+        lock_timeout_s=lock_timeout_s,
     )
 
 
@@ -500,6 +627,8 @@ def _find_pending_hands(root: Path) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="xxproject V2.2 direct sealed deal runner")
     parser.add_argument("--root", default="/var/lib/xxproject/workbench/shadow_dossiers")
+    parser.add_argument("--archive", default=os.environ.get("ASTRA_RESEARCH_ARCHIVE_ROOT", "/var/lib/xxproject/research_archive"))
+    parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--cognitive-spec", default=None)
     parser.add_argument("--schedule", default=None)
     parser.add_argument("--hand-dir", default=None)
@@ -524,17 +653,29 @@ def main(argv: list[str] | None = None) -> int:
     plugin = cognitive.get_plugin(plugin_name)
     include_notes = include_notes or bool(getattr(plugin, "include_cognitive_notes", False))
 
+    root_path = Path(args.root)
     schedule_doc = _read_optional(Path(args.schedule)) if args.schedule else None
-    targets = [Path(args.hand_dir)] if args.hand_dir else _find_pending_hands(Path(args.root))
+    now_ms = int(time.time() * 1000)
+    due_slots = _due_scheduled_slots(schedule_doc, now_ms) if not args.hand_dir else []
+    targets = [Path(args.hand_dir)] if args.hand_dir else _find_pending_hands(root_path)
+    scheduled_new: list[tuple[int, int, str, str, Path]] = []
+    for slot_ms, expiry_ms in due_slots:
+        exp_dt = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc)
+        did = f"Deribit_BTC_{exp_dt:%Y%m%dT%H%M%SZ}"
+        hid = seal.identity("hand", "Deribit", "BTC", expiry_ms, "SCHEDULED", slot_ms)
+        hdir = root_path / "dossiers" / did / "hands" / hid
+        if not (hdir / "decision.json").is_file() and not (hdir / "evidence" / "identity.json").is_file():
+            scheduled_new.append((slot_ms, expiry_ms, did, hid, hdir))
     if args.dry_run:
         print(json.dumps({
             "status": "DRY_RUN",
             "plugin": plugin.name,
             "schedule_version": (schedule_doc or {}).get("version") if isinstance(schedule_doc, Mapping) else None,
             "pending_hands": [str(p) for p in targets],
+            "due_scheduled_hands": [str(row[4]) for row in scheduled_new],
         }, ensure_ascii=False))
         return 0
-    if not targets:
+    if not targets and not scheduled_new:
         print(json.dumps({"status": "IDLE", "pending_hands": 0}, ensure_ascii=False))
         return 0
 
@@ -543,11 +684,43 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "LLM_UNCONFIGURED", "pending_hands": [p.name for p in targets]}, ensure_ascii=False))
         return 1
 
+    wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
+    archive_root = Path(args.archive) if args.archive else None
+    results = []
+    for slot_ms, expiry_ms, did, hid, hdir in scheduled_new:
+        try:
+            src_doc = _collect_scheduled_market_cases(
+                slot_ms=slot_ms,
+                expiry_ms=expiry_ms,
+                now_ms=now_ms,
+                archive_root=archive_root,
+                workbench_url=args.workbench_url,
+                workbench_token=wb_token,
+            )
+            if src_doc is None:
+                results.append({"status": "SCHEDULE_MARKET_NOT_READY", "hand_id": hid, "dossier_id": did})
+                continue
+            results.append(
+                freeze_and_advance_hand(
+                    root_path,
+                    dossier_id=did,
+                    hand_id=hid,
+                    expiry_ms=expiry_ms,
+                    source=src_doc,
+                    plugin=plugin,
+                    llm_config=llm_config,
+                    check_ntp=bool(args.check_ntp),
+                    retry_budget_ms=int(args.retry_budget_ms),
+                    slot_ms=slot_ms,
+                    lock_timeout_s=5.0,
+                )
+            )
+        except Exception as exc:
+            results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
     prompt_spec = {
         "prompt_version": str(getattr(plugin, "version", "v2.2")),
         "system_prompt": str(plugin.system_prompt({})),
     }
-    results = []
     for hand_dir in targets:
         try:
             results.append(

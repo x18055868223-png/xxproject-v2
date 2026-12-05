@@ -10,7 +10,9 @@ Enforces structural boundaries at dev/test time without adding runtime contracts
 from __future__ import annotations
 
 import ast
+import json
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +139,21 @@ def test_invariant_2_single_authority_seal_and_sse_transport() -> None:
     assert transport.DEFAULT_IDLE_TIMEOUT_S >= 300.0
     assert "SO_KEEPALIVE" in (TOOLS_DIR / "astra_llm_transport_v1.py").read_text(encoding="utf-8")
 
+    # Verify M1 async poller contains ZERO synchronous thread join() or Event.wait() blocking in Coordinator main loop
+    coord_src = (TOOLS_DIR / "astra_execution_coordinator_v1.py").read_text(encoding="utf-8")
+    coord_tree = ast.parse(coord_src)
+    for fn_name in ("_poll_m1_index_points_nonblocking", "_run_in_process_m1_check"):
+        fn_node = next(
+            (n for n in ast.walk(coord_tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name),
+            None,
+        )
+        assert fn_node is not None
+        for call_node in ast.walk(fn_node):
+            if isinstance(call_node, ast.Call) and isinstance(call_node.func, ast.Attribute):
+                assert call_node.func.attr not in {"join", "wait"}, (
+                    f"{fn_name} must never call blocking .{call_node.func.attr}() on the Coordinator main loop"
+                )
+
     # astra_player_dossier_v1 must delegate digest/verify to astra_decision_seal_v1 (no duplicate seal math)
     dossier_tree = ast.parse((TOOLS_DIR / "astra_player_dossier_v1.py").read_text(encoding="utf-8"))
     defined_funcs = {n.name for n in ast.walk(dossier_tree) if isinstance(n, ast.FunctionDef)}
@@ -191,3 +208,110 @@ def test_invariant_5_cognitive_boundary_zero_input_profile_branching() -> None:
     for mod in (*EXEC_CLOSURE, "astra_deal_runner_v1", "astra_hold_reviewer_v1", "astra_llm_transport_v1", "astra_financial_instruction"):
         src = (TOOLS_DIR / f"{mod}.py").read_text(encoding="utf-8")
         assert "input_profile" not in src, f"{mod}.py re-introduced cross-cutting input_profile branching"
+
+
+def test_invariant_6_single_deal_authority_retired_v21_units_and_shared_hand_lock(tmp_path: Path) -> None:
+    """Topology ships only V2.2 timers, legacy deal/M1/P5 runtime paths are hard-blocked, and all hand writers share `.writer.lock`."""
+    import pytest
+    from tools import astra_deal_runner_v1 as deal_runner
+    from tools import astra_decision_seal_v1 as seal
+    from tools import astra_dossier_maintenance_v1 as maintenance
+    from tools import astra_player_dossier_v1 as dossier
+    from tools import astra_player_tracking_v13 as tracking
+    from tools import astra_workbench_v20 as wb_mod
+    from tools import xxproject_server_health_v1 as health_v1
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("v22_dep_inv", str(ROOT / "deploy" / "xxproject_server" / "deploy_release.py"))
+    assert spec is not None and spec.loader is not None
+    deployer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deployer)
+
+    units_dir = ROOT / "deploy" / "xxproject_server" / "systemd_units_unified"
+    shipped = {p.name for p in units_dir.iterdir() if p.is_file()}
+    for retired in deployer.V21_RETIRED_UNITS:
+        assert retired not in shipped, f"retired V2.1 unit still shipped in V2.2 topology: {retired}"
+    for v22_u in deployer.V22_ONLY_UNITS:
+        assert v22_u in shipped, f"missing V2.2 unit in topology: {v22_u}"
+    assert "astra-player-settle.timer" in shipped and "astra-player-settle.service" in shipped
+
+    assert set(health_v1.V21_RETIRED_TIMERS).isdisjoint(health_v1.MANAGED_TIMERS)
+    assert set(health_v1.V21_RETIRED_TIMERS).isdisjoint(deployer.MANAGED_TIMERS)
+    assert {"astra-deal-runner.timer", "astra-hold-reviewer.timer", "astra-dossier-maintenance.timer"}.issubset(
+        health_v1.MANAGED_TIMERS
+    )
+
+    # Code-level hard block of legacy V2.1 deal / M1 / P5 paths
+    assert tracking._LEGACY_V21_EXECUTION_ALLOWED is False
+    assert wb_mod._LEGACY_V21_EXECUTION_ALLOWED is False
+    for cmd in ("auto-deal", "prewarm", "check-open", "sync-open"):
+        argv = ["--url", "http://127.0.0.1:9", cmd, "--root", str(tmp_path)]
+        if cmd in {"auto-deal", "prewarm"}:
+            argv += ["--plan", str(tmp_path / "p.json"), "--archive", str(tmp_path)]
+        elif cmd == "check-open":
+            argv += ["--archive", str(tmp_path)]
+        with pytest.raises(SystemExit) as se:
+            tracking.main(argv)
+        assert se.value.code == 2
+        with pytest.raises(tracking.Blocked, match="v22_legacy_path_retired"):
+            tracking._require_legacy_v21_allowed(cmd)
+    for fn_name, call in (
+        ("check_open", lambda: tracking.check_open(None, None)),
+        ("sync_open", lambda: tracking.sync_open(None, None)),
+        ("auto_deal", lambda: tracking.auto_deal(None, None, None, None)),
+        ("prewarm", lambda: tracking.prewarm(None, None, None)),
+    ):
+        with pytest.raises(tracking.Blocked, match="v22_legacy_path_retired"):
+            call()
+    with pytest.raises(wb_mod.WorkbenchError) as we:
+        wb_mod._require_legacy_v21_allowed("prepare_deal")
+    assert we.value.code == "v22_legacy_path_retired"
+
+    # Single shared cross-process OS lock primitive & exact `.writer.lock` filename
+    assert seal.HAND_LOCK_FILENAME == ".writer.lock"
+    assert ".deal_runner.lock" not in (TOOLS_DIR / "astra_deal_runner_v1.py").read_text(encoding="utf-8")
+    assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_deal_runner_v1.py").read_text(encoding="utf-8")
+    assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_hold_reviewer_v1.py").read_text(encoding="utf-8")
+    assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_dossier_maintenance_v1.py").read_text(encoding="utf-8")
+    assert "_seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_player_dossier_v1.py").read_text(encoding="utf-8")
+
+    # Real cross-process lock contention across deal_runner, dossier.writer, and maintenance sidecar
+    hand_dir = tmp_path / "dossiers" / "Deribit_BTC_LOCK" / "hands" / "hand_lock_001"
+    hand_dir.mkdir(parents=True, exist_ok=True)
+    status_path = tmp_path / "public_status.json"
+    status_path.write_text(
+        json.dumps({"hand_admission_rejects": {"hand_lock_001": {"dossier_id": "Deribit_BTC_LOCK", "kind": "TRANSIENT"}}}),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                f"import sys, time\nsys.path.insert(0, {str(TOOLS_DIR)!r})\n"
+                "import astra_decision_seal_v1 as seal\nfrom pathlib import Path\n"
+                f"with seal.hand_exclusive_lock(Path({str(hand_dir)!r}), timeout_s=5.0):\n"
+                "    print('LOCKED', flush=True)\n"
+                "    time.sleep(1.5)\n"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = proc.stdout.readline().strip() if proc.stdout is not None else ""
+        assert ready == "LOCKED", proc.stderr.read() if proc.stderr else ""
+        res = deal_runner.advance_hand(
+            hand_dir,
+            llm_config={"endpoint": "http://127.0.0.1:9/v1", "model": "x"},
+            prompt_spec={"prompt_version": "v22", "system_prompt": "s"},
+        )
+        assert res["status"] == "HAND_LOCKED_BUSY"
+        with pytest.raises(BlockingIOError):
+            with dossier.writer(hand_dir, timeout_s=0.0):
+                pass
+        maint = maintenance.archive_hand_admission_rejects(tmp_path, exec_status_path=status_path)
+        assert maint["archived"] == 0
+    finally:
+        proc.wait(timeout=5)

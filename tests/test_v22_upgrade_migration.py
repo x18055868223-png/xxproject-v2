@@ -158,17 +158,37 @@ def test_upgrade_and_rollback_between_baseline_and_v22(
         spot_usd=62_000,
     )
 
-    # Upgrade to V2.2.0
+    # Upgrade to V2.2.0 with active systemd simulation: verify V2.1 units stopped, disabled & removed
+    systemd_dst = prefix / "etc" / "systemd" / "system"
+    for retired in v22_deployer.V21_RETIRED_UNITS:
+        assert (systemd_dst / retired).is_file(), f"expected {retired} before upgrade"
+    fake_systemctl_calls: list[list[str]] = []
     assert v22_deployer.cmd_preflight(pkg_v22, prefix)["ok"] is True
-    inst_v22 = v22_deployer.cmd_install(pkg_v22, prefix, apply_units=True, no_systemd=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(v22_deployer, "_is_system_root", lambda _p: True)
+        mp.setattr(
+            v22_deployer.subprocess,
+            "run",
+            lambda cmd, **_kw: fake_systemctl_calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "active\n", ""),
+        )
+        mp.setattr(v22_deployer, "_validate_systemd_prereqs", lambda *_a, **_kw: None)
+        mp.setattr(v22_deployer, "_ensure_materialize_bitnami_writable", lambda *_a, **_kw: None)
+        mp.setattr(v22_deployer, "_restart_managed_daemons", lambda *_a, **_kw: ([], {}))
+        mp.setattr(v22_deployer, "_check_execution_deploy_safety", lambda *_a, **_kw: {})
+        inst_v22 = v22_deployer.cmd_install(
+            pkg_v22, prefix, apply_units=True, no_systemd=False, allow_dirty_release=True
+        )
     assert inst_v22["ok"] is True
     assert inst_v22["previous_release_id"] == rel_old["release_id"]
     assert secret_file.read_text(encoding="utf-8") == "OPENAI_API_KEY=keep-me-across-upgrades\n"
     assert "astra-deal-runner.service" in inst_v22["installed_units"]
     assert "astra-hold-reviewer.service" in inst_v22["installed_units"]
-    systemd_dst = prefix / "etc" / "systemd" / "system"
     for v22_unit in v22_deployer.V22_ONLY_UNITS:
         assert (systemd_dst / v22_unit).is_file(), f"missing {v22_unit} after V2.2 install"
+    for retired in v22_deployer.V21_RETIRED_UNITS:
+        assert not (systemd_dst / retired).exists(), f"retired V2.1 unit still present after upgrade: {retired}"
+        assert ["systemctl", "stop", retired] in fake_systemctl_calls
+        assert ["systemctl", "disable", retired] in fake_systemctl_calls
 
     # Verify idempotent SQLite migration + preserved capital auth + mixed V2.1/V2.2 hand recognition
     migrated_st = v22_store.ExecutionStore(db_path)
@@ -212,14 +232,47 @@ def test_upgrade_and_rollback_between_baseline_and_v22(
         ep = migrated_st.get_active_episode()
         assert ep is not None and ep.hand_id == "hand_v22_direct"
 
-        # Settle cleanly at expiry before rollback (respecting deploy window safety guard)
-        venue.set_server_time(ep.expiry_ms + 1_000)
-        venue.expire_at_settlement(D("62000"))
-        exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=4, dt_ms=1_000)
-        ep_settled = migrated_st.get_episode(ep.episode_id)
-        assert ep_settled is not None and ep_settled.cashflow_settled is True
+        # Cross-gen rollback guard: must BLOCK rollback to V2.1.x while active non-terminal V2.2 episode exists!
+        ep_phase = migrated_st.get_active_episode()
+        assert ep_phase is not None
+        migrated_st.conn.commit()
     finally:
         migrated_st.close()
+
+    for unsafe_phase in ("ARMED", "IN_POSITION", "TP_MANAGED"):
+        conn_w = sqlite3.connect(str(db_path))
+        conn_w.execute("UPDATE episodes SET phase=?, cashflow_settled=0 WHERE episode_id=?", (unsafe_phase, ep_phase.episode_id))
+        conn_w.commit()
+        conn_w.close()
+        (state_dir / "public_status.json").unlink(missing_ok=True)
+        with pytest.raises(RuntimeError, match="UNSAFE_CROSS_GEN_ROLLBACK_ACTIVE_EPISODE"):
+            v22_deployer.cmd_rollback(prefix, apply_units=True, no_systemd=True)
+
+    # Settle cleanly at expiry before rollback (respecting deploy window safety guard)
+    migrated_st2 = v22_store.ExecutionStore(db_path)
+    try:
+        conn_r = sqlite3.connect(str(db_path))
+        conn_r.execute("UPDATE episodes SET phase='TP_MANAGED', cashflow_settled=0 WHERE episode_id=?", (ep_phase.episode_id,))
+        conn_r.commit()
+        conn_r.close()
+        venue.set_server_time(ep.expiry_ms + 1_000)
+        venue.expire_at_settlement(D("62000"))
+        coord_settle = v22_coord.ExecutionCoordinator(
+            mode="TESTNET",
+            env_tag="tn",
+            subaccount_id="sub-tn-1",
+            store=migrated_st2,
+            adapter=adp,
+            status_path=state_dir / "public_status.json",
+            dossier_root=dos_root,
+            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1")),
+        )
+        coord_settle.startup_init(now_ms=ep.expiry_ms + 1_000)
+        exec_p2._drive(coord_settle, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=4, dt_ms=1_000)
+        ep_settled = migrated_st2.get_episode(ep.episode_id)
+        assert ep_settled is not None and ep_settled.cashflow_settled is True
+    finally:
+        migrated_st2.close()
 
     # Stop coordinator footprint before post-settle rollback check
     (state_dir / "public_status.json").unlink(missing_ok=True)
@@ -231,7 +284,42 @@ def test_upgrade_and_rollback_between_baseline_and_v22(
     assert v22_deployer.cmd_status(prefix)["current"] == rel_old["release_id"]
     for v22_unit in v22_deployer.V22_ONLY_UNITS:
         assert not (systemd_dst / v22_unit).exists(), f"orphaned {v22_unit} survived rollback to {baseline_tag}"
+    for retired_u in v22_deployer.V21_RETIRED_UNITS:
+        assert (systemd_dst / retired_u).is_file(), f"V2.1 unit {retired_u} not restored on rollback"
     assert secret_file.read_text(encoding="utf-8") == "OPENAI_API_KEY=keep-me-across-upgrades\n"
+
+    # Explicit --force-active-rollback bypasses the cross-gen active-episode guard when operator confirms
+    if baseline_commit == "ec70314":
+        rb_up = v22_deployer.cmd_install(pkg_v22, prefix, apply_units=True, no_systemd=True)
+        assert rb_up["ok"] is True
+        conn_f = sqlite3.connect(str(db_path))
+        conn_f.execute("UPDATE episodes SET phase='TP_MANAGED', cashflow_settled=0 WHERE episode_id=?", (ep_phase.episode_id,))
+        conn_f.commit()
+        conn_f.close()
+        rb_forced = v22_deployer.cmd_rollback(
+            prefix, to_release=rel_old["release_id"], apply_units=True, no_systemd=True, force_active_rollback=True
+        )
+        assert rb_forced["ok"] is True and rb_forced.get("force_active_rollback") is True
+        assert len(rb_forced.get("forced_unsettled_episodes") or []) == 1
+        conn_f2 = sqlite3.connect(str(db_path))
+        conn_f2.execute("UPDATE episodes SET cashflow_settled=1 WHERE episode_id=?", (ep_phase.episode_id,))
+        conn_f2.commit()
+        conn_f2.close()
+
+        # Fail-closed check: corrupt/unreadable SQLite also blocks cross-gen rollback unless forced
+        rb_up2 = v22_deployer.cmd_install(pkg_v22, prefix, apply_units=True, no_systemd=True)
+        assert rb_up2["ok"] is True
+        saved_db_bytes = db_path.read_bytes()
+        try:
+            db_path.write_bytes(b"corrupt-sqlite-header")
+            with pytest.raises(RuntimeError, match="UNSAFE_CROSS_GEN_ROLLBACK_DB_UNREADABLE"):
+                v22_deployer.cmd_rollback(prefix, apply_units=True, no_systemd=True)
+            rb_corrupt_forced = v22_deployer.cmd_rollback(
+                prefix, to_release=rel_old["release_id"], apply_units=True, no_systemd=True, force_active_rollback=True
+            )
+            assert rb_corrupt_forced["ok"] is True and rb_corrupt_forced.get("force_active_rollback") is True
+        finally:
+            db_path.write_bytes(saved_db_bytes)
 
     # Old ExecutionStore still opens migrated DB cleanly after rollback
     old_st_after = old_store_mod.ExecutionStore(db_path)

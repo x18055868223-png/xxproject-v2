@@ -6,14 +6,17 @@ imports workbench, shadow-tracking, research-archive, or LLM review modules.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any
 
 
@@ -43,14 +46,89 @@ CONTRACT_FIELDS = (
     "expiry_ms",
 )
 VALID_M1_INVALIDATIONS = frozenset({"new_entry", "entry_not_returned"})
+HAND_LOCK_FILENAME = ".writer.lock"
 
 _SEAL_CACHE_LOCK = threading.Lock()
 _SEAL_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], dict[str, Any]] = {}
 _SEAL_CACHE_MAX = 64
+_HELD_LOCK_STATE = threading.local()
 
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def sha_matches(data: bytes, expected: Any) -> bool:
+    """Compare raw SHA-256 first, falling back to LF-normalized bytes for CRLF checkouts."""
+    if not isinstance(expected, str) or not expected:
+        return False
+    if sha(data) == expected:
+        return True
+    return b"\r\n" in data and sha(data.replace(b"\r\n", b"\n")) == expected
+
+
+@contextmanager
+def hand_exclusive_lock(
+    target_dir: Path,
+    *,
+    timeout_s: float = 0.0,
+    poll_interval_s: float = 0.025,
+) -> Iterator[Path]:
+    """Single cross-process & cross-thread exclusive advisory OS file lock (`.writer.lock`)."""
+    lock_path = Path(target_dir) / HAND_LOCK_FILENAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    held: dict[str, int] | None = getattr(_HELD_LOCK_STATE, "depths", None)
+    if held is None:
+        held = {}
+        _HELD_LOCK_STATE.depths = held
+    key_str = str(lock_path.resolve())
+    depth = held.get(key_str, 0)
+    if depth > 0:
+        held[key_str] = depth + 1
+        try:
+            yield lock_path
+        finally:
+            held[key_str] = depth
+        return
+
+    with lock_path.open("a+b") as lock_fh:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        sleep_s = max(0.005, float(poll_interval_s))
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError, OSError) as exc:
+                if time.monotonic() >= deadline:
+                    if isinstance(exc, BlockingIOError):
+                        raise
+                    raise BlockingIOError(f"hand lock busy: {lock_path}") from exc
+                time.sleep(sleep_s)
+        held[key_str] = 1
+        try:
+            yield lock_path
+        finally:
+            held.pop(key_str, None)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
 
 
 def encode(value: Any) -> bytes:
@@ -81,15 +159,22 @@ def decision_projection(attempt: Mapping[str, Any]) -> dict[str, Any]:
     return decision
 
 
-def verdict_digest(hand: Path, attempt: Mapping[str, Any], plan_bytes: bytes | None) -> str:
+def verdict_digest(hand: Path, attempt: Mapping[str, Any], plan_bytes: bytes | None, *, lf_normalize: bool = False) -> str:
     evidence = hand / "evidence"
+    exp_bytes = (hand / "expected.json").read_bytes()
+    id_bytes = (evidence / "identity.json").read_bytes()
+    p_bytes = plan_bytes
+    if lf_normalize:
+        exp_bytes = exp_bytes.replace(b"\r\n", b"\n")
+        id_bytes = id_bytes.replace(b"\r\n", b"\n")
+        p_bytes = p_bytes.replace(b"\r\n", b"\n") if p_bytes is not None else None
     return sha(
         encode(
             {
                 "attempt": {k: v for k, v in attempt.items() if k != "verdict_sha256"},
-                "expected_sha256": sha((hand / "expected.json").read_bytes()),
-                "evidence_sha256": sha((evidence / "identity.json").read_bytes()),
-                "condition_plan_sha256": sha(plan_bytes) if plan_bytes is not None else None,
+                "expected_sha256": sha(exp_bytes),
+                "evidence_sha256": sha(id_bytes),
+                "condition_plan_sha256": sha(p_bytes) if p_bytes is not None else None,
             }
         )
     )
@@ -126,26 +211,31 @@ def verify_frozen_verdict(
         or request.get("verdict_seal") != VERDICT_SEAL
         or attempt.get("verdict_interface") != (expected.get("plan") or {}).get("verdict_interface")
         or req_bytes is None
-        or sha(raw) != attempt.get("raw_sha256")
+        or not sha_matches(raw, attempt.get("raw_sha256"))
     ):
         raise ValueError("frozen verdict identity mismatch")
     evidence = hand / "evidence"
     meta = _read_json(evidence / "identity.json")
+    full_raw_path = bundle / "response.full.raw"
     if (
-        sha(req_bytes) != attempt.get("request_sha256")
+        not sha_matches(req_bytes, attempt.get("request_sha256"))
         or (
             "full_raw_sha256" in attempt
-            and sha((bundle / "response.full.raw").read_bytes()) != attempt["full_raw_sha256"]
+            and not sha_matches(full_raw_path.read_bytes(), attempt["full_raw_sha256"])
         )
-        or sha((evidence / "input.md").read_bytes()) != meta.get("input_sha256")
-        or sha((evidence / "source.json").read_bytes()) != meta.get("source_sha256")
+        or not sha_matches((evidence / "input.md").read_bytes(), meta.get("input_sha256"))
+        or not sha_matches((evidence / "source.json").read_bytes(), meta.get("source_sha256"))
     ):
         raise ValueError("frozen verdict evidence mismatch")
     path = bundle / "condition_plan.json"
     plan_bytes = path.read_bytes() if path.is_file() else None
     action = ((attempt.get("judgment") or {}) if isinstance(attempt.get("judgment"), Mapping) else {}).get("action")
-    if (action == "Accept") != (plan_bytes is not None) or verdict_digest(hand, attempt, plan_bytes) != attempt.get("verdict_sha256"):
+    if (action == "Accept") != (plan_bytes is not None):
         raise ValueError("frozen verdict or condition plan integrity mismatch")
+    expected_vsha = attempt.get("verdict_sha256")
+    if verdict_digest(hand, attempt, plan_bytes) != expected_vsha:
+        if verdict_digest(hand, attempt, plan_bytes, lf_normalize=True) != expected_vsha:
+            raise ValueError("frozen verdict or condition plan integrity mismatch")
     return json.loads(plan_bytes.decode("utf-8")) if plan_bytes is not None else None
 
 
@@ -290,7 +380,7 @@ def verify_sealed_hand_decision(
     if decision_projection(attempt) != dec:
         raise ValueError("decision.json projection differs from sealed attempt.json")
     raw = (bundle / "response.raw").read_bytes()
-    if sha(raw) != dec.get("raw_sha256"):
+    if not sha_matches(raw, dec.get("raw_sha256")):
         raise ValueError("response.raw hash mismatch")
 
     cond_plan = verify_frozen_verdict(hand, attempt, raw)

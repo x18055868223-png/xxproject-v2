@@ -79,19 +79,19 @@ MANAGED_DAEMON_SERVICES = (
 )
 
 MANAGED_TIMERS = (
+    "astra-deal-runner.timer",
+    "astra-dossier-maintenance.timer",
+    "astra-hold-reviewer.timer",
     "astra-kpf-light.timer",
     "astra-log-retention.timer",
     "astra-map-data.timer",
-    "astra-player-deal.timer",
-    "astra-player-prewarm.timer",
     "astra-player-settle.timer",
-    "astra-player-sync.timer",
-    "astra-player-check.timer",
     "astra-research-archive.timer",
     "signal-audit-materialize.timer",
 )
 
 WINDOW_GUARD_UNITS = (
+    "astra-deal-runner.service",
     "astra-player-deal.service",
     "astra-player-settle.service",
 )
@@ -680,6 +680,14 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
     }
 
 
+def _expected_env_file_mode(filename: str) -> int:
+    if filename.endswith(".json"):
+        return 0o644
+    if "llm" in filename or "workbench" in filename or "exec-coordinator" in filename:
+        return 0o600
+    return 0o640
+
+
 def _install_env_examples(release_dir: Path, prefix: Path) -> list[str]:
     created: list[str] = []
     for src_rel, dst_rel in ENV_TEMPLATES.items():
@@ -690,14 +698,7 @@ def _install_env_examples(release_dir: Path, prefix: Path) -> list[str]:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 _chmod_posix(dst.parent, 0o755)
             shutil.copy2(src, dst)
-            if os.name != "nt":
-                if dst.name.endswith(".json"):
-                    mode = 0o644
-                elif "llm" in dst.name or "workbench" in dst.name:
-                    mode = 0o600
-                else:
-                    mode = 0o640
-                os.chmod(dst, mode)
+            _chmod_posix(dst, _expected_env_file_mode(dst.name))
             created.append(dst_rel)
     return created
 
@@ -1083,6 +1084,16 @@ def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefi
 
 
 PLAYER_CHECK_UNITS = ("astra-player-check.timer", "astra-player-check.service")
+V21_RETIRED_UNITS = (
+    "astra-player-deal.timer",
+    "astra-player-deal.service",
+    "astra-player-prewarm.timer",
+    "astra-player-prewarm.service",
+    "astra-player-sync.timer",
+    "astra-player-sync.service",
+    "astra-player-check.timer",
+    "astra-player-check.service",
+)
 V22_ONLY_UNITS = (
     "astra-deal-runner.timer",
     "astra-deal-runner.service",
@@ -1095,18 +1106,32 @@ V22_ONLY_UNITS = (
 
 @contextmanager
 def _fenced_player_check_switch(release_dir, prefix, *, apply_units, no_systemd, restart_services):
-    """Quiesce both player lanes and restore the prior schedule if the switch fails."""
+    """Quiesce outgoing player timers/workers and restore the prior schedule if the switch fails."""
     installed = prefix / "etc" / "systemd" / "system"
     target = release_dir / "deploy" / "xxproject_server" / "systemd_units_unified"
     timer, service = PLAYER_CHECK_UNITS
-    if not _is_system_root(prefix) or not ((installed / timer).is_file() or (target / timer).is_file()):
+    gen_units = (*V21_RETIRED_UNITS, *V22_ONLY_UNITS)
+    installed_gen = {u for u in gen_units if (installed / u).is_file()}
+    target_gen = {u for u in gen_units if (target / u).is_file()}
+    needs_fence = _is_system_root(prefix) and (
+        (installed / timer).is_file() or (target / timer).is_file() or installed_gen != target_gen
+    )
+    if not needs_fence:
         yield []
         return
     if not apply_units or no_systemd or not restart_services:
         raise RuntimeError("PLAYER_CHECK_SWITCH_REQUIRES_SYSTEMD_RESTART")
 
-    timers = ("astra-player-sync.timer", timer)
-    workers = ("astra-player-sync.service", service)
+    timers = (
+        "astra-player-sync.timer",
+        timer,
+        "astra-player-deal.timer",
+        "astra-player-prewarm.timer",
+        "astra-deal-runner.timer",
+        "astra-hold-reviewer.timer",
+        "astra-dossier-maintenance.timer",
+    )
+    workers = tuple(t[:-len(".timer")] + ".service" for t in timers)
     old_timers = [name for name in timers if (installed / name).is_file()]
     old_workers = [name for name in workers if (installed / name).is_file()]
     active = [name for name in old_timers if subprocess.run(
@@ -1210,19 +1235,18 @@ def _install_systemd_units(
             execution_enabled=execution_enabled,
             initializing_execution=execution_enabled and not (unit_dst_dir / coord_unit_src.name).exists(),
         )
-    # Rollback to older releases retires units not shipped by the target release.
+    # Retire units not shipped by the target release (V2.1 units on forward upgrade, V2.2 units on rollback).
     check_timer, _ = PLAYER_CHECK_UNITS
-    if not (unit_src_dir / check_timer).is_file() and (unit_dst_dir / check_timer).is_file():
-        if not no_systemd and _is_system_root(prefix):
-            subprocess.run(["systemctl", "disable", check_timer], check=True)
-        for unit in PLAYER_CHECK_UNITS:
-            (unit_dst_dir / unit).unlink(missing_ok=True)
-    for unit in V22_ONLY_UNITS:
+    retired_candidates: list[str] = []
+    for unit in (*V21_RETIRED_UNITS, *V22_ONLY_UNITS):
+        if unit not in retired_candidates:
+            retired_candidates.append(unit)
+    for unit in retired_candidates:
         dst_u = unit_dst_dir / unit
         if not (unit_src_dir / unit).is_file() and dst_u.is_file():
-            if not no_systemd and os.name != "nt" and _is_system_root(prefix):
+            if not no_systemd and _is_system_root(prefix):
                 subprocess.run(["systemctl", "stop", unit], check=False)
-                subprocess.run(["systemctl", "disable", unit], check=False)
+                subprocess.run(["systemctl", "disable", unit], check=(unit == check_timer))
             dst_u.unlink(missing_ok=True)
     for src in sorted(unit_src_dir.iterdir()):
         if src.is_file() and src.suffix in {".service", ".timer"}:
@@ -1423,6 +1447,81 @@ def _has_no_in_flight_commands(db_path: Path) -> bool:
     """True only when SQLite proves 0 commands in UNKNOWN/OPEN states."""
     clean, tp_open = _inspect_sqlite_in_flight_commands(db_path)
     return clean and tp_open == 0
+
+
+def _inspect_unsettled_episodes(db_path: Path) -> list[dict[str, Any]]:
+    """Return unsettled episodes or non-terminal commands from SQLite without writing; fail-closed on DB errors."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
+    except Exception as exc:
+        raise RuntimeError(f"UNSAFE_CROSS_GEN_ROLLBACK_DB_UNREADABLE: {db_path}: {exc}") from exc
+    try:
+        ep_rows = conn.execute(
+            "SELECT episode_id, hand_id, dossier_id, phase, p5_episode_id "
+            "FROM episodes WHERE cashflow_settled=0"
+        ).fetchall()
+        out = [
+            {
+                "episode_id": str(r[0]),
+                "hand_id": str(r[1]),
+                "dossier_id": str(r[2]),
+                "phase": str(r[3]),
+                "p5_episode_id": str(r[4] or ""),
+            }
+            for r in ep_rows
+        ]
+        cmd_rows = conn.execute(
+            "SELECT cmd_id, episode_id, purpose, status FROM commands "
+            "WHERE status IN ('PREPARED_UNKNOWN','SUBMIT_UNKNOWN','OPEN','CANCEL_UNKNOWN')"
+        ).fetchall()
+        for r in cmd_rows:
+            out.append(
+                {
+                    "episode_id": str(r[1] or r[0]),
+                    "hand_id": "",
+                    "dossier_id": "",
+                    "phase": f"CMD_{r[2]}_{r[3]}",
+                    "p5_episode_id": "",
+                }
+            )
+        return out
+    except Exception as exc:
+        raise RuntimeError(f"UNSAFE_CROSS_GEN_ROLLBACK_DB_UNREADABLE: {db_path}: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _check_cross_gen_rollback_safety(
+    prefix: Path,
+    target_dir: Path,
+    *,
+    force_active_rollback: bool = False,
+) -> dict[str, Any] | None:
+    """Block rolling back from V2.2+ to pre-V2.2 when unsettled/unknown DB state exists unless forced."""
+    is_pre_v22_target = not (target_dir / "tools" / "astra_deal_runner_v1.py").is_file()
+    if not is_pre_v22_target:
+        return None
+    db_path = prefix / "var" / "lib" / "xxproject" / "execution" / "exec_store.sqlite"
+    if not db_path.is_file():
+        return None
+    try:
+        unsettled = _inspect_unsettled_episodes(db_path)
+    except RuntimeError as exc:
+        if not force_active_rollback:
+            raise
+        return {"forced": True, "unsettled_episodes": [{"episode_id": "UNREADABLE_DB", "phase": str(exc)}]}
+    if not unsettled:
+        return None
+    if not force_active_rollback:
+        summary = ", ".join(f"{ep['episode_id']}:{ep['phase']}" for ep in unsettled)
+        raise RuntimeError(
+            "UNSAFE_CROSS_GEN_ROLLBACK_ACTIVE_EPISODE: cannot roll back to pre-V2.2 release "
+            f"{target_dir.name} while unsettled episode(s) or pending commands remain ({summary}); "
+            "settle/flatten first or pass --force-active-rollback"
+        )
+    return {"forced": True, "unsettled_episodes": unsettled}
 
 
 def _check_execution_deploy_safety(
@@ -1729,6 +1828,7 @@ def cmd_rollback(
     restart_services: bool = True,
     with_execution: bool = False,
     allow_window_override: bool = False,
+    force_active_rollback: bool = False,
     now_ms: int | None = None,
     exec_control_url: str | None = None,
     exec_control_token_file: Path | None = None,
@@ -1740,12 +1840,6 @@ def cmd_rollback(
     _validate_systemd_prereqs(prefix, apply_units=apply_units, no_systemd=no_systemd, with_execution=with_execution)
     app_root = _app_root(prefix)
     with _deploy_lock(app_root, action="rollback") as lock_path:
-        _check_execution_deploy_safety(
-            prefix,
-            exec_control_url=exec_control_url,
-            exec_control_token_file=exec_control_token_file,
-            no_systemd=no_systemd,
-        )
         pointers = _read_pointers(app_root)
         cur_id = pointers.get("current")
         target_id = to_release or pointers.get("previous")
@@ -1754,6 +1848,17 @@ def cmd_rollback(
         target_dir = app_root / "releases" / str(target_id)
         if not target_dir.is_dir():
             raise RuntimeError(f"ROLLBACK_TARGET_MISSING: {target_dir}")
+
+        cross_gen_guard = _check_cross_gen_rollback_safety(
+            prefix, target_dir, force_active_rollback=force_active_rollback
+        )
+        if not force_active_rollback:
+            _check_execution_deploy_safety(
+                prefix,
+                exec_control_url=exec_control_url,
+                exec_control_token_file=exec_control_token_file,
+                no_systemd=no_systemd,
+            )
 
         manifest = _verify_release_dir(target_dir)
         _run_import_smoke(target_dir)
@@ -1812,6 +1917,9 @@ def cmd_rollback(
             "etc_configs_preserved": True,
             "ok": True,
         }
+        if isinstance(cross_gen_guard, dict) and cross_gen_guard.get("forced") is True:
+            receipt["force_active_rollback"] = True
+            receipt["forced_unsettled_episodes"] = cross_gen_guard.get("unsettled_episodes") or []
         _append_receipt(app_root, receipt)
         return receipt
 
@@ -1869,6 +1977,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--no-restart", action="store_true")
     p_rb.add_argument("--with-execution", action="store_true")
     p_rb.add_argument("--allow-window-override", action="store_true")
+    p_rb.add_argument("--force-active-rollback", action="store_true")
     p_rb.add_argument("--exec-control-url", default=None)
     p_rb.add_argument("--exec-control-token-file", type=Path, default=None)
 
@@ -1911,6 +2020,7 @@ def main(argv: list[str] | None = None) -> int:
             restart_services=not args.no_restart,
             with_execution=args.with_execution,
             allow_window_override=args.allow_window_override,
+            force_active_rollback=args.force_active_rollback,
             exec_control_url=args.exec_control_url,
             exec_control_token_file=args.exec_control_token_file,
         )

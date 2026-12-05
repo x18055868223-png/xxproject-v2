@@ -144,6 +144,13 @@ else:  # direct CLI execution from tools/
     from astra_workbench_session_v1 import WorkbenchSessions
     import signal_llm_review
 
+_LEGACY_V21_EXECUTION_ALLOWED = False
+
+
+def _require_legacy_v21_allowed(entrypoint: str) -> None:
+    if not _LEGACY_V21_EXECUTION_ALLOWED:
+        raise WorkbenchError(410, "v22_legacy_path_retired", f"{entrypoint} is retired in V2.2")
+
 SCHEMA = "astra_workbench@2.0.0"
 STATE_SCHEMA = "astra_workbench_state@2.0.0"
 TRANSITION_SCHEMA = "astra_workbench_space_gate_transition@2.0.0"
@@ -5804,6 +5811,7 @@ class AstraWorkbench:
         return max(int(deribit_cooldown.remaining_ms(now_ms=now_ms)), pacer_ms, prov_ms)
 
     def _prepare_shadow_deal(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        _require_legacy_v21_allowed("prepare_deal")
         allowed_keys = {"target_expiry_ms", "slot_ms", "candidate_round", "allow_refresh", "input_profile"}
         if not isinstance(body, Mapping) or not (set(body) <= allowed_keys):
             raise WorkbenchError(400, "invalid_shadow_request", "unexpected prepare_deal fields")
@@ -6784,6 +6792,7 @@ class AstraWorkbench:
     def hold_review_locked(self, episode_id: str, idempotency_key: str, *,
                            authorization: str | None) -> dict[str, Any]:
         """One model explanation of a held lock's ledger. Synchronous; one budgeted call."""
+        _require_legacy_v21_allowed("hold_review_locked")
         if not self._authorized(authorization):
             raise WorkbenchError(401, "unauthorized", "valid Authorization: Bearer token is required")
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{8,128}", idempotency_key or ""):

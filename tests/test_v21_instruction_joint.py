@@ -25,6 +25,14 @@ MODEL = "local-responses-fixture"
 PLAN_FILE = "plan.daily_r16.v8_financial_instruction.json"
 
 
+@pytest.fixture(autouse=True)
+def _allow_legacy_v21_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import astra_workbench_v20 as wb_mod
+
+    monkeypatch.setattr(tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    monkeypatch.setattr(wb_mod, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+
+
 def _event(event):
     return b"data: " + json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n\n"
 

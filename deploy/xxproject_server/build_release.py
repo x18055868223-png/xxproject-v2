@@ -55,6 +55,25 @@ EXTRA_TOOLS = [
     "signal_llm_review_canary_release.sh",
 ]
 
+V21_RETIRED_UNITS = (
+    "astra-player-deal.timer",
+    "astra-player-deal.service",
+    "astra-player-prewarm.timer",
+    "astra-player-prewarm.service",
+    "astra-player-sync.timer",
+    "astra-player-sync.service",
+    "astra-player-check.timer",
+    "astra-player-check.service",
+)
+V22_REQUIRED_UNITS = (
+    "astra-deal-runner.timer",
+    "astra-deal-runner.service",
+    "astra-hold-reviewer.timer",
+    "astra-hold-reviewer.service",
+    "astra-dossier-maintenance.timer",
+    "astra-dossier-maintenance.service",
+)
+
 OFFLINE_PATH_SANITIZATIONS: dict[str, list[tuple[str, str]]] = {
     "tools/astra_joint_v11_data.py": [
         (
@@ -321,15 +340,33 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
     if not compatibility["ok"]:
         raise ValueError(f"PLAYER_PLAN_INCOMPATIBLE: {compatibility['detail']}")
 
-    for unit_rel in (
-        "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
-        "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",
-    ):
-        if unit_rel not in content:
-            raise ValueError(f"PLAYER_SYSTEMD_UNIT_MISSING: {unit_rel}")
-        unit_body = content[unit_rel].decode("utf-8", errors="replace")
-        if active_plan_basename not in unit_body:
-            raise ValueError(f"SYSTEMD_PLAYER_PLAN_MISMATCH: {unit_rel} missing {active_plan_basename}")
+    if "deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service" in content:
+        for unit in V21_RETIRED_UNITS:
+            if f"deploy/xxproject_server/systemd_units_unified/{unit}" in content:
+                raise ValueError(f"RETIRED_V21_UNIT_PACKAGED_IN_V22: {unit}")
+        for unit in V22_REQUIRED_UNITS:
+            if f"deploy/xxproject_server/systemd_units_unified/{unit}" not in content:
+                raise ValueError(f"V22_SYSTEMD_UNIT_MISSING: {unit}")
+        deal_body = content["deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service"].decode(
+            "utf-8", errors="replace"
+        )
+        if "astra_deal_runner_v1.py" not in deal_body:
+            raise ValueError("V22_DEAL_RUNNER_UNIT_INVALID")
+        hold_body = content["deploy/xxproject_server/systemd_units_unified/astra-hold-reviewer.service"].decode(
+            "utf-8", errors="replace"
+        )
+        if "--exec-status /var/lib/xxproject/execution/public_status.json" not in hold_body:
+            raise ValueError("V22_HOLD_REVIEWER_UNIT_INVALID")
+    else:
+        for unit_rel in (
+            "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
+            "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",
+        ):
+            if unit_rel not in content:
+                raise ValueError(f"PLAYER_SYSTEMD_UNIT_MISSING: {unit_rel}")
+            unit_body = content[unit_rel].decode("utf-8", errors="replace")
+            if active_plan_basename not in unit_body:
+                raise ValueError(f"SYSTEMD_PLAYER_PLAN_MISMATCH: {unit_rel} missing {active_plan_basename}")
 
     for name in content:
         lower = name.lower()
@@ -394,6 +431,10 @@ def build_release(
 ) -> dict[str, Any]:
     commit, worktree_state = _resolve_commit(root, source_commit, allow_dirty=allow_dirty)
     content, transformations, versions = _collect_entries(root)
+    if "deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service" in content:
+        for unit in V21_RETIRED_UNITS:
+            if f"deploy/xxproject_server/systemd_units_unified/{unit}" in content:
+                raise ValueError(f"RETIRED_V21_UNIT_PACKAGED_IN_V22: {unit}")
     files_meta = {
         name: {"sha256": _sha256(raw), "bytes": len(raw)}
         for name, raw in sorted(content.items())

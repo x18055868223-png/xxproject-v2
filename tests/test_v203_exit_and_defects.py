@@ -263,12 +263,9 @@ def _seed_live_p5_dossier(
 
 
 def test_m1_timer_all_60_phases_zero_extra_deribit_calls_and_fast_consumption(tmp_path: Path, monkeypatch) -> None:
-    timer_text = (ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-check.timer").read_text(
-        encoding="utf-8"
-    )
-    assert "OnCalendar=*:*:05" in timer_text
-    assert "AccuracySec=1s" in timer_text
-    assert "OnCalendar=*:0/5" not in timer_text
+    monkeypatch.setattr(player_tracking, "_LEGACY_V21_EXECUTION_ALLOWED", True)
+    retired_timer = ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-player-check.timer"
+    assert not retired_timer.exists(), "astra-player-check.timer is retired in V2.2 (replaced by in-process M1)"
 
     # Verify across ALL 60 entry minutes (0..59): every frozen 5m check tick matures at T+60s and
     # runs at the next UTC *:MM:05 tick -> uniform 5s scheduling lag across all 5 phase residues.

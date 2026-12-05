@@ -459,10 +459,29 @@ MANAGED_DAEMON_SERVICES = (
 )
 MANAGED_TIMERS = (
     "astra-research-archive.timer",
+    "astra-deal-runner.timer",
+    "astra-hold-reviewer.timer",
+    "astra-dossier-maintenance.timer",
+    "astra-player-settle.timer",
+    "astra-map-data.timer",
+    "astra-kpf-light.timer",
+    "astra-log-retention.timer",
+    "signal-audit-materialize.timer",
+)
+V22_ONLY_TIMERS = (
+    "astra-deal-runner.timer",
+    "astra-hold-reviewer.timer",
+    "astra-dossier-maintenance.timer",
+)
+V21_RETIRED_TIMERS = (
+    "astra-player-deal.timer",
+    "astra-player-prewarm.timer",
     "astra-player-sync.timer",
     "astra-player-check.timer",
-    "astra-player-prewarm.timer",
-    "astra-player-deal.timer",
+)
+V21_MANAGED_TIMERS = (
+    "astra-research-archive.timer",
+    *V21_RETIRED_TIMERS,
     "astra-player-settle.timer",
     "astra-map-data.timer",
     "astra-kpf-light.timer",
@@ -476,10 +495,17 @@ def _check_systemd_units(
     *,
     include_execution: bool = False,
     expected_exec_mode: str = "SHADOW_ONLY",
+    systemd_dir: Path | None = None,
 ) -> dict[str, Any]:
     if os.name == "nt":
         return {"ok": True, "skipped": "windows"}
     expected_release = release_dir.resolve() if release_dir and release_dir.exists() else None
+    is_v22 = (
+        expected_release is None
+        or (expected_release / "tools" / "astra_deal_runner_v1.py").is_file()
+    )
+    expected_timers = MANAGED_TIMERS if is_v22 else V21_MANAGED_TIMERS
+    forbidden_timers = V21_RETIRED_TIMERS if is_v22 else V22_ONLY_TIMERS
     daemons: dict[str, Any] = {}
     timers: dict[str, str] = {}
     failures: list[str] = []
@@ -521,14 +547,26 @@ def _check_systemd_units(
                     else f"daemon_release_mismatch:{unit}"
                 )
         daemons[unit] = {"status": status, "pid": pid, "cwd": cwd_str, "cwd_ok": cwd_ok}
-    for timer in MANAGED_TIMERS:
+    unit_etc_dir = systemd_dir or Path("/etc/systemd/system")
+    for timer in expected_timers:
         res = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
         timers[timer] = status
         if status != "active":
             failures.append(f"timer_inactive:{timer}:{status}")
+        if unit_etc_dir.is_dir() and not (unit_etc_dir / timer).is_file():
+            failures.append(f"timer_unit_missing:{timer}")
+    for timer in forbidden_timers:
+        res = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
+        status = res.stdout.strip() or "unknown"
+        timers[timer] = status
+        if status == "active":
+            failures.append(f"retired_timer_still_active:{timer}:{status}")
+        if unit_etc_dir.is_dir() and (unit_etc_dir / timer).is_file():
+            failures.append(f"retired_timer_unit_present:{timer}")
     return {
         "ok": not failures,
+        "generation": "v2.2" if is_v22 else "v2.1",
         "failures": failures,
         "daemons": daemons,
         "timers": timers,
