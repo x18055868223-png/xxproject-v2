@@ -576,13 +576,14 @@ class Deribit:
         priority: str = "background",
     ) -> Any:
         is_fg = str(priority or "background").lower() in {"foreground", "high", "formal", "quote"}
+        req_lane = "foreground" if is_fg else "background"
         if self._live_transport:
-            rem_ms = deribit_cooldown.remaining_ms()
+            rem_ms = deribit_cooldown.remaining_ms(lane=req_lane)
             if rem_ms > 0:
                 max_wait_ms = int(self.max_cooldown_wait_s * 1000)
                 if allow_retry and (is_fg or self.min_book_interval_s > 0) and max_wait_ms > 0 and rem_ms <= max_wait_ms:
                     self._sleep((rem_ms / 1000.0) + 0.25)
-                    rem_ms = deribit_cooldown.remaining_ms()
+                    rem_ms = deribit_cooldown.remaining_ms(lane=req_lane)
                 if rem_ms > 0:
                     raise ValueError("DERIBIT_HTTP_429 cooldown active")
         attempts = 2 if allow_retry else 1
@@ -605,7 +606,7 @@ class Deribit:
                         priority="foreground" if is_fg else "background",
                         sleep=self._sleep,
                     )
-                    if deribit_cooldown.remaining_ms() > 0:
+                    if deribit_cooldown.remaining_ms(lane=req_lane) > 0:
                         raise ValueError("DERIBIT_HTTP_429 cooldown active")
                 if not is_fg and self._last_book_mono is not None:
                     wait_s = self._last_book_mono + self.min_book_interval_s - self._monotonic()
@@ -623,6 +624,7 @@ class Deribit:
                         source="astra_research_archive",
                         reason="DERIBIT_HTTP_429",
                         now_ms=now_cd_ms,
+                        lane=req_lane,
                     )
                     if (allow_retry and attempt == 0 and (is_fg or self.min_book_interval_s > 0)
                             and self._rate_limit_waits_used < self.max_rate_limit_waits):

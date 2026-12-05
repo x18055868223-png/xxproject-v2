@@ -974,6 +974,10 @@ class P5DecisionContract:
     read_error: str | None = None
     # (frozen condition hash, observation time, publication time) from native checker receipts.
     mechanical_checks: tuple[tuple[str, int, int], ...] = ()
+    direct_sealed: bool = False
+    m1_invalidation: str | None = None
+    m1_check_interval_ms: int = 300_000
+    require_outside_at_t0: bool = True
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1121,12 @@ class EpisodeState:
     rx_attempts: int = 0
     last_lx_attempt_ms: int = 0
     alerts: tuple[str, ...] = ()
+    m1_invalidation: str | None = None
+    m1_check_interval_ms: int = 300_000
+    m1_entry_at_ms: int | None = None
+    m1_entry_index_usd: Decimal | None = None
+    m1_last_checked_at_ms: int | None = None
+    m1_triggered_at_ms: int | None = None
 
 
 class ActionType(str, Enum):
@@ -1176,6 +1186,10 @@ class EpisodePatch:
     cashflow_settled: bool
     terminal_outcome: str | None
     alerts: tuple[str, ...]
+    m1_entry_at_ms: int | None = None
+    m1_entry_index_usd: Decimal | None = None
+    m1_last_checked_at_ms: int | None = None
+    m1_triggered_at_ms: int | None = None
 
 
 @dataclass(frozen=True)

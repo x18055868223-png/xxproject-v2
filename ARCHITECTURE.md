@@ -1,5 +1,20 @@
 # ARCHITECTURE — Production Pipeline, Authorities & Module Boundaries
 
+## V2.2.0 Governed Architecture (Root Causes R1–R5 Resolved)
+
+V2.2.0 consolidates formal business execution onto a Workbench-free, non-blocking, single-authority critical path while preserving all financial rules and read-only sidecars (`signal-producer`, `gexmonitorapi`, `signal-audit-materialize`, Workbench v3 UI):
+
+1. **Direct Sealed Admission (`tools/astra_decision_seal_v1.py`, `tools/astra_execution_coordinator_v1.py`)**: Coordinator consumes sealed `financial-verdict-frozen@1` decisions directly from `hands/<hand_id>/decision.json` (`attempt.json`, `request.json`, `response.raw`, `condition_plan.json`) using pure-stdlib verification + mtime/size-keyed `_SEAL_CACHE` without importing `astra_player_dossier_v1` or consulting Workbench / `LockedCandidateStore` / `tracking/link.json`. Legacy `tracking/link.json` V2.1 hands remain readable through the same admission boundary (`DIRECT_SEALED` vs `LINKED`), with `SPOT_NOT_STRICTLY_OUTSIDE_SHORT` enforced at both ADMIT and EP.
+2. **Non-Blocking In-Process M1 (`tools/astra_player_condition_v1.py`, `tools/astra_path_math_v1.py`, `ExecutionCoordinator._run_in_process_m1_check`)**: Mechanical invalidation runs directly inside Coordinator (`m1_*` SQLite columns + idempotent `ALTER TABLE` migration, `M1_CHECK` critical evidence, `active_episode.m1_status` in `public_status.json`). Index bars fetch on a bounded daemon thread (`3.0s` join, short-timeout `DeribitRestAdapter.get_index_chart_data`, `15s` failure cooldown) so slow HTTP/LLM/P5 never blocks TP, M1, or `NAKED_SHORT_BREACH` exits.
+3. **Isolated Deal Runner, Shared Transport & Cooldown Lanes (`astra_deal_runner_v1.py`, `astra_llm_transport_v1.py`, `astra_market_snapshot_v1.py`, `astra_deribit_public_v1.py`, `astra_deribit_cooldown_v1.py`)**:
+   - `astra_llm_transport_v1` provides single-authority SSE streaming (`300s` idle timeout, TCP `SO_KEEPALIVE`) and SNTP clock check (`<=5_000ms` skew) for both deal issuance and P5 review.
+   - `astra_deal_runner_v1` enforces per-hand non-blocking locks (`_acquire_hand_lock`), `<300s` retry budget, `DELIVERY_UNKNOWN` / in-flight `DISPATCHED` idempotency fences, and safe `PARSE_FAILED` replay handling.
+   - `astra_deribit_cooldown_v1` isolates `lane="foreground"` from background 429s across all producers, archive samplers, and Workbench expiry-gamma workers.
+4. **Isolated P5 Hold Reviewer & Maintenance (`tools/astra_hold_reviewer_v1.py`, `tools/astra_dossier_maintenance_v1.py`)**:
+   - `astra-hold-reviewer.service` (`User=bitnami`) reads Coordinator's `0o644` `public_status.json` (`_episode_from_public_status`) instead of `0o600` `exec_store.sqlite`, verifies `decision.json`, and enforces strict dual-proof `AI_REVOKE` (`POST_ES_POSITION` + `CONFIRMED_TOUCHED`) before writing `hands/<hand_id>/events/`.
+   - `astra-dossier-maintenance.service` archives `hand_admission_rejects` passively without affecting critical execution paths.
+5. **Cognitive Freedom Boundary (`tools/cognitive/`, `deploy/cognitive/active.json`)**: `CognitivePlugin` separates evidence rendering, FHS/Bayesian/EV modeling, prompts, and optional `cognitive_notes` from sealing, transport, and execution infrastructure.
+
 ## V2.1 candidate delivery path
 
 The packaged deal and prewarm units select immutable Plan `daily_r16@8`. The request builder loads the cognitive Prompt from `deploy/player_dossier/initial_prompt.json`. The initial market packet, model, attempt, clocks and candidate contracts are bound to the request. `tools/astra_financial_instruction.py` supplies one named Responses function, `deliver_verdict`. It offers only the candidates frozen for that hand. A hand with no candidates offers Reject and Unknown.

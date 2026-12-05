@@ -54,7 +54,13 @@ CORE_IMPORT_MODULES = [
     "materialize_signal_cards",
     "xxproject_server_health_v1",
 ]
-OPTIONAL_EXEC_IMPORT_MODULES = ("astra_execution_coordinator_v1",)
+OPTIONAL_EXEC_IMPORT_MODULES = (
+    "astra_execution_coordinator_v1",
+    "astra_decision_seal_v1",
+    "astra_deal_runner_v1",
+    "astra_hold_reviewer_v1",
+    "astra_dossier_maintenance_v1",
+)
 
 ENV_TEMPLATES = {
     "deploy/signal_producer/signal-producer.env.example": "etc/signal-audit/signal-producer.env",
@@ -1077,6 +1083,14 @@ def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefi
 
 
 PLAYER_CHECK_UNITS = ("astra-player-check.timer", "astra-player-check.service")
+V22_ONLY_UNITS = (
+    "astra-deal-runner.timer",
+    "astra-deal-runner.service",
+    "astra-hold-reviewer.timer",
+    "astra-hold-reviewer.service",
+    "astra-dossier-maintenance.timer",
+    "astra-dossier-maintenance.service",
+)
 
 
 @contextmanager
@@ -1196,13 +1210,20 @@ def _install_systemd_units(
             execution_enabled=execution_enabled,
             initializing_execution=execution_enabled and not (unit_dst_dir / coord_unit_src.name).exists(),
         )
-    # Rollback to the single-worker release retires only the units introduced for the split.
+    # Rollback to older releases retires units not shipped by the target release.
     check_timer, _ = PLAYER_CHECK_UNITS
     if not (unit_src_dir / check_timer).is_file() and (unit_dst_dir / check_timer).is_file():
         if not no_systemd and _is_system_root(prefix):
             subprocess.run(["systemctl", "disable", check_timer], check=True)
         for unit in PLAYER_CHECK_UNITS:
             (unit_dst_dir / unit).unlink(missing_ok=True)
+    for unit in V22_ONLY_UNITS:
+        dst_u = unit_dst_dir / unit
+        if not (unit_src_dir / unit).is_file() and dst_u.is_file():
+            if not no_systemd and os.name != "nt" and _is_system_root(prefix):
+                subprocess.run(["systemctl", "stop", unit], check=False)
+                subprocess.run(["systemctl", "disable", unit], check=False)
+            dst_u.unlink(missing_ok=True)
     for src in sorted(unit_src_dir.iterdir()):
         if src.is_file() and src.suffix in {".service", ".timer"}:
             dropin_dir = unit_dst_dir / f"{src.name}.d"

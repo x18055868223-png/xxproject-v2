@@ -218,6 +218,12 @@ def _row_to_episode(row: sqlite3.Row) -> EpisodeState:
         rx_attempts=int(row["rx_attempts"]),
         last_lx_attempt_ms=int(row["last_lx_attempt_ms"]),
         alerts=tuple(json.loads(row["alerts_json"] or "[]")),
+        m1_invalidation=_row_col(row, "m1_invalidation", None),
+        m1_check_interval_ms=int(_row_col(row, "m1_check_interval_ms", 300_000) or 300_000),
+        m1_entry_at_ms=_row_col(row, "m1_entry_at_ms", None),
+        m1_entry_index_usd=opt_dec(_row_col(row, "m1_entry_index_usd", None)),
+        m1_last_checked_at_ms=_row_col(row, "m1_last_checked_at_ms", None),
+        m1_triggered_at_ms=_row_col(row, "m1_triggered_at_ms", None),
     )
 
 
@@ -452,7 +458,13 @@ class ExecutionStore:
                 last_rx_attempt_ms INTEGER NOT NULL DEFAULT 0,
                 rx_attempts INTEGER NOT NULL DEFAULT 0,
                 last_lx_attempt_ms INTEGER NOT NULL DEFAULT 0,
-                alerts_json TEXT NOT NULL DEFAULT '[]'
+                alerts_json TEXT NOT NULL DEFAULT '[]',
+                m1_invalidation TEXT,
+                m1_check_interval_ms INTEGER NOT NULL DEFAULT 300000,
+                m1_entry_at_ms INTEGER,
+                m1_entry_index_usd TEXT,
+                m1_last_checked_at_ms INTEGER,
+                m1_triggered_at_ms INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS commands (
@@ -522,6 +534,12 @@ class ExecutionStore:
             ("operator_exit_all", "INTEGER NOT NULL DEFAULT 0"),
             ("rx_quote_samples", "INTEGER NOT NULL DEFAULT 0"),
             ("rx_cash_wall_10009", "INTEGER NOT NULL DEFAULT 0"),
+            ("m1_invalidation", "TEXT"),
+            ("m1_check_interval_ms", "INTEGER NOT NULL DEFAULT 300000"),
+            ("m1_entry_at_ms", "INTEGER"),
+            ("m1_entry_index_usd", "TEXT"),
+            ("m1_last_checked_at_ms", "INTEGER"),
+            ("m1_triggered_at_ms", "INTEGER"),
         )
         for col, ddl in migrations:
             if col not in existing:
@@ -1004,7 +1022,9 @@ class ExecutionStore:
                     operator_exit_all, rx_quote_samples, rx_cash_wall_10009,
                     short_liability_cleared, inventory_cleared, cashflow_settled, terminal_outcome,
                     next_cmd_seq, last_entry_attempt_ms, entry_attempts, last_rx_attempt_ms,
-                    rx_attempts, last_lx_attempt_ms, alerts_json
+                    rx_attempts, last_lx_attempt_ms, alerts_json,
+                    m1_invalidation, m1_check_interval_ms, m1_entry_at_ms,
+                    m1_entry_index_usd, m1_last_checked_at_ms, m1_triggered_at_ms
                 ) VALUES (
                     ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
                     ?,?,?,?,?,?,?,
@@ -1017,7 +1037,8 @@ class ExecutionStore:
                     ?,?,?,?,
                     ?,?,?,
                     ?,?,?,?,
-                    ?,?,?,?,?,?,?
+                    ?,?,?,?,?,?,?,
+                    ?,?,?,?,?,?
                 )
                 """,
                 (
@@ -1085,6 +1106,12 @@ class ExecutionStore:
                     ep.rx_attempts,
                     ep.last_lx_attempt_ms,
                     json.dumps(list(ep.alerts)),
+                    ep.m1_invalidation,
+                    int(ep.m1_check_interval_ms),
+                    ep.m1_entry_at_ms,
+                    dec_str(ep.m1_entry_index_usd),
+                    ep.m1_last_checked_at_ms,
+                    ep.m1_triggered_at_ms,
                 ),
             )
             raw_rej = self.get_meta("hand_admission_rejects")
@@ -1240,7 +1267,12 @@ class ExecutionStore:
                     exit_latched=?, exit_latch_reason=?, exit_started_at_ms=?,
                     operator_exit_all=?, rx_quote_samples=?, rx_cash_wall_10009=?,
                     short_liability_cleared=?, inventory_cleared=?, cashflow_settled=?,
-                    terminal_outcome=?, alerts_json=?, updated_at_ms=?
+                    terminal_outcome=?, alerts_json=?,
+                    m1_entry_at_ms=COALESCE(?, m1_entry_at_ms),
+                    m1_entry_index_usd=COALESCE(?, m1_entry_index_usd),
+                    m1_last_checked_at_ms=COALESCE(?, m1_last_checked_at_ms),
+                    m1_triggered_at_ms=COALESCE(?, m1_triggered_at_ms),
+                    updated_at_ms=?
                 WHERE episode_id=?
                 """,
                 (
@@ -1276,9 +1308,39 @@ class ExecutionStore:
                     int(patch.cashflow_settled),
                     patch.terminal_outcome,
                     json.dumps(list(patch.alerts)),
+                    patch.m1_entry_at_ms,
+                    dec_str(patch.m1_entry_index_usd),
+                    patch.m1_last_checked_at_ms,
+                    patch.m1_triggered_at_ms,
                     int(now_ms),
                     episode_id,
                 ),
+            )
+            self.conn.execute("COMMIT;")
+            self._after_store_commit(touched_episode_id=episode_id)
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+
+    def update_episode_m1_state(
+        self,
+        episode_id: str,
+        *,
+        m1_last_checked_at_ms: int | None = None,
+        m1_triggered_at_ms: int | None = None,
+        now_ms: int,
+    ) -> None:
+        self._begin_write()
+        try:
+            self.conn.execute(
+                """
+                UPDATE episodes SET
+                    m1_last_checked_at_ms=COALESCE(?, m1_last_checked_at_ms),
+                    m1_triggered_at_ms=COALESCE(?, m1_triggered_at_ms),
+                    updated_at_ms=?
+                WHERE episode_id=?
+                """,
+                (m1_last_checked_at_ms, m1_triggered_at_ms, int(now_ms), episode_id),
             )
             self.conn.execute("COMMIT;")
             self._after_store_commit(touched_episode_id=episode_id)

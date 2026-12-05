@@ -2459,7 +2459,7 @@ class AstraWorkbench:
         now_ms: int,
         allow_partial: bool = False,
     ) -> Mapping[str, Any]:
-        shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=now_ms)
+        shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=now_ms, lane="foreground")
         if shared_cd_ms > 0:
             raise discovery.DeribitPublicError(
                 "DERIBIT_HTTP_429",
@@ -7151,7 +7151,7 @@ class AstraWorkbench:
                     wait_ms = max(30_000, ra if isinstance(ra, int) and ra > 0 else 30_000)
                     self._deribit_pacer.record_rate_limit(wait_ms)
                     self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + wait_ms, reason="DERIBIT_HTTP_429", now_ms=now_cd)
-                    deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_expiry_gamma", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                    deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_expiry_gamma", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                 raise
 
         sig = inspect.signature(expiry_gamma.collect)

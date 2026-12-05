@@ -1,0 +1,15 @@
+[Unit]
+Description=xxproject V2.2 Isolated Dossier Maintenance Sidecar
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=bitnami
+Group=research
+UMask=0027
+WorkingDirectory=/opt/xxproject/current/tools
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_dossier_maintenance_v1.py --root /var/lib/xxproject/workbench/shadow_dossiers --exec-status /var/lib/xxproject/execution/public_status.json
+TimeoutStartSec=120
+Nice=15

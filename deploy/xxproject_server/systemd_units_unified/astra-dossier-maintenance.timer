@@ -1,0 +1,10 @@
+[Unit]
+Description=Run xxproject V2.2 Dossier Maintenance sidecar
+
+[Timer]
+OnBootSec=180s
+OnUnitActiveSec=300s
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -119,7 +119,10 @@ def test_install_upgrade_rollback_preserves_state_and_secrets(tmp_path: Path):
     assert "astra-player-deal.service" in inst1["installed_units"]
     assert "signal-audit-materialize.service" in inst1["installed_units"]
     assert "signal-audit-materialize.timer" in inst1["installed_units"]
-    assert len(inst1["installed_units"]) == 23
+    assert "astra-deal-runner.service" in inst1["installed_units"]
+    assert "astra-hold-reviewer.service" in inst1["installed_units"]
+    assert "astra-dossier-maintenance.service" in inst1["installed_units"]
+    assert len(inst1["installed_units"]) == 29
     ver1 = deployer.cmd_verify(prefix)
     assert ver1["ok"] is True
     assert ver1["release_id"] == r1["release_id"]

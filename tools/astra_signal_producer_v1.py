@@ -734,6 +734,7 @@ class NativeSignalRuntime:
                 source=PRODUCER_SERVICE,
                 reason="DERIBIT_HTTP_429",
                 now_ms=now_ms,
+                lane="background",
             )
 
     def save_checkpoint(self, *, now_ms: int | None = None) -> Path:

@@ -1,5 +1,20 @@
 # VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
 
+## V2.2.0 Architecture Governance Verification
+
+V2.2.0 verification enforces the 5-invariant Harness (`tests/test_architecture_invariants.py`) and end-to-end regressions across all governed boundaries (local simulated/loopback suites only — zero live `xx-eu` orders or cutover):
+
+| Suite | Scope Verified |
+| :--- | :--- |
+| `tests/test_architecture_invariants.py` | Five structural Harness checks: (1) Exec closure free of Workbench/`LockedCandidateStore`/`astra_player_dossier_v1`/`astra_player_input_v1`; (2) M1 runs in-process on bounded non-blocking thread; (3) Typed `deliver_verdict` / `deliver_hold_verdict` protocols (`financial-instruction@2`, `hold-instruction@1`); (4) Cooldown `lane="foreground"` isolated from background 429s; (5) Cognitive plugins isolated under `tools/cognitive/` (`0` exec edits). |
+| `tests/test_v22_direct_admission.py` | Direct `decision.json` crypto/digest sealing & verification, strict outside-short (`SPOT_NOT_STRICTLY_OUTSIDE_SHORT`) rejection at ADMIT/EP, original `decided_at_ms` 180s TTL preservation across restarts, tamper fail-closed, Coordinator simulation reaching `TP_MANAGED`. |
+| `tests/test_v22_inprocess_m1.py` | Exact 1m UTC phase alignment & `5s` publish buffer, exact-touch non-trigger, `new_entry` vs `entry_not_returned` exit to settlement, slow/failing Deribit HTTP chart fetch never blocking TP or tick loop. |
+| `tests/test_v22_e2e_pipeline.py` | Direct deal `advance_hand()` with NTP `>5s` block, `>300s` retry expiry, `DELIVERY_UNKNOWN` / in-flight `DISPATCHED` / `PARSE_FAILED` replay safety, P5 `AI_HOLD` vs unverified `REVOKE` block vs dual-proof `CONFIRMED_TOUCHED` `AI_REVOKE`, `astra-signal-producer` lane isolation, and `astra_hold_reviewer_v1` CLI reading `0o644` `public_status.json`. |
+| `tests/test_v22_cognitive_freedom.py` | Custom `BayesianFhsEvPlugin` (`FHS` prior + Bayesian touch posterior + EV notes) swapped via `CognitivePlugin` executes end-to-end into `TP_MANAGED` with zero changes to sealing, transport, or Coordinator code. |
+| `tests/test_v22_upgrade_migration.py` | Clean tarball build + `deploy_release` install -> V2.2 upgrade -> SQLite `m1_*` migration -> mixed V2.1/V2.2 execution -> settlement -> rollback with `V22_ONLY_UNITS` cleanup against BOTH `v2.1.0-e708d98` and `v2.1.1-ec70314`. |
+
+**Independent Read-Only Falsification Review Closed**: Before V2.2.0 release, an independent adversarial reviewer (`V2.2 Falsification Reviewer`) audited the full diff vs `v2.1.1-ec70314` and uncovered 6 concrete issues (holding reviewer UID `bitnami` vs `0o600` SQLite, orphaned `V22_ONLY_UNITS` on rollback, hyphenated `astra-signal-producer` / `workbench` / `research_archive` cooldown lane leaks, `PARSE_FAILED` replay loop, per-hand concurrent deal lock & missing unit env wiring, and shadowed `reduce_response` in `astra_financial_instruction.py`), all fixed and regression-tested.
+
 ## V2.1.1 business continuation
 
 The December 5 audit reproductions start at the V2.1.0 release commit. The isolation checks exercise the formal deal, receipt recovery and sync entrypoints, the Workbench HTTP handoff, and the simulated Coordinator.

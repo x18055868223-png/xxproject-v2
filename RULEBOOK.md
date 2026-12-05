@@ -1,5 +1,16 @@
 # RULEBOOK — Financial Contract, AI Player & Execution Invariants
 
+## V2.2.0 Verdict & Hold Protocol (`financial-instruction@2`, `hold-instruction@1`)
+
+V2.2.0 standardizes both initial entry verdicts (`deliver_verdict` under `financial-instruction@2`, adding optional non-authoritative `cognitive_notes`) and P5 hold reviews (`deliver_hold_verdict` under `hold-instruction@1`: `HOLD` / `REVOKE` / `UNKNOWN`) over the single `astra_llm_transport_v1` Responses transport while keeping **every financial boundary verbatim unchanged**:
+
+- `180s` decision TTL anchored strictly to original frozen `decided_at_ms` (never reset on recovery or retry);
+- `max_qty_btc = 0.1 BTC`, `max_active_episodes = 1`, `tp_profit_capture_ratio = 0.85`, `EP`-before-`ES`, `min_net_credit_per_btc = 0.0008 BTC`, `max_zero_rec_ep_unit_btc = 0.0060 BTC`;
+- Strict outside-short entry guard (`SPOT_NOT_STRICTLY_OUTSIDE_SHORT`) enforced at both `ADMIT` and `EP`;
+- In-process M1 retains exact `(m1_entry_at_ms // 60_000 + 1) * 60_000` UTC phase, `5m` interval + `5s` publish buffer, exact-touch non-trigger, and non-blocking failure isolation;
+- P5 `AI_REVOKE` requires both `POST_ES_POSITION` + `CONFIRMED_TOUCHED` (`touch_witness` at/after ES fill) and valid `C`-clause invalidation (`UNKNOWN` stays conservative, never cancels TP);
+- Independent `NAKED_SHORT_BREACH` guard, `SO_PEERCRED` control auth, `DCOD` startup confirmation, 2-stage expiry settlement, and `neutral_regulation_demo_fmz.py` `read_only_demo=True` remain intact.
+
 ## Initial financial instruction in candidate Plan 8
 
 Accept identifies one offered frozen candidate, a mechanical M1 choice, continuous underwriting conditions, the strongest adverse evidence, and the reason for participation. ARD dependence requires both its responsibility and the basis for review. Reject records the reason participation is declined. Unknown records the facts preventing judgment. Neither branch authorizes entry. Textual reasoning can take any form within these responsibilities.

@@ -14,11 +14,13 @@ from pathlib import Path
 
 try:
     from .astra_structural_board_v1 import entry, number, usable
+    from .astra_path_math_v1 import responsibility_trace, responsibility_zone
     from .astra_level_behaviour_v1 import levels_for
     from . import astra_anchor_relative_v1 as ard
     from . import astra_evidence_qual_v1 as evidence_qual
 except ImportError:
     from astra_structural_board_v1 import entry, number, usable
+    from astra_path_math_v1 import responsibility_trace, responsibility_zone
     from astra_level_behaviour_v1 import levels_for
     import astra_anchor_relative_v1 as ard
     import astra_evidence_qual_v1 as evidence_qual
@@ -63,18 +65,6 @@ def side_of(index, level):
 
 def distance(value, scale):
     return f"{fmt(value)} USD" + (f"（约{value / scale:.2f}倍尺度）" if scale else "")
-
-
-def responsibility_zone(index, contract):
-    short, long = contract['short_strike_usd'], contract['long_strike_usd']
-    direction = -1 if contract['side'] == 'put' else 1
-    if index == short:
-        return '正处短腿边界'
-    if index == long:
-        return '正处保护腿边界'
-    if direction * (index - short) < 0:
-        return '在责任区外'
-    return '已越过保护腿' if direction * (index - long) > 0 else '在责任区内（短腿与保护腿之间）'
 
 
 def values(case, ref):
@@ -389,34 +379,6 @@ def continuous(points, start, end):
     # not evidence that an entry, recovery or closer approach did not happen.
     return (len(points)>=2 and 0<=points[0][0]-start<=60_000 and 0<=end-points[-1][0]<=60_000
             and all(0 < b[0]-a[0] <= 60_000 for a,b in zip(points,points[1:])))
-
-
-def responsibility_trace(points, side, short):
-    """Strict inside episodes; a touch neither enters nor returns outside.
-
-    Caller supplies a continuous, time-cut series. An episode already open at the
-    left edge has no known entry time. No full-window extreme stands in for it.
-    """
-    direction=-1 if side=='put' else 1
-    episodes=[];active=None;previous=None;touches=[]
-    for t,p in points:
-        depth=direction*(p-short)
-        state=1 if depth>0 else -1 if depth<0 else 0
-        if state==0:
-            touches.append(t)
-        if state==1:
-            if active is None:
-                active={'entered_ms':t if previous is not None and previous<=0 else None,
-                        'observed_from_ms':t,'peak_ms':t,'peak_price':p,'depth_usd':depth,'returned_ms':None}
-            if depth>=active['depth_usd']:
-                active.update(peak_ms=t,peak_price=p,depth_usd=depth)
-        elif state==-1 and active is not None:
-            active['returned_ms']=t;episodes.append(active);active=None
-        if state or previous is None:
-            previous=state
-    if active is not None:
-        episodes.append(active)
-    return {'episodes':episodes,'touches':touches}
 
 
 def short_path_text(level, points, contract, index, cutoff, scale, *, report_protection=False, chart_end_ms=None, disclose_full_extremum=False):

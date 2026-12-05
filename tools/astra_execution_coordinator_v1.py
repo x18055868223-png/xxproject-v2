@@ -26,7 +26,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 
 if __package__:
-    from . import astra_player_dossier_v1 as player_dossier
+    from . import astra_decision_seal_v1 as decision_seal
+    from . import astra_player_condition_v1 as player_condition
     from .astra_exec_contracts_v1 import (
         ALLOWED_MODES,
         BEHAVIOR_SPEC_VERSION,
@@ -76,7 +77,8 @@ if __package__:
     )
     from .astra_exec_store_v1 import ExecutionStore
 else:
-    import astra_player_dossier_v1 as player_dossier
+    import astra_decision_seal_v1 as decision_seal
+    import astra_player_condition_v1 as player_condition
     from astra_exec_contracts_v1 import (
         ALLOWED_MODES,
         BEHAVIOR_SPEC_VERSION,
@@ -135,8 +137,7 @@ POST_SETTLE_TX_CATCHUP_LOOKBACK_MS = 48 * 3_600_000
 TESTNET_BASE_URL = "https://test.deribit.com"
 MAINNET_BASE_URL = "https://www.deribit.com"
 DEFAULT_SUBACCOUNT_CURRENCY = "BTC"
-_VERIFIED_REVOKE_ACTIONS = {"REVOKE_ALIGNED", "REVOKE_DISCRETIONARY"}
-_VALID_LINK_STATES = {"SHADOW_LOCK_CREATED", "ALREADY_LINKED"}
+_VALID_LINK_STATES = {"SHADOW_LOCK_CREATED", "ALREADY_LINKED", "DIRECT_SEALED"}
 _BACKOFF_SCHEDULE_S = (2, 4, 8, 15)
 
 
@@ -411,6 +412,13 @@ class ExchangeAdapter(Protocol):
     def get_server_time_ms(self) -> int: ...
     def disable_cancel_on_disconnect(self) -> bool: ...
     def get_cancel_on_disconnect(self) -> dict[str, Any]: ...
+    def get_index_chart_data(
+        self,
+        index_name: str = "btc_usd",
+        range_name: str = "1d",
+        *,
+        timeout_s: float = 3.0,
+    ) -> tuple[tuple[int, Decimal], ...] | None: ...
 
 
 def validate_endpoint_for_mode(mode: str, base_url: str) -> None:
@@ -884,6 +892,52 @@ class DeribitRestAdapter:
             raise WriteBlockedByModeError(f"disable_cancel_on_disconnect blocked in mode={self.mode}")
         self._raw_call("private/disable_cancel_on_disconnect", {"scope": "account"}, private=True, is_write=True)
         return True
+
+    def get_index_chart_data(
+        self,
+        index_name: str = "btc_usd",
+        range_name: str = "1d",
+        *,
+        timeout_s: float = 3.0,
+    ) -> tuple[tuple[int, Decimal], ...] | None:
+        """Bounded short-timeout index chart query isolated from private order keepalive socket."""
+        qs = urlencode({"index_name": index_name, "range": range_name})
+        path = f"{self._base_path}/api/v2/public/get_index_chart_data?{qs}"
+        conn: http.client.HTTPSConnection | None = None
+        try:
+            conn = http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=max(0.2, float(timeout_s)),
+                context=self._ssl_ctx,
+            )
+            conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
+            resp = conn.getresponse()
+            raw_bytes = resp.read()
+            if resp.status >= 400:
+                return None
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            result = payload.get("result") if isinstance(payload, Mapping) else None
+            rows = result.get("data") if isinstance(result, Mapping) else result
+            if not isinstance(rows, list):
+                return None
+            pts: list[tuple[int, Decimal]] = []
+            for row in rows:
+                if not isinstance(row, (list, tuple)) or len(row) < 2:
+                    continue
+                ts = _opt_int_ms(row[0])
+                px = opt_dec(row[1])
+                if ts is not None and px is not None and px > ZERO:
+                    pts.append((ts, px))
+            return tuple(pts)
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _get_instrument_spec(self, instrument_name: str) -> InstrumentSpec:
         cached = self._spec_cache.get(instrument_name)
@@ -1534,6 +1588,32 @@ def _path_exists_safe(path: Path) -> bool:
         return True
 
 
+def _mechanical_condition_binding_from_episode(
+    episode_dir: Path,
+    frozen: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Verify frozen condition digest directly against episode.json without importing dossier/tracking."""
+    meta = _read_json_optional(episode_dir / "episode.json")
+    if not isinstance(meta, dict) or meta.get("episode_id") != episode_dir.name:
+        return None
+    hand_id = str(meta.get("hand_id") or "")
+    if not hand_id:
+        return None
+    if "frozen_condition_sha256" in meta:
+        if decision_seal.sha(decision_seal.encode(frozen)) != meta.get("frozen_condition_sha256"):
+            return None
+        csha = meta.get("condition_sha256")
+        if not isinstance(csha, str) or not csha:
+            return None
+        return {
+            "dossier_id": episode_dir.parent.parent.name,
+            "hand_id": hand_id,
+            "p5_episode_id": episode_dir.name,
+            "condition_sha256": csha,
+        }
+    return None
+
+
 def _mechanical_check_receipt(
     ev,
     path,
@@ -1569,15 +1649,15 @@ def _mechanical_check_receipt(
             if legacy_ctx is not None:
                 legacy_ctx["frozen"] = frozen
                 legacy_ctx["meta"] = meta
-        if (path.stem != player_dossier.identity("check", observed, used, available)
+        if (path.stem != decision_seal.identity("check", observed, used, available)
                 or not isinstance(meta, dict) or meta.get("hand_id") != hand_id or meta.get("episode_id") != p5_episode_id
                 or not isinstance(frozen, dict) or "confirmation_excerpt" not in frozen
-                or player_dossier.condition.check_condition(frozen_path, used, observed) != result):
+                or player_condition.check_condition(frozen_path, used, observed) != result):
             return None
         if legacy_ctx is not None and "binding" in legacy_ctx:
             binding = legacy_ctx["binding"]
         else:
-            binding = player_dossier.mechanical_condition_binding(path.parent.parent, frozen)
+            binding = _mechanical_condition_binding_from_episode(path.parent.parent, frozen)
             if legacy_ctx is not None:
                 legacy_ctx["binding"] = binding
         if not binding or binding.get("hand_id") != hand_id:
@@ -1585,7 +1665,7 @@ def _mechanical_check_receipt(
         digest = binding["condition_sha256"]
     else:
         if (not isinstance(binding, dict)
-                or path.stem != player_dossier.identity("check", observed, used, available, result, binding)
+                or path.stem != decision_seal.identity("check", observed, used, available, result, binding)
                 or binding.get("dossier_id") != dossier_id
                 or binding.get("hand_id") != hand_id or binding.get("p5_episode_id") != p5_episode_id):
             return None
@@ -1596,14 +1676,14 @@ def _mechanical_check_receipt(
 
 
 def _scan_episode_events(
-    ev_dir: Path | None,
+    ev_dir: Path | Sequence[Path] | None,
     *,
     dossier_id: str = "",
     hand_id: str = "",
     p5_episode_id: str = "",
     condition_sha256: str = "",
 ) -> dict[str, Any]:
-    """Scan one episode's events/ directory via os.scandir with per-file & permission isolation (never fails open on EACCES)."""
+    """Scan one or more events/ directories via os.scandir with per-file & permission isolation."""
     revoked = False
     rev_id: str | None = None
     rev_act: str | None = None
@@ -1622,21 +1702,32 @@ def _scan_episode_events(
     events_readable = True
     read_error: str | None = None
 
-    if ev_dir is not None:
+    ev_dirs: list[Path] = []
+    if isinstance(ev_dir, Path):
+        ev_dirs = [ev_dir]
+    elif ev_dir is not None:
+        ev_dirs = [Path(p) for p in ev_dir if p is not None]
+
+    if ev_dirs:
         event_paths: list[Path] = []
-        try:
-            with os.scandir(ev_dir) as it:
-                event_paths = sorted(
-                    (Path(entry.path) for entry in it if entry.name.endswith(".json")),
-                    key=lambda p: p.name,
-                )
-        except FileNotFoundError:
-            # Dossiers.episode() creates events/ lazily on first event; missing events/ when parent exists is empty.
-            event_paths = []
-        except OSError as exc:
-            events_readable = False
-            read_error = f"events_dir_oserror:{exc}"
-            event_paths = []
+        seen_paths: set[str] = set()
+        for d in ev_dirs:
+            try:
+                with os.scandir(d) as it:
+                    dir_paths = sorted(
+                        (Path(entry.path) for entry in it if entry.name.endswith(".json")),
+                        key=lambda p: p.name,
+                    )
+                for p in dir_paths:
+                    key_p = str(p.resolve())
+                    if key_p not in seen_paths:
+                        seen_paths.add(key_p)
+                        event_paths.append(p)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                events_readable = False
+                read_error = read_error or f"events_dir_oserror:{exc}"
 
         ai_revoke_rows: list[tuple[int, str, Mapping[str, Any]]] = []
         legacy_ctx: dict[str, Any] = {}
@@ -1852,6 +1943,235 @@ def _read_shadow_exit_snapshot(dossier_root: Path | None, dossier_id: str, hand_
     return snap if isinstance(snap, Mapping) else None
 
 
+def _parse_direct_sealed_hand_contract(
+    dossier_dir: Path,
+    hand_dir: Path,
+    *,
+    ep_dir_hint: Path | None = None,
+    ep_hint_lookup: Callable[[str], Path | None] | None = None,
+    realtime_now_ms: int | None = None,
+    is_consumed: Callable[..., bool] | None = None,
+) -> tuple[P5DecisionContract | None, dict[str, Any] | None]:
+    """Direct sealed admission directly from verified `decision.json` without tracking/link.json."""
+    dec_path = hand_dir / "decision.json"
+    if not _path_exists_safe(dec_path):
+        return None, None
+    dec = _read_json_optional(dec_path)
+    if not isinstance(dec, dict):
+        return _degraded_contract_from_events(
+            dossier_id=dossier_dir.name,
+            hand_id=hand_dir.name,
+            p5_episode_id=ep_dir_hint.name if ep_dir_hint is not None else "",
+            ev_dir=hand_dir / "events",
+            reason="corrupt_decision_json",
+            link_state="DIRECT_SEALED",
+        ), {"hold_review_llm_unavailable": False, "shadow_exit_snapshot": None}
+
+    judgment_pre = dec.get("judgment") if isinstance(dec.get("judgment"), Mapping) else {}
+    action_pre = str(judgment_pre.get("action") or dec.get("action") or dec.get("decision") or "")
+    if action_pre and action_pre != "Accept":
+        return None, None
+
+    if realtime_now_ms is not None:
+        exp_doc = _read_json_optional(hand_dir / "expected.json")
+        if isinstance(exp_doc, dict):
+            auth_exp = _opt_int_ms(exp_doc.get("expiry_ms"))
+            if auth_exp is not None and auth_exp > 0 and auth_exp <= realtime_now_ms:
+                return None, None
+
+    pre_attempt_id = str(dec.get("attempt_id") or "")
+    try:
+        dec_bytes = dec_path.read_bytes()
+        pre_dec_sha = hashlib.sha256(dec_bytes).hexdigest()
+    except OSError:
+        pre_dec_sha = ""
+    if is_consumed is not None and pre_attempt_id and pre_dec_sha and is_consumed(
+        hand_id=hand_dir.name,
+        decision_id=pre_attempt_id,
+        decision_sha256=pre_dec_sha,
+    ):
+        return None, None
+
+    try:
+        sealed = decision_seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=dossier_dir.name)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        deg = _degraded_contract_from_events(
+            dossier_id=dossier_dir.name,
+            hand_id=hand_dir.name,
+            p5_episode_id=ep_dir_hint.name if ep_dir_hint is not None else "",
+            ev_dir=[hand_dir / "events"] + ([ep_dir_hint / "events"] if ep_dir_hint is not None else []),
+            reason=f"direct_seal_invalid:{exc}",
+            decision=action_pre or "Accept",
+            decided_at_ms=_opt_int_ms(dec.get("decided_at_ms")) or 0,
+            link_recorded_at_ms=_opt_int_ms(dec.get("decided_at_ms")) or 0,
+            link_state="DIRECT_SEALED",
+        )
+        return deg, {"hold_review_llm_unavailable": deg.hold_review_llm_unavailable, "shadow_exit_snapshot": None}
+
+    attempt = sealed["attempt"]
+    judgment = attempt.get("judgment") if isinstance(attempt.get("judgment"), Mapping) else {}
+    action = str(judgment.get("action") or "")
+    if action != "Accept":
+        return None, None
+
+    contract_map = sealed["contract"]
+    cond_plan = sealed["condition_plan"] or {}
+    side = str(judgment.get("side") or contract_map.get("side") or "").lower()
+    if side not in {"put", "call"}:
+        return None, None
+
+    short_strike = D(contract_map["short_strike_usd"])
+    long_strike = D(contract_map["long_strike_usd"])
+    expiry_ms = _opt_int_ms(contract_map.get("expiry_ms"))
+    decided_at_ms = _opt_int_ms(dec.get("decided_at_ms"))
+    if expiry_ms is None or expiry_ms <= 0 or decided_at_ms is None:
+        return _degraded_contract_from_events(
+            dossier_id=dossier_dir.name,
+            hand_id=hand_dir.name,
+            p5_episode_id=ep_dir_hint.name if ep_dir_hint is not None else "",
+            ev_dir=hand_dir / "events",
+            reason="missing_or_invalid_timestamps",
+            link_state="DIRECT_SEALED",
+        ), {"hold_review_llm_unavailable": False, "shadow_exit_snapshot": None}
+
+    if realtime_now_ms is not None and expiry_ms <= realtime_now_ms:
+        return None, None
+
+    ep_dir = ep_dir_hint
+    episodes_dir = dossier_dir / "episodes"
+    if ep_dir is None and ep_hint_lookup is not None:
+        ep_dir = ep_hint_lookup(hand_dir.name)
+    elif ep_dir is None and ep_hint_lookup is None and episodes_dir.is_dir():
+        try:
+            with os.scandir(episodes_dir) as it_ep:
+                for entry in sorted(it_ep, key=lambda e: e.name):
+                    if not entry.name.startswith("episode_"):
+                        continue
+                    cand_ep = Path(entry.path)
+                    ep_meta = _read_json_optional(cand_ep / "episode.json")
+                    if isinstance(ep_meta, dict) and str(ep_meta.get("hand_id") or "") == hand_dir.name:
+                        ep_dir = cand_ep
+                        break
+        except OSError:
+            ep_dir = None
+
+    cond_sha = str(sealed["condition_sha256"])
+    dec_sha = str(sealed["decision_sha256"])
+    in_sha = str(sealed["input_sha256"])
+    raw_sha = str(sealed["raw_sha256"])
+    dec_attempt_id = str(dec.get("attempt_id") or "")
+    p5_ep_id = (
+        ep_dir.name
+        if ep_dir is not None
+        else decision_seal.identity("episode", dossier_dir.name, hand_dir.name, dec_attempt_id, cond_sha)
+    )
+    expected_chash = compute_contract_hash(
+        dossier_id=dossier_dir.name,
+        hand_id=hand_dir.name,
+        p5_episode_id=p5_ep_id,
+        decision_sha256=dec_sha,
+        condition_sha256=cond_sha,
+        short_instrument=str(contract_map["short_instrument"]),
+        long_instrument=str(contract_map["long_instrument"]),
+        expiry_ms=expiry_ms,
+    )
+    if is_consumed is not None and is_consumed(
+        hand_id=hand_dir.name,
+        p5_episode_id=p5_ep_id,
+        contract_hash=expected_chash,
+        decision_id=dec_attempt_id,
+        decision_sha256=dec_sha,
+    ):
+        return None, None
+
+    ev_dirs = [hand_dir / "events"]
+    if ep_dir is not None:
+        ev_dirs.append(ep_dir / "events")
+    ev_info = _scan_episode_events(
+        ev_dirs,
+        dossier_id=dossier_dir.name,
+        hand_id=hand_dir.name,
+        p5_episode_id=p5_ep_id,
+        condition_sha256=cond_sha,
+    )
+    matched_revals: list[tuple[int, str]] = []
+    for reval_ts, fname, ev in ev_info.get("entry_revalidations") or ():
+        rbody = ev.get("body") if isinstance(ev.get("body"), Mapping) else {}
+        if (
+            reval_ts > 0
+            and reval_ts >= decided_at_ms
+            and str(rbody.get("verdict") or "") == "VALID"
+            and str(rbody.get("dossier_id") or "") == dossier_dir.name
+            and str(rbody.get("hand_id") or "") == hand_dir.name
+            and str(rbody.get("episode_id") or "") == p5_ep_id
+            and str(rbody.get("short_instrument") or "") == str(contract_map["short_instrument"])
+            and str(rbody.get("long_instrument") or "") == str(contract_map["long_instrument"])
+            and _opt_int_ms(rbody.get("expiry_ms")) == expiry_ms
+            and str(rbody.get("decision_sha256") or "") == dec_sha
+            and str(rbody.get("condition_sha256") or "") == cond_sha
+        ):
+            matched_revals.append((reval_ts, fname))
+    best_reval_ts: int | None = None
+    best_reval_hand_id: str | None = None
+    best_reval_chash: str | None = None
+    if matched_revals:
+        best_reval_ts, _ = max(matched_revals, key=lambda item: (item[0], item[1]))
+        best_reval_hand_id = hand_dir.name
+        best_reval_chash = expected_chash
+
+    hand_shadow_terminal = bool(
+        _path_exists_safe(hand_dir / "tracking" / "shadow_exit.json")
+        or _path_exists_safe(hand_dir / "tracking" / "terminal.json")
+    )
+    contract = P5DecisionContract(
+        dossier_id=dossier_dir.name,
+        hand_id=hand_dir.name,
+        episode_id=p5_ep_id,
+        decision_id=dec_attempt_id,
+        decision=action,
+        side=side,
+        short_instrument=str(contract_map["short_instrument"]),
+        long_instrument=str(contract_map["long_instrument"]),
+        short_strike_usd=short_strike,
+        long_strike_usd=long_strike,
+        expiry_ms=expiry_ms,
+        decided_at_ms=decided_at_ms,
+        link_recorded_at_ms=decided_at_ms,
+        link_state="DIRECT_SEALED",
+        decision_sha256=dec_sha,
+        condition_sha256=cond_sha,
+        input_sha256=in_sha,
+        raw_sha256=raw_sha,
+        c_decision_ref_btc=sealed["c_decision_ref_btc"],
+        revoked=bool(ev_info["revoked"]),
+        revoke_review_id=ev_info["revoke_review_id"],
+        revoke_shadow_action=ev_info["revoke_shadow_action"],
+        revoke_at_ms=ev_info["revoke_at_ms"],
+        revoke_auth_scope=ev_info["revoke_auth_scope"],
+        revoke_exec_episode_id=ev_info["revoke_exec_episode_id"],
+        revoke_condition_sha256=ev_info["revoke_condition_sha256"],
+        mechanical_checks=ev_info.get("mechanical_checks", ()),
+        condition_triggered=bool(ev_info["condition_triggered"]),
+        condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
+        hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
+        entry_revalidated_at_ms=best_reval_ts,
+        entry_revalidated_hand_id=best_reval_hand_id,
+        entry_revalidated_contract_hash=best_reval_chash,
+        shadow_terminal_excluded=bool(hand_shadow_terminal or ev_info.get("shadow_exited")),
+        facts_readable=bool(ev_info["events_readable"]),
+        read_error=ev_info["read_error"],
+        direct_sealed=True,
+        m1_invalidation=str(cond_plan.get("invalidation") or ""),
+        m1_check_interval_ms=int(cond_plan.get("check_interval_ms") or 300_000),
+        require_outside_at_t0=bool(cond_plan.get("require_outside_at_t0", True)),
+    )
+    aux_entry = {
+        "hold_review_llm_unavailable": bool(ev_info["hold_review_llm_unavailable"]),
+        "shadow_exit_snapshot": None,
+    }
+    return contract, aux_entry
+
+
 def _parse_single_hand_contract(
     dossier_dir: Path,
     hand_dir: Path,
@@ -1861,10 +2181,17 @@ def _parse_single_hand_contract(
     realtime_now_ms: int | None = None,
     is_consumed: Callable[..., bool] | None = None,
 ) -> tuple[P5DecisionContract | None, dict[str, Any] | None]:
-    """Parse one hand's P5 files isolated from all other hands/dossiers."""
+    """Parse one hand's P5 files isolated from all other hands/dossiers (direct sealed OR legacy linked)."""
     link = _read_json_optional(hand_dir / "tracking" / "link.json")
     if not isinstance(link, dict):
-        return None, None
+        return _parse_direct_sealed_hand_contract(
+            dossier_dir,
+            hand_dir,
+            ep_dir_hint=ep_dir_hint,
+            ep_hint_lookup=ep_hint_lookup,
+            realtime_now_ms=realtime_now_ms,
+            is_consumed=is_consumed,
+        )
     link_state = str(link.get("state") or "")
     if link_state not in _VALID_LINK_STATES:
         return None, None
@@ -1977,7 +2304,13 @@ def _parse_single_hand_contract(
     if not isinstance(cond, dict):
         return _degrade_linked_hand("corrupt_or_missing_condition_json")
     try:
-        player_dossier.verify_execution_verdict(hand_dir, ep_dir, dec, link, cond)
+        if dec.get("parser") == decision_seal.VERDICT_SEAL or "verdict_sha256" in dec:
+            sealed = decision_seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=dossier_dir.name)
+            if sealed["decision"] != dec or origin.get("dossier_episode_id") != ep_dir.name:
+                raise ValueError("sealed handoff identity mismatch")
+            if origin.get("condition_sha256") and sealed["condition_sha256"] != origin.get("condition_sha256"):
+                raise ValueError("sealed condition hash mismatch")
+            decision_seal.verify_linked_condition_matches_sealed(cond, sealed)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         return _degrade_linked_hand(f"frozen_execution_verdict_invalid:{exc}")
     contract_map = cond.get("contract") if isinstance(cond.get("contract"), Mapping) else {}
@@ -2043,7 +2376,7 @@ def _parse_single_hand_contract(
         return None, None
 
     ev_info = _scan_episode_events(
-        ep_dir / "events",
+        [ep_dir / "events", hand_dir / "events"],
         dossier_id=dossier_dir.name,
         hand_id=hand_dir.name,
         p5_episode_id=p5_ep_id,
@@ -2111,6 +2444,7 @@ def _parse_single_hand_contract(
         shadow_terminal_excluded=bool(hand_shadow_terminal or ev_info.get("shadow_exited")),
         facts_readable=bool(ev_info["events_readable"]),
         read_error=ev_info["read_error"],
+        require_outside_at_t0=bool(cond.get("require_outside_at_t0", False)),
     )
     aux_entry = {
         "hold_review_llm_unavailable": bool(ev_info["hold_review_llm_unavailable"]),
@@ -2151,22 +2485,27 @@ def read_hand_p5_state(
             reason=f"hand_state_error:{exc}",
         )
 
-    # Check whether ep_dir itself exists cleanly before treating missing events/ as empty; if ep_dir is missing or unreadable, fail closed!
-    ev_dir_cand: Path | None = None
+    # Check whether ep_dir or hand events/ exists cleanly before treating missing events/ as empty; fail closed!
+    ev_dir_cands: list[Path] = []
     fallback_reason = "hand_files_unreadable"
     if ep_dir is not None:
         try:
             if ep_dir.is_dir():
-                ev_dir_cand = ep_dir / "events"
-            else:
+                ev_dir_cands.append(ep_dir / "events")
+            elif not (hand_dir / "events").is_dir():
                 fallback_reason = "episode_dir_missing"
         except OSError as exc:
             fallback_reason = f"episode_dir_oserror:{exc}"
+    try:
+        if (hand_dir / "events").is_dir():
+            ev_dir_cands.append(hand_dir / "events")
+    except OSError:
+        pass
     return _degraded_contract_from_events(
         dossier_id=dossier_id,
         hand_id=hand_id,
         p5_episode_id=p5_episode_id,
-        ev_dir=ev_dir_cand,
+        ev_dir=ev_dir_cands or None,
         reason=fallback_reason,
     )
 
@@ -2478,9 +2817,181 @@ class ExecutionCoordinator:
         self._cached_history_episodes: list[dict[str, Any]] = []
         self._tx_log_synced_episodes: set[str] = set()
         self._last_idle_fast_scan_ms: int = 0
-        self._idle_fast_scan_interval_ms: int = 5_000
+        self._idle_fast_scan_interval_ms: int = 2_000
+        self._m1_fetch_timeout_s: float = 3.0
+        self._m1_retry_cooldown_ms: int = 15_000
+        self._m1_last_failed_fetch: dict[str, int] = {}
         self._events_dir_fast_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], bool]] = {}
         self._evidence = CriticalEventEvidenceRecorder(self.status_path.parent / "evidence")
+
+    def _fetch_m1_index_points_nonblocking(self, *, timeout_s: float) -> tuple[tuple[int, Decimal], ...] | None:
+        fn = getattr(self.adapter, "get_index_chart_data", None)
+        if not callable(fn):
+            return None
+        box: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                box["res"] = fn(index_name="btc_usd", range_name="1d", timeout_s=timeout_s)
+            except TypeError:
+                try:
+                    box["res"] = fn("btc_usd", "1d")
+                except Exception:
+                    box["res"] = None
+            except Exception:
+                box["res"] = None
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        th.join(timeout=max(0.01, float(timeout_s)))
+        if th.is_alive():
+            return None
+        res = box.get("res")
+        if res is None:
+            return None
+        pts: list[tuple[int, Decimal]] = []
+        for row in res:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                ts = _opt_int_ms(row[0])
+                px = opt_dec(row[1])
+                if ts is not None and px is not None and px > ZERO:
+                    pts.append((ts, px))
+        return tuple(pts)
+
+    def _run_in_process_m1_check(self, ep: EpisodeState, t_now: int) -> EpisodeState:
+        """Evaluate due 5m UTC-minute M1 boundary checks in-process without blocking TP/emergency exits."""
+        if (
+            ep.cashflow_settled
+            or ep.exit_latched
+            or ep.m1_triggered_at_ms is not None
+            or ep.m1_invalidation not in {"new_entry", "entry_not_returned"}
+            or ep.m1_entry_at_ms is None
+            or ep.m1_entry_index_usd is None
+            or ep.m1_entry_index_usd <= ZERO
+        ):
+            return ep
+
+        interval_ms = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
+        first_at_ms = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000
+        last_checked = ep.m1_last_checked_at_ms
+        due: list[int] = []
+        cp = first_at_ms
+        while cp < ep.expiry_ms and (cp + 5_000) <= t_now:
+            if last_checked is None or cp > last_checked:
+                due.append(cp)
+            cp += interval_ms
+        if not due:
+            return ep
+
+        prev_fail = self._m1_last_failed_fetch.get(ep.episode_id)
+        if prev_fail is not None and 0 <= (t_now - prev_fail) < self._m1_retry_cooldown_ms:
+            return ep
+
+        raw_points = self._fetch_m1_index_points_nonblocking(timeout_s=self._m1_fetch_timeout_s)
+        if raw_points is None:
+            self._m1_last_failed_fetch[ep.episode_id] = t_now
+            self._emit_critical_evidence(
+                "M1_CHECK",
+                now_ms=t_now,
+                episode_id=ep.episode_id,
+                hand_id=ep.hand_id,
+                dossier_id=ep.dossier_id,
+                detail={
+                    "status": "uncheckable",
+                    "reason": "index_chart_data_unavailable",
+                    "due_checkpoints": due,
+                },
+            )
+            return ep
+
+        record = {
+            "contract": {
+                "venue": "Deribit",
+                "underlying": "BTC",
+                "settlement_currency": "BTC",
+                "quantity_btc": dec_str(ep.target_qty_btc),
+                "side": ep.side,
+                "short_instrument": ep.short_instrument,
+                "long_instrument": ep.long_instrument,
+                "short_strike_usd": float(ep.short_strike_usd),
+                "long_strike_usd": float(ep.long_strike_usd),
+                "expiry_ms": ep.expiry_ms,
+            },
+            "entry_at_ms": ep.m1_entry_at_ms,
+            "entry_index_usd": float(ep.m1_entry_index_usd),
+            "historical_facts": "-",
+            "accepted_conditions": "-",
+            "invalidation": ep.m1_invalidation,
+            "invalidation_meaning": player_condition.RULES[ep.m1_invalidation],
+            "check_clock": {"first_at_ms": first_at_ms, "interval_ms": interval_ms},
+            "sampling": player_condition.SAMPLING,
+        }
+        index_path = {
+            "index_name": "btc_usd",
+            "expiry_ms": ep.expiry_ms,
+            "points": [(ts, float(px)) for ts, px in raw_points],
+        }
+
+        last_ok_cp: int | None = None
+        last_ok_res: dict[str, Any] | None = None
+        for check_at_ms in due:
+            res = player_condition.check_condition_record(record, index_path, check_at_ms)
+            st = res.get("status")
+            if st == "triggered":
+                self._m1_last_failed_fetch.pop(ep.episode_id, None)
+                self.store.update_episode_m1_state(
+                    ep.episode_id,
+                    m1_last_checked_at_ms=check_at_ms,
+                    m1_triggered_at_ms=check_at_ms,
+                    now_ms=t_now,
+                )
+                self._emit_critical_evidence(
+                    "M1_CHECK",
+                    now_ms=t_now,
+                    episode_id=ep.episode_id,
+                    hand_id=ep.hand_id,
+                    dossier_id=ep.dossier_id,
+                    detail={"invalidation": ep.m1_invalidation, **res},
+                )
+                return self.store.get_episode(ep.episode_id) or ep
+            if st == "not_triggered":
+                last_ok_cp = check_at_ms
+                last_ok_res = res
+            else:
+                self._m1_last_failed_fetch[ep.episode_id] = t_now
+                if last_ok_cp is not None:
+                    self.store.update_episode_m1_state(
+                        ep.episode_id,
+                        m1_last_checked_at_ms=last_ok_cp,
+                        now_ms=t_now,
+                    )
+                self._emit_critical_evidence(
+                    "M1_CHECK",
+                    now_ms=t_now,
+                    episode_id=ep.episode_id,
+                    hand_id=ep.hand_id,
+                    dossier_id=ep.dossier_id,
+                    detail={"invalidation": ep.m1_invalidation, **res},
+                )
+                return self.store.get_episode(ep.episode_id) or ep
+
+        if last_ok_cp is not None and last_ok_res is not None:
+            self._m1_last_failed_fetch.pop(ep.episode_id, None)
+            self.store.update_episode_m1_state(
+                ep.episode_id,
+                m1_last_checked_at_ms=last_ok_cp,
+                now_ms=t_now,
+            )
+            self._emit_critical_evidence(
+                "M1_CHECK",
+                now_ms=t_now,
+                episode_id=ep.episode_id,
+                hand_id=ep.hand_id,
+                dossier_id=ep.dossier_id,
+                detail={"invalidation": ep.m1_invalidation, **last_ok_res},
+            )
+            return self.store.get_episode(ep.episode_id) or ep
+        return ep
 
     def _terminal_reject_revalidated_open(self, p5c: P5DecisionContract, prev_rej: Mapping[str, Any], now_ms: int) -> bool:
         """Allow explicit U6 operator ENTRY_REVALIDATED to reopen only a prior TTL-expired TERMINAL reject."""
@@ -3039,6 +3550,7 @@ class ExecutionCoordinator:
                         slice_qty_btc=amt,
                         clock_skew_high=facts_clock_skew_ms(facts, send_now_ms) > self.config.max_clock_skew_ms,
                         has_external_pos=has_ext_pos,
+                        live_spot_usd=facts.spot_usd,
                     )
                     if not perm_send.allowed:
                         if perm_send.halt_entry and not ep_cur.entry_closed:
@@ -3611,6 +4123,7 @@ class ExecutionCoordinator:
                 require_p5_facts=True,
                 clock_skew_high=facts_clock_skew_ms(facts, t_post) > self.config.max_clock_skew_ms,
                 has_external_pos=has_existing_pos,
+                live_spot_usd=facts.spot_usd,
             )
             if not post_perm.allowed:
                 self._record_hand_reject(p5c, post_perm.reason, t_post, facts=facts)
@@ -3742,6 +4255,8 @@ class ExecutionCoordinator:
                 decided_at_ms=p5c_post.decided_at_ms,
                 link_recorded_at_ms=p5c_post.link_recorded_at_ms,
                 c_decision_ref_btc=p5c_post.c_decision_ref_btc,
+                m1_invalidation=p5c_post.m1_invalidation if p5c_post.direct_sealed else None,
+                m1_check_interval_ms=p5c_post.m1_check_interval_ms,
             )
             if not self._writes_currently_allowed(from_control=from_control):
                 return None, facts
@@ -3969,6 +4484,7 @@ class ExecutionCoordinator:
             events = self.store.get_venue_events(ep.episode_id)
             foreign_uids, foreign_oids = self.store.get_foreign_attribution_ids(ep.episode_id)
             auth_cur, _pnl_s, b_eff = self.store.get_effective_budget_state()
+            ep = self._run_in_process_m1_check(ep, t_now)
             # Re-read the active hand's P5 facts AFTER venue/probe queries so concurrent revokes or read failures take effect immediately!
             p5c = read_hand_p5_state(
                 self.dossier_root,
@@ -4339,6 +4855,14 @@ class ExecutionCoordinator:
                 "actual_exit_reason": derive_actual_exit_reason(ep, ledger),
                 "step_notes": list(self._last_step_notes),
                 "alerts": list(ep.alerts),
+                "m1_status": {
+                    "invalidation": ep.m1_invalidation,
+                    "check_interval_ms": ep.m1_check_interval_ms,
+                    "entry_at_ms": ep.m1_entry_at_ms,
+                    "entry_index_usd": dec_str(ep.m1_entry_index_usd),
+                    "last_checked_at_ms": ep.m1_last_checked_at_ms,
+                    "triggered_at_ms": ep.m1_triggered_at_ms,
+                },
                 "ledger": ledger,
                 "shadow_counterfactual": shadow_sx,
             }
@@ -4956,8 +5480,10 @@ class ExecutionCoordinator:
         if not c_map.get(active.hand_id) and self.dossier_root is not None:
             ep_dir = self.dossier_root / "dossiers" / active.dossier_id / "episodes" / active.p5_episode_id
             ev_dir = ep_dir / "events"
+            hand_ev_dir = self.dossier_root / "dossiers" / active.dossier_id / "hands" / active.hand_id / "events"
             ev_cache_key = (
                 str(ev_dir),
+                str(hand_ev_dir),
                 active.episode_id,
                 active.exit_latched,
                 active.entry_closed,
@@ -4965,16 +5491,22 @@ class ExecutionCoordinator:
                 active.entry_halt_reason,
             )
             try:
-                st_dir = ev_dir.stat()
-                entries: list[tuple[str, int, int]] = []
-                with os.scandir(ev_dir) as it:
-                    for de in it:
-                        try:
-                            dst = de.stat()
-                            entries.append((de.name, dst.st_mtime_ns, dst.st_size))
-                        except OSError:
-                            entries.append((de.name, -1, -1))
-                entries.sort()
+                dir_sigs: list[Any] = []
+                for d_cand in (ev_dir, hand_ev_dir):
+                    try:
+                        st_d = d_cand.stat()
+                        entries_d: list[tuple[str, int, int]] = []
+                        with os.scandir(d_cand) as it:
+                            for de in it:
+                                try:
+                                    dst = de.stat()
+                                    entries_d.append((de.name, dst.st_mtime_ns, dst.st_size))
+                                except OSError:
+                                    entries_d.append((de.name, -1, -1))
+                        entries_d.sort()
+                        dir_sigs.append((st_d.st_mtime_ns, tuple(entries_d)))
+                    except FileNotFoundError:
+                        dir_sigs.append((-1, ()))
                 cond_sig: tuple[int, int] | None = None
                 if not active.entry_closed:
                     try:
@@ -4982,7 +5514,7 @@ class ExecutionCoordinator:
                         cond_sig = (cst.st_mtime_ns, cst.st_size)
                     except OSError:
                         cond_sig = (-1, -1)
-                ev_dir_sig = (st_dir.st_mtime_ns, tuple(entries), cond_sig)
+                ev_dir_sig = (tuple(dir_sigs), cond_sig)
                 cached = self._events_dir_fast_cache.get(ev_cache_key)
                 if cached is not None and cached[0] == ev_dir_sig and not cached[1]:
                     return False

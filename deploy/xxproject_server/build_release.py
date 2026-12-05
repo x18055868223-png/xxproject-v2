@@ -30,8 +30,10 @@ ENTRYPOINT_ROOTS = [
     "astra_research_archive_v1",
     "astra_player_tracking_v13",
     "astra_player_dossier_v1",
-    "astra_player_manual_trial_v1",
     "astra_execution_coordinator_v1",
+    "astra_deal_runner_v1",
+    "astra_hold_reviewer_v1",
+    "astra_dossier_maintenance_v1",
     "materialize_signal_cards",
     "signal_llm_review",
     "signal_llm_review_entry",
@@ -47,11 +49,6 @@ EXTRA_TOOLS = [
     "astra_inquiry_terms_v1.json",
     "astra_joint_v11_model.py",
     "astra_player_rulebook.md",
-    "astra_release_check_v1.py",
-    "astra_structural_player_view_v1.py",
-    "astra_underwriting_card_bridge_v20.py",
-    "astra_underwriting_cli_v20.py",
-    "astra_underwriting_review_cli_v20.py",
     "astra_wpem_reference_v1.py",
     "astra_wpem_results_v1.py",
     "server_self_check_signal_stack.sh",
@@ -201,10 +198,14 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
         raise FileNotFoundError(f"missing signal core: {core_src}")
     add_bytes("signal_core/neutral_regulation_demo_fmz.py", core_src, lf_normalize=True)
 
-    # 2. Tools closure + data_product_registry_v23.json
+    # 2. Tools closure + tools/cognitive/ + data_product_registry_v23.json
     for tool_path in _compute_tool_closure(root / "tools"):
         rel = f"tools/{tool_path.name}"
         add_bytes(rel, tool_path, lf_normalize=True)
+    cog_tools = root / "tools" / "cognitive"
+    if cog_tools.is_dir():
+        for p in sorted(cog_tools.glob("*.py")):
+            add_bytes(p.relative_to(root).as_posix(), p, lf_normalize=True)
 
     registry_src = root / "demo" / "shared" / "data_product_registry_v23.json"
     if not registry_src.is_file():
@@ -233,6 +234,7 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
         "deploy/kpf_light",
         "deploy/research_archive",
         "deploy/player_dossier",
+        "deploy/cognitive",
         "deploy/eu_nginx",
         "deploy/xxproject_server",
     ]

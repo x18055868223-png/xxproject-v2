@@ -1,5 +1,14 @@
 # AGENTS.md — xxproject V2 Agent Operating Doctrine
 
+## V2.2.0 Architectural Governance Invariants (Mandatory Harness)
+
+Future changes must preserve these five V2.2.0 structural invariants enforced by `pytest -q tests/test_architecture_invariants.py`:
+1. **No Workbench / LockedCandidateStore / Legacy Dossier Coupling in Execution**: Execution Coordinator (`astra_execution_coordinator_v1.py`), policy, store, and contracts consume sealed `decision.json` via `astra_decision_seal_v1.py` only; never reintroduce `astra_player_dossier_v1`, `astra_player_input_v1`, `astra_workbench_v20`, or `astra_locked_candidate_store_v1` into execution closure.
+2. **M1 Remains In-Process & Non-Blocking**: Mechanical checks execute inside Coordinator on bounded-timeout non-blocking index fetches; never depend on slow HTTP/LLM or P5 timers inside M1 exit logic.
+3. **Typed Tool-Call Instructions Only**: Initial deal (`financial-instruction@2` `deliver_verdict`) and P5 hold review (`hold-instruction@1` `deliver_hold_verdict`) share `astra_llm_transport_v1.py` (300s idle timeout, keepalive, SNTP `<=5s`); never add free-text prose parsers or new runtime contracts/arbiters.
+4. **Foreground / Background Cooldown Isolation**: All Deribit background callers (`signal_producer`, `research_archive`, `expiry_gamma`, `gex`) must use `lane="background"`; formal deal/hold/quote callers use `lane="foreground"`.
+5. **Cognitive Freedom Boundary**: FHS priors, Bayesian updates, EV models, and prompt changes live exclusively under `tools/cognitive/` and `deploy/cognitive/` implementing `CognitivePlugin` without editing transport, sealing, or execution modules.
+
 ## Financial authority for the V2.1 candidate
 
 Keep cognitive expression free, financial meaning definite, freezing single and execution strict. Treat the original response as evidence. Give financial authority only to the request-bound instruction admitted by Dossier. Preserve all conflicting instructions as evidence without granting entry. Downstream code consumes the sealed choice and condition bytes.

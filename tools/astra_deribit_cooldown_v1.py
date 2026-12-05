@@ -53,7 +53,26 @@ def resolve_readonly_paths() -> list[Path]:
     return out
 
 
-def _read_single_cooldown(target: Path | None, *, now: int) -> dict[str, Any] | None:
+def _normalize_lane(lane: str | None) -> str:
+    norm = str(lane or "background").strip().lower()
+    if norm in {"foreground", "high", "formal", "quote", "exec", "fg"}:
+        return "foreground"
+    return "background"
+
+
+def _infer_legacy_lane(source: str) -> str:
+    low = str(source or "").lower().replace("-", "_")
+    if any(tok in low for tok in ("signal_producer", "gex", "research_archive", "discovery", "expiry_gamma", "background")):
+        return "background"
+    return "foreground"
+
+
+def _read_single_cooldown(
+    target: Path | None,
+    *,
+    now: int,
+    lane: str | None = None,
+) -> dict[str, Any] | None:
     if target is None or not target.is_file():
         return None
     try:
@@ -63,28 +82,70 @@ def _read_single_cooldown(target: Path | None, *, now: int) -> dict[str, Any] | 
         return None
     if not isinstance(data, dict):
         return None
-    until = data.get("cooldown_until_ms")
-    if isinstance(until, bool) or not isinstance(until, int):
-        return None
-    if until <= now or until > now + MAX_COOLDOWN_MS + 60_000:
-        return None
+
+    lanes_raw = data.get("lanes") if isinstance(data.get("lanes"), dict) else None
+    req_lane = _normalize_lane(lane) if lane is not None else None
+    until: int | None = None
+    eff_source = str(data.get("source") or "")
+    eff_reason = str(data.get("reason") or "DERIBIT_HTTP_429")
+    eff_updated = data.get("updated_at_ms")
+
+    if lanes_raw is not None:
+        fg_entry = lanes_raw.get("foreground") if isinstance(lanes_raw.get("foreground"), dict) else None
+        bg_entry = lanes_raw.get("background") if isinstance(lanes_raw.get("background"), dict) else None
+        candidates_e: list[dict[str, Any]] = []
+        if req_lane == "foreground":
+            if fg_entry is not None:
+                candidates_e.append(fg_entry)
+        else:
+            if fg_entry is not None:
+                candidates_e.append(fg_entry)
+            if bg_entry is not None:
+                candidates_e.append(bg_entry)
+        best_e: dict[str, Any] | None = None
+        for entry in candidates_e:
+            u = entry.get("cooldown_until_ms")
+            if isinstance(u, int) and not isinstance(u, bool) and now < u <= now + MAX_COOLDOWN_MS + 60_000:
+                if best_e is None or u > best_e["cooldown_until_ms"]:
+                    best_e = entry
+        if best_e is None:
+            return None
+        until = int(best_e["cooldown_until_ms"])
+        eff_source = str(best_e.get("source") or eff_source)
+        eff_reason = str(best_e.get("reason") or eff_reason)
+        eff_updated = best_e.get("updated_at_ms", eff_updated)
+    else:
+        raw_until = data.get("cooldown_until_ms")
+        if isinstance(raw_until, bool) or not isinstance(raw_until, int):
+            return None
+        if raw_until <= now or raw_until > now + MAX_COOLDOWN_MS + 60_000:
+            return None
+        entry_lane = str(data.get("lane") or _infer_legacy_lane(eff_source))
+        if req_lane == "foreground" and _normalize_lane(entry_lane) != "foreground":
+            return None
+        until = raw_until
+
     return {
         "schema": SCHEMA,
         "cooldown_until_ms": until,
         "remaining_ms": until - now,
-        "source": str(data.get("source") or ""),
-        "reason": str(data.get("reason") or "DERIBIT_HTTP_429"),
-        "updated_at_ms": data.get("updated_at_ms"),
+        "source": eff_source,
+        "reason": eff_reason,
+        "lane": req_lane or str(data.get("lane") or "foreground"),
+        "updated_at_ms": eff_updated,
     }
 
 
 def read_cooldown(
-    path: str | Path | None = None, *, now_ms: int | None = None
+    path: str | Path | None = None,
+    *,
+    now_ms: int | None = None,
+    lane: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return active cooldown metadata if unexpired, else ``None``."""
+    """Return active cooldown metadata if unexpired for the requested lane, else ``None``."""
     now = _now_ms(now_ms)
     if path is not None:
-        return _read_single_cooldown(resolve_path(path), now=now)
+        return _read_single_cooldown(resolve_path(path), now=now, lane=lane)
     candidates: list[Path] = []
     primary = resolve_path()
     if primary is not None:
@@ -94,15 +155,20 @@ def read_cooldown(
             candidates.append(ro_path)
     best: dict[str, Any] | None = None
     for cand in candidates:
-        item = _read_single_cooldown(cand, now=now)
+        item = _read_single_cooldown(cand, now=now, lane=lane)
         if item is not None and (best is None or item["cooldown_until_ms"] > best["cooldown_until_ms"]):
             best = item
     return best
 
 
-def remaining_ms(path: str | Path | None = None, *, now_ms: int | None = None) -> int:
-    """Return remaining cooldown milliseconds, or ``0`` when inactive/unset."""
-    active = read_cooldown(path, now_ms=now_ms)
+def remaining_ms(
+    path: str | Path | None = None,
+    *,
+    now_ms: int | None = None,
+    lane: str | None = None,
+) -> int:
+    """Return remaining cooldown milliseconds for ``lane``, or ``0`` when inactive/unset."""
+    active = read_cooldown(path, now_ms=now_ms, lane=lane)
     return int(active["remaining_ms"]) if active is not None else 0
 
 
@@ -113,28 +179,70 @@ def record_cooldown(
     source: str,
     reason: str = "DERIBIT_HTTP_429",
     now_ms: int | None = None,
+    lane: str | None = None,
 ) -> dict[str, Any] | None:
-    """Atomically record or extend a shared Deribit cooldown deadline."""
+    """Atomically record or extend a Deribit cooldown deadline isolated by lane."""
     target = resolve_path(path)
     if target is None:
         return None
     now = _now_ms(now_ms)
+    eff_lane = _normalize_lane(lane if lane is not None else _infer_legacy_lane(source))
     capped_until = min(int(cooldown_until_ms), now + MAX_COOLDOWN_MS)
     if capped_until <= now:
         return None
-    existing = read_cooldown(target, now_ms=now)
+
+    existing_doc: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_doc = loaded
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            existing_doc = {}
+
+    lanes: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_doc.get("lanes"), dict):
+        for ln in ("foreground", "background"):
+            entry = existing_doc["lanes"].get(ln)
+            if isinstance(entry, dict):
+                u = entry.get("cooldown_until_ms")
+                if isinstance(u, int) and not isinstance(u, bool) and now < u <= now + MAX_COOLDOWN_MS:
+                    lanes[ln] = dict(entry)
+    elif isinstance(existing_doc.get("cooldown_until_ms"), int) and not isinstance(existing_doc.get("cooldown_until_ms"), bool):
+        old_u = int(existing_doc["cooldown_until_ms"])
+        if now < old_u <= now + MAX_COOLDOWN_MS:
+            old_ln = _normalize_lane(existing_doc.get("lane") or _infer_legacy_lane(str(existing_doc.get("source") or "")))
+            lanes[old_ln] = {
+                "cooldown_until_ms": old_u,
+                "source": str(existing_doc.get("source") or ""),
+                "reason": str(existing_doc.get("reason") or "DERIBIT_HTTP_429"),
+                "updated_at_ms": existing_doc.get("updated_at_ms"),
+            }
+
+    prev_lane = lanes.get(eff_lane)
     effective_until = capped_until
-    if existing is not None:
+    if prev_lane is not None:
         effective_until = min(
-            max(int(existing["cooldown_until_ms"]), capped_until),
+            max(int(prev_lane["cooldown_until_ms"]), capped_until),
             now + MAX_COOLDOWN_MS,
         )
-    payload: dict[str, Any] = {
-        "schema": SCHEMA,
+    lanes[eff_lane] = {
         "cooldown_until_ms": effective_until,
         "source": str(source),
         "reason": str(reason),
         "updated_at_ms": now,
+    }
+    fg_u = int(lanes["foreground"]["cooldown_until_ms"]) if "foreground" in lanes else 0
+    bg_u = int(lanes["background"]["cooldown_until_ms"]) if "background" in lanes else 0
+    top_until = fg_u if fg_u > now else max(fg_u, bg_u, effective_until)
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "lane": "foreground" if fg_u > now else eff_lane,
+        "cooldown_until_ms": top_until,
+        "source": str(source),
+        "reason": str(reason),
+        "updated_at_ms": now,
+        "lanes": lanes,
     }
     tmp_path: Path | None = None
     try:

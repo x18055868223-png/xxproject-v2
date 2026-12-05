@@ -19,13 +19,14 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 try:
-    from . import astra_financial_instruction as instruction
+    from . import astra_decision_seal_v1 as _seal, astra_financial_instruction as instruction
     from . import astra_commercial_math_v17 as cash, astra_evidence_qual_v1 as evidence_qual
     from . import astra_level_behaviour_v1 as levels
     from . import astra_player_condition_v1 as condition, astra_player_input_v1 as player
     from . import astra_research_archive_v1 as archive
     from . import astra_underwriting_v20 as underwriting
 except ImportError:
+    import astra_decision_seal_v1 as _seal
     import astra_financial_instruction as instruction
     import astra_commercial_math_v17 as cash
     import astra_evidence_qual_v1 as evidence_qual
@@ -177,17 +178,9 @@ def rows(path):
     return [json.loads(line) for line in path.read_bytes().splitlines() if line.strip()] if path.exists() else []
 
 
-VERDICT_SEAL = 'financial-verdict-frozen@1'
-DECISION_FIELDS = ('attempt_id', 'raw_sha256', 'parser', 'judgment', 'configuration_id',
-                   'decided_at_ms', 'recorded_at_ms', 'channel', 'model')
-
-
-def decision_projection(attempt):
-    decision = {k: attempt[k] for k in DECISION_FIELDS}
-    if 'verdict_sha256' in attempt:
-        decision['verdict_sha256'] = attempt['verdict_sha256']
-    decision['response'] = f"responses/{key(attempt['attempt_id'])}/response.raw"
-    return decision
+VERDICT_SEAL = _seal.VERDICT_SEAL
+DECISION_FIELDS = _seal.DECISION_FIELDS
+decision_projection = _seal.decision_projection
 
 
 def reply_arrival_ms(attempt, recorded_at_ms):
@@ -198,49 +191,17 @@ def reply_arrival_ms(attempt, recorded_at_ms):
     return recorded_at_ms
 
 
-def _verdict_digest(hand, attempt, plan_bytes):
-    evidence = hand / 'evidence'
-    return sha(encode({
-        'attempt': {k: v for k, v in attempt.items() if k != 'verdict_sha256'},
-        'expected_sha256': sha((hand / 'expected.json').read_bytes()),
-        'evidence_sha256': sha((evidence / 'identity.json').read_bytes()),
-        'condition_plan_sha256': sha(plan_bytes) if plan_bytes is not None else None,
-    }))
+_verdict_digest = _seal.verdict_digest
 
 
 def verify_frozen_verdict(hand, attempt, raw):
     """Verify the atomic attempt bundle and return its saved conditions."""
-    expected = read(hand / 'expected.json')
-    seal = attempt.get('parser')
-    bundle = hand / 'responses' / key(attempt['attempt_id'])
-    req_path = bundle / 'request.json'
-    req_bytes = req_path.read_bytes() if req_path.is_file() else None
-    request = json.loads(req_bytes) if req_bytes is not None else {}
-    if ((expected.get('plan') or {}).get('verdict_interface') != instruction.INTERFACE
-            and seal != VERDICT_SEAL and 'verdict_sha256' not in attempt
-            and 'verdict_seal' not in expected and 'verdict_seal' not in request):
-        return None
-    if (seal != VERDICT_SEAL or attempt.get('hand_id') != hand.name
-            or expected['hand_id'] != hand.name or expected['dossier_id'] != hand.parent.parent.name
-            or expected.get('verdict_seal', VERDICT_SEAL) != VERDICT_SEAL
-            or request.get('verdict_seal') != VERDICT_SEAL
-            or attempt.get('verdict_interface') != (expected.get('plan') or {}).get('verdict_interface')
-            or sha(raw) != attempt['raw_sha256']):
-        raise ValueError('frozen verdict identity mismatch')
-    evidence = hand / 'evidence'
-    meta = read(evidence / 'identity.json')
-    if (sha(req_bytes) != attempt.get('request_sha256')
-            or ('full_raw_sha256' in attempt
-                and sha((bundle / 'response.full.raw').read_bytes()) != attempt['full_raw_sha256'])
-            or sha((evidence / 'input.md').read_bytes()) != meta['input_sha256']
-            or sha((evidence / 'source.json').read_bytes()) != meta['source_sha256']):
-        raise ValueError('frozen verdict evidence mismatch')
-    path = bundle / 'condition_plan.json'
-    plan_bytes = path.read_bytes() if path.is_file() else None
-    if ((attempt['judgment']['action'] == 'Accept') != (plan_bytes is not None)
-            or _verdict_digest(hand, attempt, plan_bytes) != attempt.get('verdict_sha256')):
-        raise ValueError('frozen verdict or condition plan integrity mismatch')
-    return json.loads(plan_bytes) if plan_bytes is not None else None
+    return _seal.verify_frozen_verdict(
+        hand,
+        attempt,
+        raw,
+        expected_verdict_interface=instruction.INTERFACE,
+    )
 
 
 def attempts(hand):

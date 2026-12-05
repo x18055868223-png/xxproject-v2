@@ -1,50 +1,25 @@
-"""Request-scoped financial instruction. Only completed deliver_verdict calls carry authority."""
-import hashlib
-import http.client
+"""Request-scoped financial instruction for initial deal and P5 hold verdicts."""
 import json
-import time
-from urllib.error import HTTPError
-from urllib.parse import urlsplit, urlunsplit
 
 try:
+    from . import astra_llm_transport_v1 as transport
     from . import astra_player_condition_v1 as condition
 except ImportError:
+    import astra_llm_transport_v1 as transport
     import astra_player_condition_v1 as condition
 
 
 INTERFACE = "financial-instruction@2"
 FUNCTION = "deliver_verdict"
-
-
-class DeliveryError(ValueError):
-    def __init__(self, code, detail):
-        super().__init__(detail)
-        self.code = code
-
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-
-def _unique(pairs):
-    result = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError(f"duplicate field {name}")
-        result[name] = value
-    return result
-
-
-def _invalid_number(value):
-    raise ValueError(f"invalid JSON number {value}")
-
-
-def decode(data):
-    return json.loads(data, object_pairs_hook=_unique, parse_constant=_invalid_number)
+HOLD_INTERFACE = "hold-instruction@1"
+HOLD_FUNCTION = "deliver_hold_verdict"
+TERMINALS = transport.TERMINALS
+DeliveryError = transport.DeliveryError
+canonical = transport.canonical
+digest = transport.digest
+decode = transport.decode
+responses_endpoint = transport.responses_endpoint
+has_completed_financial_item = transport.has_completed_financial_item
 
 
 def candidates(pair, packet_hash, hand_id):
@@ -66,8 +41,9 @@ def _enum(*values):
     return dict(type="string", enum=list(values))
 
 
-def schema(catalog):
+def schema(catalog, *, include_cognitive_notes=False):
     text = {"type": "string"}
+    extra = {"cognitive_notes": text} if include_cognitive_notes else {}
     branches = []
     if catalog:
         ard = {"anyOf": [
@@ -79,9 +55,9 @@ def schema(catalog):
         conditions = dict(text, description="独立持续承保条件 C。C 的容忍范围用于盘中复核，不能豁免已触发的 M1。")
         branches.append(_object(action=_enum("Accept"), candidate=_enum(*sorted(catalog)),
                                 m1=m1, ard=ard, conditions=conditions,
-                                strongest_counter=text, rationale=text))
-    branches.extend([_object(action=_enum("Reject"), rationale=text),
-                     _object(action=_enum("Unknown"), blocking_facts=text)])
+                                strongest_counter=text, rationale=text, **extra))
+    branches.extend([_object(action=_enum("Reject"), rationale=text, **extra),
+                     _object(action=_enum("Unknown"), blocking_facts=text, **extra)])
     return _object(verdict={"anyOf": branches})
 
 
@@ -92,154 +68,57 @@ def _matches(value, spec):
         props = spec["properties"]
         return type(value) is dict and value.keys() == props.keys() and all(
             _matches(value[key], child) for key, child in props.items())
+    if spec["type"] == "array":
+        min_items = int(spec.get("minItems", 0))
+        return type(value) is list and len(value) >= min_items and all(
+            _matches(elem, spec["items"]) for elem in value)
     if spec["type"] == "boolean":
         return type(value) is bool and value in spec["enum"]
+    if spec["type"] == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     return type(value) is str and bool(value.strip()) and ("enum" not in spec or value in spec["enum"])
 
 
 def request_body(request):
     meta = request["metadata"]
     catalog = candidates(meta.get("contract_pair", {}), request["packet_hash"], meta["initial_context"]["hand_id"])
+    include_cog = bool(meta.get("include_cognitive_notes"))
     return dict(model=request["model"], user=meta["initial_context"]["attempt_id"],
                 instructions=request["messages"][0]["content"],
                 input=request["messages"][1]["content"], reasoning={"effort":request["parameters"]["reasoning_effort"]},
                 max_output_tokens=request["parameters"]["max_tokens"], stream=True,
                 tools=[dict(type="function", name=FUNCTION, strict=True,
                             description="Deliver the final underwriting choice. The function records a decision only.",
-                            parameters=schema(catalog))],
+                            parameters=schema(catalog, include_cognitive_notes=include_cog))],
                 tool_choice=dict(type="function", name=FUNCTION))
 
 
-def responses_endpoint(endpoint):
-    parts = urlsplit(endpoint)
-    if (parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in ("localhost", "127.0.0.1", "::1"))
-            or parts.username or parts.password or parts.query or parts.fragment):
-        raise ValueError("invalid Responses endpoint")
-    base = parts.path.rstrip("/").removesuffix("/chat/completions").removesuffix("/responses")
-    return urlunsplit((parts.scheme, parts.netloc, base + "/responses", "", ""))
-
-
-TERMINALS = {"response.completed": "completed", "response.incomplete": "incomplete", "response.failed": "failed"}
-
-
-def post_response(request, key, timeout, idle_timeout, on_partial=None, *, receipt_clock=None):
+def post_response(request, key, timeout, idle_timeout=None, on_partial=None, *, receipt_clock=None):
     """One POST. The provider's final snapshot contains the full reasoning and output inventory."""
-    body = request_body(request)
-    parts = urlsplit(request["endpoint"])
-    cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = cls(parts.hostname, parts.port, timeout=timeout)
-    deadline = time.monotonic() + timeout
-    wire = bytearray()
-    completed_financial_item = False
-
-    def archive_progress(completed=False):
-        nonlocal completed_financial_item
-        completed_financial_item = completed_financial_item or completed
-        if on_partial is not None:
-            on_partial(dict(text=wire.decode("utf-8", errors="replace"), partial_bytes=len(wire),
-                            completed_financial_item=completed_financial_item))
-
-    try:
-        conn.request("POST", parts.path, canonical(body).encode(),
-                     {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "text/event-stream"})
-        sock = conn.sock
-        reply = conn.getresponse()
-        if reply.status != 200:
-            raise HTTPError(request["endpoint"], reply.status, reply.reason, reply.headers, None)
-        buffer = bytearray()
-        data = []
-        response_id = None
-        done = {}
-        finished_arguments = {}
-        observed = {}
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Responses delivery deadline expired")
-            sock.settimeout(min(idle_timeout, remaining))
-            chunk = reply.read1(65536)
-            if not chunk:
-                raise DeliveryError("DELIVERY_UNKNOWN", "stream ended before provider terminal")
-            received_at_ms = receipt_clock() if receipt_clock is not None else None
-            wire.extend(chunk)
-            buffer.extend(chunk)
-            while b"\n" in buffer:
-                line, _, tail = buffer.partition(b"\n")
-                buffer = bytearray(tail)
-                line = line.rstrip(b"\r")
-                if line.startswith(b"data:"):
-                    data.append(bytes(line[5:]).removeprefix(b" "))
-                if line or not data:
-                    continue
-                raw = b"\n".join(data)
-                data.clear()
-                event = decode(raw)
-                kind = event["type"]
-                if kind == "response.created":
-                    rid = event["response"]["id"]
-                    if response_id is not None and rid != response_id:
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "mixed response identities")
-                    response_id = rid
-                elif kind in ("response.output_item.added", "response.output_item.done"):
-                    item = event["item"]
-                    if item.get("type") == "function_call":
-                        index = event["output_index"]
-                        if observed.setdefault(index, item["id"]) != item["id"]:
-                            raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "conflicting function identity")
-                        if kind == "response.output_item.done":
-                            if index in done and done[index] != item:
-                                raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "conflicting completed item")
-                            done[index] = item
-                            if item.get("status") == "completed" and not completed_financial_item:
-                                archive_progress(completed=True)
-                elif kind in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
-                    index = event["output_index"]
-                    if observed.setdefault(index, event["item_id"]) != event["item_id"]:
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "mixed function argument streams")
-                    if kind == "response.function_call_arguments.done":
-                        arguments = event["arguments"]
-                        if type(arguments) is not str or finished_arguments.setdefault(index, arguments) != arguments:
-                            raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "conflicting finalized function arguments")
-                        if not completed_financial_item:
-                            archive_progress(completed=True)
-                elif kind in TERMINALS:
-                    final = event["response"]
-                    if (not final.get("id") or response_id not in (None, final["id"])
-                            or final.get("status") != TERMINALS[kind] or final.get("model") != request["model"]):
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "provider terminal identity mismatch")
-                    output = final["output"]
-                    if not completed_financial_item and has_completed_financial_item(final):
-                        archive_progress(completed=True)
-                    if any(type(i) != int or not 0 <= i < len(output) or output[i].get("id") != item_id
-                           or output[i].get("type") != "function_call" for i, item_id in observed.items()):
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "terminal omits an observed function")
-                    if any(type(i) != int or not 0 <= i < len(output) or item != output[i] for i, item in done.items()):
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "terminal differs from completed function item")
-                    if any(output[i].get("arguments") != args for i, args in finished_arguments.items()):
-                        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "terminal differs from finalized function arguments")
-                    incomplete = final.get("incomplete_details") or {}
-                    return dict(text=raw.decode(), model=final["model"], http_status=200,
-                                endpoint=request["endpoint"], usage=final.get("usage") or {},
-                                received_at_ms=received_at_ms,
-                                request_body_sha256=digest(body), request_identity=request["body_sha256"],
-                                finish_reason="length" if incomplete.get("reason") == "max_output_tokens" else final["status"])
-    except Exception as exc:
-        if wire:
-            archive_progress()
-        if isinstance(exc, (ValueError, TypeError, AttributeError, KeyError, RecursionError)) and not isinstance(exc, DeliveryError):
-            raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "invalid Responses event structure") from exc
-        raise
-    finally:
-        conn.close()
+    body = hold_request_body(request) if request.get("verdict_interface") == HOLD_INTERFACE else request_body(request)
+    return transport.stream_responses(
+        endpoint=request["endpoint"],
+        api_key=key,
+        body=body,
+        request_identity=request["body_sha256"],
+        timeout=timeout,
+        idle_timeout=transport.DEFAULT_IDLE_TIMEOUT_S if idle_timeout is None else idle_timeout,
+        on_partial=on_partial,
+        receipt_clock=receipt_clock,
+    )
 
 
-def has_completed_financial_item(response):
-    return any(isinstance(item, dict) and item.get("type") == "function_call" and item.get("status") == "completed"
-               for item in response["output"])
+def unwrap_terminal_response(payload):
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    if isinstance(payload, dict) and isinstance(payload.get("response"), dict) and payload.get("type") in TERMINALS:
+        return payload["response"]
+    return payload
 
 
 def reduce_response(response, catalog):
     """Reduce all declared authority, independent of stream order and transport item IDs."""
+    response = unwrap_terminal_response(response)
     status = response.get("status")
     if status == "completed" and (response.get("error") is not None or response.get("incomplete_details") is not None):
         raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "contradictory provider terminal")
@@ -257,8 +136,10 @@ def reduce_response(response, catalog):
     incomplete_delivery = status == "incomplete" and (not calls or unfinished)
     if not calls and not incomplete_delivery:
         raise DeliveryError("MISSING_FINANCIAL_INSTRUCTION", "completed response contains no financial instruction")
-    spec = schema(catalog)
+    base_spec = schema(catalog, include_cognitive_notes=False)
+    cog_spec = schema(catalog, include_cognitive_notes=True)
     unique = {}
+    has_cog = False
     for item in calls:
         if item.get("name") != FUNCTION:
             raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "unexpected financial item")
@@ -271,8 +152,12 @@ def reduce_response(response, catalog):
             if type(argument) is not str:
                 raise ValueError("function arguments must be JSON text")
             parsed = decode(argument)
-            if not _matches(parsed, spec):
+            verdict_raw = parsed.get("verdict") if isinstance(parsed, dict) else None
+            use_cog = isinstance(verdict_raw, dict) and "cognitive_notes" in verdict_raw
+            if not _matches(parsed, cog_spec if use_cog else base_spec):
                 raise ValueError("financial instruction violates the request schema or lacks required content")
+            if use_cog:
+                has_cog = True
             verdict = parsed["verdict"]
             fingerprint = canonical(verdict)
             fingerprint.encode("utf-8")
@@ -301,6 +186,8 @@ def reduce_response(response, catalog):
         return "\n\n".join(dict.fromkeys(v[field] for v in verdicts))
     judgment = dict(action=action, side=None, depends_on_ard=False,
                     comparison=evidence("blocking_facts" if action == "Unknown" else "rationale"))
+    if has_cog and first.get("cognitive_notes"):
+        judgment["cognitive_notes"] = first["cognitive_notes"]
     if action != "Accept":
         return judgment, None
     contract = catalog[first["candidate"]]
@@ -315,3 +202,86 @@ def reduce_response(response, catalog):
     if ard["depends"]:
         plan.update(ard_responsibility_meaning=ard["responsibility"], ard_review_on=ard["review_on"])
     return judgment, plan
+
+
+def hold_schema():
+    text = {"type": "string"}
+    key_facts = _object(min_buffer_usd=text, path_summary=text, c_basis=text)
+    affected = {"type": "array", "items": text, "minItems": 1}
+    return _object(
+        verdict=_enum("HOLD", "REVOKE", "UNKNOWN"),
+        affected_conditions=affected,
+        key_facts=key_facts,
+        public_reply=text,
+    )
+
+
+def hold_request_body(request):
+    meta = request.get("metadata") or {}
+    return dict(
+        model=request["model"],
+        user=str(meta.get("review_id") or request.get("review_id") or "hold_review"),
+        instructions=request["messages"][0]["content"],
+        input=request["messages"][1]["content"],
+        reasoning={"effort": (request.get("parameters") or {}).get("reasoning_effort", "high")},
+        max_output_tokens=(request.get("parameters") or {}).get("max_tokens", 12_000),
+        stream=True,
+        tools=[dict(
+            type="function",
+            name=HOLD_FUNCTION,
+            strict=True,
+            description="Deliver the position hold review verdict (HOLD, REVOKE, or UNKNOWN).",
+            parameters=hold_schema(),
+        )],
+        tool_choice=dict(type="function", name=HOLD_FUNCTION),
+    )
+
+
+def reduce_hold_response(response):
+    """Reduce typed P5 hold review instruction with the same completeness & conflict fences."""
+    response = unwrap_terminal_response(response)
+    status = response.get("status")
+    if status == "completed" and (response.get("error") is not None or response.get("incomplete_details") is not None):
+        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "contradictory provider terminal")
+    items = response.get("output")
+    if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
+        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "invalid output inventory")
+    if status == "failed":
+        raise DeliveryError("PROVIDER_FAILED", "provider reported a failed response")
+    if status not in ("completed", "incomplete"):
+        raise DeliveryError("DELIVERY_UNKNOWN", "no authoritative delivery terminal")
+    if any(i.get("type") not in ("reasoning", "message", "function_call") for i in items):
+        raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "unrequested output item")
+    calls = [i for i in items if i["type"] == "function_call"]
+    unfinished = any(item.get("status") != "completed" for item in calls)
+    incomplete_delivery = status == "incomplete" and (not calls or unfinished)
+    if not calls and not incomplete_delivery:
+        raise DeliveryError("NO_HOLD_INSTRUCTION", "completed response contains no hold instruction")
+    spec = hold_schema()
+    unique = {}
+    for item in calls:
+        if item.get("name") != HOLD_FUNCTION:
+            raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "unexpected hold instruction item")
+        if item.get("status") != "completed":
+            if incomplete_delivery:
+                continue
+            raise DeliveryError("DELIVERY_PROTOCOL_ERROR", "unfinished hold instruction item")
+        try:
+            argument = item["arguments"]
+            if type(argument) is not str:
+                raise ValueError("function arguments must be JSON text")
+            parsed = decode(argument)
+            if not _matches(parsed, spec):
+                raise ValueError("hold instruction violates schema or lacks required content")
+            unique[canonical(parsed)] = parsed
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise DeliveryError("INVALID_HOLD_INSTRUCTION", str(exc)) from exc
+    verdicts = [unique[k] for k in sorted(unique)]
+    choices = {v["verdict"] for v in verdicts}
+    if len(choices) > 1:
+        raise DeliveryError("CONFLICTING_HOLD_INSTRUCTIONS", "incompatible hold review verdicts")
+    if incomplete_delivery:
+        code = "OUTPUT_TRUNCATED" if (response.get("incomplete_details") or {}).get("reason") == "max_output_tokens" else "PROVIDER_INCOMPLETE"
+        raise DeliveryError(code, "provider confirmed incomplete hold review delivery")
+    first = verdicts[0]
+    return first["verdict"], dict(first)

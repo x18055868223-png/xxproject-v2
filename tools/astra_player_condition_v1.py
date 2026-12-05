@@ -13,9 +13,9 @@ from copy import deepcopy
 from pathlib import Path
 
 try:
-    from .astra_player_input_v1 import number, responsibility_trace, responsibility_zone
+    from .astra_path_math_v1 import number, responsibility_trace, responsibility_zone
 except ImportError:
-    from astra_player_input_v1 import number, responsibility_trace, responsibility_zone
+    from astra_path_math_v1 import number, responsibility_trace, responsibility_zone
 
 MECHANICAL_CONTRACT_VERSION = "p2_strict@1"
 MINUTE = 60_000
@@ -157,24 +157,19 @@ def compare_ard_basis(frozen_path, current_facts, check_at_ms):
         note='以入场Pin作固定参照；新增指入场后才可得，观测早于入场的不冒充新迁移。不同窗/半宽/口径不比较停留率或离返；复核事实不自动触发Revoke，破坏仍由原冻结规则判断。')
 
 
-def check_condition(frozen_path, index_path, check_at_ms):
-    """Read the frozen rule; return its factual status, never a trading action.
-
-    Missing/off-grid samples are uncheckable. Old pre-entry paths and future data
-    are ignored. A not-triggered boundary rule does not certify other conditions.
-    """
+def check_condition_record(record, index_path, check_at_ms):
+    """Evaluate one validated condition record in-memory against a UTC minute index path."""
     def result(status, reason, **facts):
         return dict(status=status, check_at_ms=check_at_ms, reason=reason, **facts)
 
     try:
-        record = json.loads(Path(frozen_path).read_text(encoding='utf-8'))
         validate(record)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return result('uncheckable', '原冻结条件或检查/确认口径缺失，不能判触发或未触发。')
     c, clock = record['contract'], record['check_clock']
     if type(check_at_ms) is not int or check_at_ms >= c['expiry_ms']:
         return result('uncheckable', '仅检查有效期限内的约定UTC时刻。')
-    if check_at_ms < clock['first_at_ms'] or (check_at_ms-clock['first_at_ms']) % clock['interval_ms']:
+    if check_at_ms < clock['first_at_ms'] or (check_at_ms - clock['first_at_ms']) % clock['interval_ms']:
         return result('not_due', '不是入场时冻结的检查点，不作触发判断。')
     if not isinstance(index_path, dict) or not isinstance(index_path.get('points'), list):
         return result('uncheckable', '未提供可检查的指数采样序列。')
@@ -194,7 +189,7 @@ def check_condition(frozen_path, index_path, check_at_ms):
                 return result('uncheckable', '入场后指数采样缺失。')
             points.append((t, p))
     points.sort()
-    if [t for t, _ in points] != list(range(first_sample, check_at_ms+1, MINUTE)):
+    if [t for t, _ in points] != list(range(first_sample, check_at_ms + 1, MINUTE)):
         return result('uncheckable', '入场后至检查点缺分钟、时间错位或重复采样；不能补造进入/返回。')
     episodes = responsibility_trace([(start, record['entry_index_usd']), *points], c['side'], c['short_strike_usd'])['episodes']
     new = [e for e in episodes if e['entered_ms'] is not None and e['entered_ms'] > start]
@@ -204,6 +199,20 @@ def check_condition(frozen_path, index_path, check_at_ms):
                   current_zone=responsibility_zone(points[-1][1], c),
                   latest_new_entry_ms=new[-1]['entered_ms'] if new else None,
                   return_after_latest_entry_ms=new[-1]['returned_ms'] if new else None)
+
+
+def check_condition(frozen_path, index_path, check_at_ms):
+    """Read the frozen rule; return its factual status, never a trading action.
+
+    Missing/off-grid samples are uncheckable. Old pre-entry paths and future data
+    are ignored. A not-triggered boundary rule does not certify other conditions.
+    """
+    try:
+        record = json.loads(Path(frozen_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError, KeyError, TypeError):
+        return dict(status='uncheckable', check_at_ms=check_at_ms,
+                    reason='原冻结条件或检查/确认口径缺失，不能判触发或未触发。')
+    return check_condition_record(record, index_path, check_at_ms)
 
 
 def _contract_legs(contract):

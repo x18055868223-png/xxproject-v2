@@ -1,0 +1,412 @@
+"""Isolated P5 position hold reviewer with dual-proof exit authorization.
+
+Required position-lifecycle component (not passive observation). Operates directly on
+`ExecutionStore(read_only=True)`, verified sealed `decision.json`, post-ES index facts,
+and `hands/<hand_id>/events/`. Zero dependency on Workbench, ResearchArchive, or M1 locking.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+try:
+    from . import astra_decision_seal_v1 as seal
+    from . import astra_exec_contracts_v1 as contracts
+    from . import astra_financial_instruction as instruction
+    from . import astra_llm_transport_v1 as transport
+except ImportError:
+    import astra_decision_seal_v1 as seal
+    import astra_exec_contracts_v1 as contracts
+    import astra_financial_instruction as instruction
+    import astra_llm_transport_v1 as transport
+
+
+HOLD_SYSTEM_PROMPT = (
+    "你是中性回路实盘持仓复核 AI。只可调用 deliver_hold_verdict 输出 HOLD、REVOKE 或 UNKNOWN，"
+    "严禁改选 Put/Call；REVOKE 必须同时具备真实短腿已触及证据与独立 C 条款破坏。"
+)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
+    data = seal.encode(dict(payload))
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def evaluate_post_es_touch(
+    *,
+    side: str,
+    short_strike_usd: Decimal,
+    es_fill_at_ms: int | None,
+    index_points: Sequence[tuple[int, float | Decimal]],
+) -> dict[str, Any]:
+    """Verify whether BTC_USD reached or breached the short strike strictly at/after ES fill."""
+    if es_fill_at_ms is None or es_fill_at_ms <= 0:
+        return {"status": "UNKNOWN", "qualified": False, "reason": "es_fill_timestamp_unavailable"}
+    post_pts = sorted(
+        ((int(ts), Decimal(str(px))) for ts, px in index_points if int(ts) >= int(es_fill_at_ms) and Decimal(str(px)) > 0),
+        key=lambda row: row[0],
+    )
+    if not post_pts:
+        return {"status": "UNKNOWN", "qualified": False, "reason": "no_post_es_index_samples"}
+    touch_pts = [
+        (ts, px)
+        for ts, px in post_pts
+        if (px <= short_strike_usd if side == "put" else px >= short_strike_usd)
+    ]
+    if touch_pts:
+        wt, wp = touch_pts[0]
+        return {
+            "status": "CONFIRMED_TOUCHED",
+            "qualified": True,
+            "witness_point": {"timestamp_ms": wt, "price_usd": str(wp)},
+            "sample_count": len(post_pts),
+        }
+    return {
+        "status": "NOT_OBSERVED_SUFFICIENT_COVERAGE",
+        "qualified": False,
+        "witness_point": None,
+        "sample_count": len(post_pts),
+    }
+
+
+def review_active_episode(
+    *,
+    episode: contracts.EpisodeState,
+    hand_dir: Path,
+    index_points: Sequence[tuple[int, float | Decimal]],
+    llm_config: Mapping[str, Any],
+    spot_usd: Decimal,
+    extra_evidence_summary: str = "",
+    clock: Callable[[], int] | None = None,
+) -> dict[str, Any]:
+    """Run one typed P5 hold review for an active episode and write its P5 hand event."""
+    now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
+    if episode.cashflow_settled or episode.exit_latched:
+        return {"status": "SKIPPED_TERMINAL", "episode_id": episode.episode_id}
+
+    sealed = seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=episode.dossier_id)
+    cond_plan = sealed["condition_plan"] or {}
+    c_text = str(cond_plan.get("accepted_conditions") or "")
+    cond_sha = str(sealed["condition_sha256"])
+
+    post_es = episode.matched_qty_btc > contracts.ZERO or episode.entry_closed
+    es_fill_ms = episode.m1_entry_at_ms or episode.entry_closed_at_ms
+    if post_es and episode.matched_qty_btc > contracts.ZERO:
+        position_scope = "POST_ES_POSITION"
+        touch_eval = evaluate_post_es_touch(
+            side=episode.side,
+            short_strike_usd=episode.short_strike_usd,
+            es_fill_at_ms=es_fill_ms,
+            index_points=index_points,
+        )
+    else:
+        position_scope = "PRE_ES_ENTRY"
+        touch_eval = {"status": "PRE_ES_UNFILLED", "qualified": False}
+
+    review_id = seal.identity("rev", episode.episode_id, hand_dir.name, now_ms)
+    prompt_body = (
+        f"Episode: {episode.episode_id} ({episode.short_instrument} / {episode.long_instrument})\n"
+        f"Side: {episode.side}, Short Strike: {episode.short_strike_usd}, Spot: {spot_usd}\n"
+        f"Position Scope: {position_scope}, Touch Status: {touch_eval['status']}\n"
+        f"Original C Clauses:\n{c_text}\n"
+        f"Incremental Facts:\n{extra_evidence_summary or 'No incremental invalidation reported.'}\n"
+    )
+    input_sha = seal.sha(prompt_body.encode("utf-8"))
+    endpoint = instruction.responses_endpoint(str(llm_config["endpoint"]))
+    request_payload = {
+        "verdict_interface": instruction.HOLD_INTERFACE,
+        "review_id": review_id,
+        "model": str(llm_config["model"]),
+        "endpoint": endpoint,
+        "parameters": {
+            "reasoning_effort": str(llm_config.get("reasoning_effort", "high")),
+            "max_tokens": int(llm_config.get("max_tokens", 12_000)),
+        },
+        "messages": [
+            {"role": "system", "content": HOLD_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt_body},
+        ],
+        "metadata": {"review_id": review_id, "episode_id": episode.episode_id, "hand_id": hand_dir.name},
+    }
+    wire_body = instruction.hold_request_body(request_payload)
+    request_payload["body_sha256"] = transport.digest(wire_body)
+
+    ev_dir = hand_dir / "events"
+    try:
+        reply = instruction.post_response(
+            request_payload,
+            str(llm_config.get("api_key") or ""),
+            timeout=float(llm_config.get("hold_timeout_s", llm_config.get("timeout_s", 300.0))),
+            idle_timeout=float(llm_config.get("idle_timeout_s", transport.DEFAULT_IDLE_TIMEOUT_S)),
+            receipt_clock=clock or (lambda: time.time_ns() // 1_000_000),
+        )
+        verdict, detail = instruction.reduce_hold_response(instruction.unwrap_terminal_response(reply["text"]))
+    except Exception as exc:
+        fail_id = f"hold_fail_{review_id}_{now_ms}"
+        _atomic_write_json(
+            ev_dir / f"{fail_id}.json",
+            {
+                "event_id": fail_id,
+                "kind": "HOLD_REVIEW_FAILED",
+                "episode_id": episode.p5_episode_id,
+                "recorded_at_ms": int((clock or (lambda: time.time_ns() // 1_000_000))()),
+                "body": {"review_id": review_id, "error": f"{type(exc).__name__}:{exc}"[:240]},
+            },
+        )
+        return {"status": "HOLD_REVIEW_FAILED", "review_id": review_id, "error": str(exc)}
+
+    fin_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
+    if verdict == "HOLD":
+        ev_id = f"hold_{review_id}_{fin_ms}"
+        _atomic_write_json(
+            ev_dir / f"{ev_id}.json",
+            {
+                "event_id": ev_id,
+                "kind": "AI_HOLD",
+                "episode_id": episode.p5_episode_id,
+                "decided_at_ms": fin_ms,
+                "recorded_at_ms": fin_ms,
+                "body": {"review_id": review_id, "verdict": "HOLD", **detail},
+            },
+        )
+        return {"status": "AI_HOLD", "review_id": review_id, "verdict": "HOLD"}
+
+    if verdict == "UNKNOWN":
+        ev_id = f"unknown_{review_id}_{fin_ms}"
+        _atomic_write_json(
+            ev_dir / f"{ev_id}.json",
+            {
+                "event_id": ev_id,
+                "kind": "AI_HOLD_UNKNOWN",
+                "episode_id": episode.p5_episode_id,
+                "decided_at_ms": fin_ms,
+                "recorded_at_ms": fin_ms,
+                "body": {"review_id": review_id, "verdict": "UNKNOWN", **detail},
+            },
+        )
+        return {"status": "AI_HOLD_UNKNOWN", "review_id": review_id, "verdict": "UNKNOWN"}
+
+    # REVOKE: strict dual-proof authorization (NEVER auto-unlock exit on unconfirmed touch!)
+    ev_id = f"revoke_{review_id}_{fin_ms}"
+    common_body = {
+        "review_id": review_id,
+        "input_sha256": input_sha,
+        "affected_conditions": detail["affected_conditions"],
+        "public_reply": detail["public_reply"],
+        "key_facts": detail["key_facts"],
+    }
+    if position_scope == "POST_ES_POSITION" and touch_eval.get("status") == "CONFIRMED_TOUCHED":
+        body = {
+            **common_body,
+            "shadow_action": "REVOKE_DISCRETIONARY",
+            "protocol_status": "DISCRETIONARY_REVOKE",
+            "discretionary_revoke_attribution": "VERIFIED",
+            "revoke_authorization": {
+                "version": "live_revoke_auth@1",
+                "authorized": True,
+                "dossier_id": episode.dossier_id,
+                "hand_id": hand_dir.name,
+                "p5_episode_id": episode.p5_episode_id,
+                "review_id": review_id,
+                "input_sha256": input_sha,
+                "condition_sha256": cond_sha,
+                "c_ids": detail["affected_conditions"],
+                "auth_context_ref": f"reviews/{review_id}",
+                "scope": "POST_ES_POSITION",
+                "path": "POST_ES_DISCRETIONARY",
+                "exec_episode_id": episode.episode_id,
+                "es_fill_at_ms": es_fill_ms,
+                "touch_status": "CONFIRMED_TOUCHED",
+                "touch_witness": touch_eval["witness_point"],
+            },
+        }
+        auth_status = "AI_REVOKE_AUTHORIZED"
+    elif position_scope == "PRE_ES_ENTRY":
+        body = {
+            **common_body,
+            "shadow_action": "REVOKE_DISCRETIONARY",
+            "protocol_status": "DISCRETIONARY_REVOKE",
+            "discretionary_revoke_attribution": "VERIFIED",
+            "revoke_authorization": {
+                "version": "live_revoke_auth@1",
+                "authorized": True,
+                "dossier_id": episode.dossier_id,
+                "hand_id": hand_dir.name,
+                "p5_episode_id": episode.p5_episode_id,
+                "review_id": review_id,
+                "input_sha256": input_sha,
+                "condition_sha256": cond_sha,
+                "c_ids": detail["affected_conditions"],
+                "auth_context_ref": f"reviews/{review_id}",
+                "scope": "PRE_ES_ENTRY",
+                "path": "PRE_ES_ENTRY",
+                "exec_episode_id": episode.episode_id,
+            },
+        }
+        auth_status = "AI_REVOKE_PRE_ES_HALT"
+    else:
+        body = {
+            **common_body,
+            "shadow_action": "REVOKE_UNVERIFIED_ATTRIBUTION",
+            "protocol_status": "DISCRETIONARY_REVOKE_UNVERIFIED",
+            "discretionary_revoke_attribution": "UNVERIFIED",
+            "touch_status": touch_eval.get("status"),
+        }
+        auth_status = "AI_REVOKE_UNVERIFIED"
+
+    _atomic_write_json(
+        ev_dir / f"{ev_id}.json",
+        {
+            "event_id": ev_id,
+            "kind": "AI_REVOKE",
+            "episode_id": episode.p5_episode_id,
+            "decided_at_ms": fin_ms,
+            "recorded_at_ms": fin_ms,
+            "observed_at_ms": fin_ms,
+            "body": body,
+        },
+    )
+    return {"status": auth_status, "review_id": review_id, "verdict": "REVOKE"}
+
+
+def _episode_from_public_status(status_path: Path) -> contracts.EpisodeState | None:
+    """Reconstruct read-only EpisodeState from Coordinator `public_status.json` (`0o644`)."""
+    doc = json.loads(status_path.read_bytes().decode("utf-8"))
+    active = doc.get("active_episode") if isinstance(doc, Mapping) else None
+    if not isinstance(active, Mapping):
+        return None
+    D = contracts.D
+    m1 = active.get("m1_status") if isinstance(active.get("m1_status"), Mapping) else {}
+    tp = active.get("tp") if isinstance(active.get("tp"), Mapping) else {}
+    return contracts.EpisodeState(
+        episode_id=str(active["episode_id"]),
+        env=str(active.get("env") or ""),
+        subaccount_id=str(doc.get("subaccount_id") or ""),
+        dossier_id=str(active["dossier_id"]),
+        hand_id=str(active["hand_id"]),
+        p5_episode_id=str(active.get("p5_episode_id") or ""),
+        side=str(active["side"]),
+        short_instrument=str(active["short_instrument"]),
+        long_instrument=str(active["long_instrument"]),
+        short_strike_usd=D(str(active["short_strike_usd"])),
+        long_strike_usd=D(str(active["long_strike_usd"])),
+        expiry_ms=int(active["expiry_ms"]),
+        contract_hash="",
+        phase=contracts.LifecyclePhase(str(active["phase"])),
+        created_at_ms=int(active["created_at_ms"]),
+        decided_at_ms=int(active.get("decided_at_ms") or 0),
+        link_recorded_at_ms=int(active.get("link_recorded_at_ms") or 0),
+        auth_epoch=int(active.get("auth_epoch") or 0),
+        target_qty_btc=D(str(active.get("target_qty_btc") or "0.1")),
+        entry_started_at_ms=active.get("entry_started_at_ms"),
+        entry_halted=bool(active.get("entry_halted", False)),
+        entry_halt_reason=active.get("entry_halt_reason"),
+        entry_closed=bool(active.get("entry_closed", False)),
+        entry_closed_at_ms=active.get("entry_closed_at_ms"),
+        entry_closure_reason=active.get("entry_closure_reason"),
+        matched_qty_btc=D(str(active.get("matched_qty_btc") or "0")),
+        matched_net_credit_btc=D(str(active.get("matched_net_credit_btc") or "0")),
+        unmatched_prot_qty_btc=D(str(active.get("unmatched_prot_qty_btc") or "0")),
+        unmatched_prot_cost_btc=D(str(active.get("unmatched_prot_cost_btc") or "0")),
+        tp_budget_total_btc=D(str(tp.get("budget_total_btc") or "0")),
+        tp_cap_init_btc=D(str(tp.get("cap_init_btc") or "0")),
+        exit_latched=bool(active.get("exit_latched", False)),
+        exit_latch_reason=active.get("exit_latch_reason"),
+        exit_started_at_ms=active.get("exit_started_at_ms"),
+        short_liability_cleared=bool(active.get("short_liability_cleared", False)),
+        inventory_cleared=bool(active.get("inventory_cleared", False)),
+        cashflow_settled=bool(active.get("cashflow_settled", False)),
+        terminal_outcome=active.get("terminal_outcome"),
+        m1_invalidation=m1.get("invalidation"),
+        m1_check_interval_ms=m1.get("check_interval_ms"),
+        m1_entry_at_ms=m1.get("entry_at_ms"),
+        m1_entry_index_usd=D(str(m1["entry_index_usd"])) if m1.get("entry_index_usd") is not None else None,
+        m1_last_checked_at_ms=m1.get("last_checked_at_ms"),
+        m1_triggered_at_ms=m1.get("triggered_at_ms"),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="xxproject V2.2 isolated P5 hold reviewer")
+    parser.add_argument("--exec-status", default=None)
+    parser.add_argument("--exec-db", default=None)
+    parser.add_argument("--dossier-root", required=True)
+    parser.add_argument("--cooldown-file", default=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE"))
+    parser.add_argument("--deribit-base-url", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.exec_status or not args.exec_db:
+        status_path = Path(args.exec_status or "/var/lib/xxproject/execution/public_status.json")
+        if not status_path.is_file():
+            print(json.dumps({"status": "NO_EXEC_STATUS", "exec_status": str(status_path)}, ensure_ascii=False))
+            return 0
+        ep = _episode_from_public_status(status_path)
+    else:
+        exec_db = Path(args.exec_db)
+        if not exec_db.is_file():
+            print(json.dumps({"status": "NO_EXEC_DB", "exec_db": str(exec_db)}, ensure_ascii=False))
+            return 0
+        try:
+            from .astra_exec_store_v1 import ExecutionStore
+        except ImportError:
+            from astra_exec_store_v1 import ExecutionStore
+        store = ExecutionStore(exec_db, read_only=True)
+        try:
+            ep = store.get_active_episode()
+        finally:
+            store.close()
+
+    try:
+        from .astra_deribit_public_v1 import DeribitPublicClient, MAINNET_BASE_URL
+    except ImportError:
+        from astra_deribit_public_v1 import DeribitPublicClient, MAINNET_BASE_URL
+
+    if ep is None or ep.cashflow_settled or ep.exit_latched:
+        print(json.dumps({"status": "IDLE"}, ensure_ascii=False))
+        return 0
+
+    hand_dir = Path(args.dossier_root) / "dossiers" / ep.dossier_id / "hands" / ep.hand_id
+    if not (hand_dir / "decision.json").is_file():
+        print(json.dumps({"status": "HAND_NOT_FOUND", "hand_id": ep.hand_id}, ensure_ascii=False))
+        return 0
+
+    if args.dry_run:
+        print(json.dumps({"status": "DRY_RUN", "episode_id": ep.episode_id, "hand_id": ep.hand_id}, ensure_ascii=False))
+        return 0
+
+    llm_config = transport.load_llm_config_from_env()
+    if not llm_config.get("endpoint"):
+        print(json.dumps({"status": "LLM_UNCONFIGURED", "episode_id": ep.episode_id}, ensure_ascii=False))
+        return 1
+
+    client = DeribitPublicClient(
+        base_url=args.deribit_base_url or MAINNET_BASE_URL,
+        cooldown_path=args.cooldown_file,
+    )
+    spot_usd = client.get_index_price("btc_usd")
+    index_points = client.get_index_chart_data("btc_usd", "1d")
+    res = review_active_episode(
+        episode=ep,
+        hand_dir=hand_dir,
+        index_points=index_points,
+        llm_config=llm_config,
+        spot_usd=spot_usd,
+    )
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

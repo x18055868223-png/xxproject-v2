@@ -1,0 +1,15 @@
+{
+  "schema": "player_schedule@2",
+  "version": "2.2.0",
+  "candidate_round": "r16",
+  "mechanical_contract_version": "p2_strict@1",
+  "effective_at_ms": 1796486400000,
+  "effective_at_utc": "2026-12-05T16:00:00Z",
+  "expiry_offset_ms": 57600000,
+  "deal_grace_ms": 1800000,
+  "reply_grace_ms": 1800000,
+  "prewarm_window_ms": 600000,
+  "debounce_ms": 720000,
+  "cooldown_ms": 1800000,
+  "verdict_interface": "financial-instruction@2"
+}

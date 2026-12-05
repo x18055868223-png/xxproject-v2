@@ -1,5 +1,12 @@
 # PRODUCTION_BASELINE — `xx-eu` Host Layout, Inheritance & Cutover Procedure
 
+## V2.2.0 Upgrade, Rollback & Permission Boundary (No Live Cutover Performed)
+
+- **Production Status**: `xx-eu` live production was **not modified or cut over** during the V2.2.0 governance release. Cutover still requires an explicit operator command during the quiet window (`08:05 UTC – 15:50 UTC`).
+- **Dual Baseline Migration (`v2.1.0-e708d98` & `v2.1.1-ec70314`)**: `ExecutionStore` applies idempotent `ALTER TABLE episodes` migration adding the 6 `m1_*` columns (`m1_invalidation`, `m1_check_interval_ms`, `m1_entry_at_ms`, `m1_entry_index_usd`, `m1_last_checked_at_ms`, `m1_triggered_at_ms`) while preserving all active/settled episodes, `capital_auth`, `/etc/signal-audit/*.env` secrets, and legacy `tracking/link.json` V2.1 dossiers.
+- **V2.2 Unit Lifecycle & Clean Rollback**: V2.2 installs `astra-deal-runner.{service,timer}`, `astra-hold-reviewer.{service,timer}`, and `astra-dossier-maintenance.{service,timer}` alongside existing services. On `deploy_release.py rollback` back to `v2.1.0-e708d98` or `v2.1.1-ec70314`, `deploy_release.py` stops, disables, and removes `V22_ONLY_UNITS` cleanly; V2.2 modules (`astra_decision_seal_v1`, `astra_deal_runner_v1`, `astra_hold_reviewer_v1`, `astra_dossier_maintenance_v1`) sit in `OPTIONAL_EXEC_IMPORT_MODULES` so rollback import smoke checks pass cleanly and baseline `ExecutionStore` opens the migrated SQLite DB without error.
+- **Strict UID Isolation Preserved**: `astra-hold-reviewer.service` (`User=bitnami`) reads `/var/lib/xxproject/execution/public_status.json` (`0o644`) and never accesses `exec_store.sqlite` (`0o600`, `astra-exec:astra-exec`). Coordinator never writes inside Workbench stores.
+
 ## Observed production on 2026-12-05
 
 At 01:43 UTC `current` resolved to `xxproject-server-8afb0986aa38-4c1ec33a0b2c` and `previous` to `xxproject-server-2fd7cadedca2-cb8feb14de91`. Deal and prewarm used Plan 7. The read-only execution guard reported LIVE, 0.1 BTC authorization, zero open positions, open orders and active or unknown commands, and no unsettled episode. The independent map release was `553505d9b821e072808f`. This is a dated observation. Any later cutover requires a fresh operational preflight and a safe window. V2.1 experiments run outside production.

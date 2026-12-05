@@ -96,7 +96,7 @@ else:
     )
 
 _VERIFIED_REVOKE_ACTIONS = {"REVOKE_ALIGNED", "REVOKE_DISCRETIONARY"}
-_VALID_LINK_STATES = {"SHADOW_LOCK_CREATED", "ALREADY_LINKED"}
+_VALID_LINK_STATES = {"SHADOW_LOCK_CREATED", "ALREADY_LINKED", "DIRECT_SEALED"}
 _TERMINAL_VENUE_ORDER_STATES = {"filled", "cancelled", "rejected"}
 
 
@@ -112,7 +112,7 @@ def _matches_frozen_condition(episode, contract, digest):
 
 
 def mechanical_condition_active(episode, contract, now_ms):
-    if episode.entry_halt_reason == "M1_MECHANICAL":
+    if episode.entry_halt_reason == "M1_MECHANICAL" or episode.m1_triggered_at_ms is not None:
         return True
     return contract is not None and any(
         episode.created_at_ms <= recorded <= now_ms
@@ -223,6 +223,7 @@ def check_new_exposure_permission(
     slice_qty_btc: Decimal = ZERO,
     clock_skew_high: bool = False,
     has_external_pos: bool = False,
+    live_spot_usd: Decimal | None = None,
 ) -> ExposurePermission:
     """Single authoritative gate deciding whether the current hand may open or add exposure (ADMIT / EP / ES)."""
     if purpose not in {"ADMIT", "EP", "ES"}:
@@ -306,14 +307,20 @@ def check_new_exposure_permission(
     if purpose in {"ADMIT", "EP"} and p5_contract is not None:
         if p5_contract.decided_at_ms <= 0:
             freshness_denied_reason = "DECISION_TIMESTAMP_OUT_OF_WINDOW"
-        elif p5_contract.link_recorded_at_ms <= 0:
+        elif not p5_contract.direct_sealed and p5_contract.link_recorded_at_ms <= 0:
             freshness_denied_reason = "LINK_TIMESTAMP_OUT_OF_WINDOW"
         else:
             dec_age = now_ms - p5_contract.decided_at_ms
-            link_age = now_ms - p5_contract.link_recorded_at_ms
             orig_dec_ok = -5_000 <= dec_age <= config.max_decision_age_ms
-            orig_link_ok = -5_000 <= link_age <= config.max_decision_age_ms
-            anchor_ms = min(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
+            if p5_contract.direct_sealed:
+                orig_link_ok = True
+                anchor_ms = p5_contract.decided_at_ms
+                reval_min_ms = p5_contract.decided_at_ms
+            else:
+                link_age = now_ms - p5_contract.link_recorded_at_ms
+                orig_link_ok = -5_000 <= link_age <= config.max_decision_age_ms
+                anchor_ms = min(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
+                reval_min_ms = max(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
             entry_deadline_ms = anchor_ms + config.max_decision_age_ms
             if not (orig_dec_ok and orig_link_ok):
                 expected_chash = compute_contract_hash(
@@ -331,7 +338,7 @@ def check_new_exposure_permission(
                 reval_valid_identity = bool(
                     reval_ts is not None
                     and reval_ts > 0
-                    and reval_ts >= max(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
+                    and reval_ts >= reval_min_ms
                     and p5_contract.entry_revalidated_hand_id == p5_contract.hand_id
                     and p5_contract.entry_revalidated_contract_hash == expected_chash
                     and (
@@ -379,6 +386,20 @@ def check_new_exposure_permission(
             return ExposurePermission(False, "SHADOW_TERMINAL_HAND_EXCLUDED", halt_entry=(episode is not None))
         if freshness_denied_reason is not None:
             return ExposurePermission(False, freshness_denied_reason, halt_entry=(episode is not None))
+        if (
+            live_spot_usd is not None
+            and p5_contract.require_outside_at_t0
+            and (purpose == "ADMIT" or (purpose == "EP" and episode is not None and episode.entry_spot_usd is None))
+        ):
+            if live_spot_usd <= ZERO:
+                return ExposurePermission(False, "SPOT_INDEX_UNAVAILABLE", halt_entry=False)
+            strict_outside = (
+                live_spot_usd > p5_contract.short_strike_usd
+                if p5_contract.side == "put"
+                else live_spot_usd < p5_contract.short_strike_usd
+            )
+            if not strict_outside:
+                return ExposurePermission(False, "SPOT_NOT_STRICTLY_OUTSIDE_SHORT", halt_entry=False)
 
     if purpose == "ADMIT":
         if p5_contract is None:
@@ -1202,11 +1223,27 @@ def evaluate_step(
         elif cand_ep_ms > last_ep_fill_at_ms:
             last_ep_fill_at_ms = cand_ep_ms
 
+    m1_entry_at_ms = episode.m1_entry_at_ms
+    m1_entry_index_usd = episode.m1_entry_index_usd
+    if (
+        episode.m1_invalidation in {"new_entry", "entry_not_returned"}
+        and m1_entry_at_ms is None
+        and es_filled > ZERO
+    ):
+        filled_es_cmd_ms = max(
+            [c.updated_at_ms or c.created_at_ms for c in es_cmds if c.filled_amount > ZERO] + [0]
+        )
+        m1_entry_at_ms = filled_es_cmd_ms if filled_es_cmd_ms > 0 else now_ms
+        m1_entry_index_usd = facts.spot_usd if facts.spot_usd > ZERO else episode.entry_spot_usd
+
     # 4. P5 Alerts, Irreversible Exit Latch & Entry Halt triggers (Spec 2.2.2)
     if require_p5_facts and (p5_contract is None or not p5_contract.facts_readable):
         alerts.append("P5_FACTS_UNREADABLE")
-    if p5_contract is not None and p5_contract.hold_review_llm_unavailable:
-        alerts.append("HOLD_REVIEW_LLM_UNAVAILABLE")
+    if p5_contract is not None:
+        if p5_contract.hold_review_llm_unavailable:
+            alerts.append("HOLD_REVIEW_LLM_UNAVAILABLE")
+        else:
+            alerts = [a for a in alerts if a != "HOLD_REVIEW_LLM_UNAVAILABLE"]
 
     revoke_kind, revoke_reason = classify_p5_revoke_for_episode(
         p5_contract,
@@ -1330,6 +1367,7 @@ def evaluate_step(
             slice_qty_btc=probe_slice,
             clock_skew_high=clock_skew_high,
             has_external_pos=has_external_pos,
+            live_spot_usd=facts.spot_usd if probe_purpose == "EP" and episode.entry_spot_usd is None else None,
         )
         if not entry_perm.allowed and entry_perm.halt_entry:
             entry_halted = True
@@ -1971,6 +2009,10 @@ def evaluate_step(
         cashflow_settled=cashflow_settled,
         terminal_outcome=terminal_outcome,
         alerts=_dedup_alerts(alerts),
+        m1_entry_at_ms=m1_entry_at_ms,
+        m1_entry_index_usd=m1_entry_index_usd,
+        m1_last_checked_at_ms=episode.m1_last_checked_at_ms,
+        m1_triggered_at_ms=episode.m1_triggered_at_ms,
     )
 
     return StepResult(
