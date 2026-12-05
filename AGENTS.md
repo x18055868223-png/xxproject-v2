@@ -7,7 +7,7 @@ Future changes must preserve these five V2.2.0 structural invariants enforced by
 2. **M1 Remains In-Process & Non-Blocking**: Mechanical checks execute inside Coordinator on bounded-timeout non-blocking index fetches; never depend on slow HTTP/LLM or P5 timers inside M1 exit logic.
 3. **Typed Tool-Call Instructions Only**: Initial deal (`financial-instruction@2` `deliver_verdict`) and P5 hold review (`hold-instruction@1` `deliver_hold_verdict`) share `astra_llm_transport_v1.py` (300s idle timeout, keepalive, SNTP `<=5s`); never add free-text prose parsers or new runtime contracts/arbiters.
 4. **Foreground / Background Cooldown Isolation**: All Deribit background callers (`signal_producer`, `research_archive`, `expiry_gamma`, `gex`) must use `lane="background"`; formal deal/hold/quote callers use `lane="foreground"`.
-5. **Cognitive Freedom Boundary**: FHS priors, Bayesian updates, EV models, and prompt changes live exclusively under `tools/cognitive/` and `deploy/cognitive/` implementing `CognitivePlugin` without editing transport, sealing, or execution modules.
+5. **Cognitive Freedom & Market Qualification Boundary**: FHS priors, Bayesian updates, EV models, and prompt changes live exclusively under `tools/cognitive/` and `deploy/cognitive/` implementing `CognitivePlugin` without editing transport, sealing, or execution modules; authoritative Plan `p0_strict@1` (L4 RV24) and verified `MARKET_SINGLE_SIDE_ONLY` proofs stay encapsulated in `tools/astra_market_snapshot_v1.py`.
 
 ## Financial authority for the V2.1 candidate
 

@@ -8,7 +8,8 @@ V2.2.0 standardizes both initial entry verdicts (`deliver_verdict` under `financ
 - `max_qty_btc = 0.1 BTC`, `max_active_episodes = 1`, `tp_profit_capture_ratio = 0.85`, `EP`-before-`ES`, `min_net_credit_per_btc = 0.0008 BTC`, `max_zero_rec_ep_unit_btc = 0.0060 BTC`;
 - Strict outside-short entry guard (`SPOT_NOT_STRICTLY_OUTSIDE_SHORT`) enforced at both `ADMIT` and `EP`;
 - In-process M1 retains exact `(m1_entry_at_ms // 60_000 + 1) * 60_000` UTC phase, `5m` interval + `5s` publish buffer, exact-touch non-trigger, and non-blocking failure isolation;
-- P5 `AI_REVOKE` requires both `POST_ES_POSITION` + `CONFIRMED_TOUCHED` (`touch_witness` at/after ES fill) and valid `C`-clause invalidation (`UNKNOWN` stays conservative, never cancels TP);
+- Formal scheduled deal issuance (`astra-deal-runner`) inherits authoritative Plan `daily_r16@8` (`p0_strict@1` including L4 `realized_vol` alignment) and verified `MARKET_SINGLE_SIDE_ONLY` absence proofs (missing/errored data is never treated as market-confirmed absence);
+- P5 `AI_REVOKE` requires BOTH `POST_ES_POSITION` + `CONFIRMED_TOUCHED` (`touch_witness` at/after ES fill) AND independent C-clause invalidation evidence beyond raw spot/touch (`UNKNOWN` or missing C-clause evidence stays conservative, never cancels TP), with pre-POST `public_status.json` freshness/identity/exit re-validation;
 - Independent `NAKED_SHORT_BREACH` guard, `SO_PEERCRED` control auth, `DCOD` startup confirmation, 2-stage expiry settlement, and `neutral_regulation_demo_fmz.py` `read_only_demo=True` remain intact.
 
 ## Initial financial instruction in candidate Plan 8

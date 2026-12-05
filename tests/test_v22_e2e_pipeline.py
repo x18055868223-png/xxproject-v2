@@ -888,6 +888,7 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
             row["available_at_ms"] = sched_now - 4_000
         case_obj["refs"]["L2.quote"] = {"layer": "L2", "index": 0}
         case_obj["refs"]["L3.expiry_walls"] = {"layer": "L3", "index": 0}
+        case_obj["refs"]["L4.expiry_vol"] = {"layer": "L4", "index": 0}
         case_obj["layers"]["L2"] = [{
             "ref": "L2.quote",
             "quality": "ok",
@@ -914,6 +915,25 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
                 "pin_source": "deribit_public/get_book_summary_by_currency",
                 "pin_method": "astra_expiry_gamma_v1@1.0.0:profile.expected_move_max_unsigned_gamma",
                 "pin_status": "ok",
+            },
+        }]
+        case_obj["layers"]["L4"] = [{
+            "ref": "L4.expiry_vol",
+            "quality": "ok",
+            "asof_ms": sched_now - 5_000,
+            "available_at_ms": sched_now - 4_000,
+            "values": {
+                "realized_vol": {
+                    "status": "ok",
+                    "symbol": "BTC-PERPETUAL",
+                    "bar": "1h close-to-close",
+                    "rv_24h_pct": 52.0,
+                    "rv_7d_pct": 48.0,
+                    "last_bar_end_ms": sched_now - 600_000,
+                    "rv_computed_at_ms": sched_now - 10_000,
+                    "rv_available_at_ms": sched_now - 8_000,
+                    "cached_fallback": False,
+                },
             },
         }]
         case_obj["build"]["content_sha256"] = evidence_qual.canonical_case_content_sha256(case_obj)

@@ -371,7 +371,7 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
         ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-hold-reviewer.service"
     ).read_text(encoding="utf-8")
     assert "astra_deal_runner_v1.py" in deal_runner_text
-    assert "--schedule /opt/xxproject/current/deploy/player_dossier/schedule.json" in deal_runner_text
+    assert "--plan /opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json" in deal_runner_text
     assert "--exec-status /var/lib/xxproject/execution/public_status.json" in hold_rev_text
 
     # Seed offline health/data files and valid live_public_read_only snapshot

@@ -352,6 +352,8 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
         )
         if "astra_deal_runner_v1.py" not in deal_body:
             raise ValueError("V22_DEAL_RUNNER_UNIT_INVALID")
+        if active_plan_basename not in deal_body:
+            raise ValueError(f"SYSTEMD_PLAYER_PLAN_MISMATCH: astra-deal-runner.service missing {active_plan_basename}")
         hold_body = content["deploy/xxproject_server/systemd_units_unified/astra-hold-reviewer.service"].decode(
             "utf-8", errors="replace"
         )

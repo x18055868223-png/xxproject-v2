@@ -162,6 +162,43 @@ def _reduce_and_seal_saved_reply(
     }
 
 
+def _is_hand_freeze_complete(hand_dir: Path) -> bool:
+    """Single authoritative freeze-commit boundary: expected.json committed last & hashes match."""
+    exp = _read_optional(hand_dir / "expected.json")
+    if not isinstance(exp, dict) or exp.get("hand_id") != hand_dir.name:
+        return False
+    exp_ms = exp.get("expiry_ms")
+    if type(exp_ms) is not int or exp_ms <= 0:
+        return False
+    ev_dir = hand_dir / "evidence"
+    input_path = ev_dir / "input.md"
+    source_path = ev_dir / "source.json"
+    id_doc = _read_optional(ev_dir / "identity.json")
+    if not (input_path.is_file() and source_path.is_file() and isinstance(id_doc, dict)):
+        return False
+    in_sha = id_doc.get("input_sha256")
+    src_sha = id_doc.get("source_sha256")
+    if not (isinstance(in_sha, str) and in_sha and isinstance(src_sha, str) and src_sha):
+        return False
+    try:
+        input_bytes = input_path.read_bytes()
+        source_bytes = source_path.read_bytes()
+        src_obj = json.loads(source_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(src_obj, dict):
+        return False
+    if not (seal.sha_matches(input_bytes, in_sha) and seal.sha_matches(source_bytes, src_sha)):
+        return False
+    exp_in_sha = exp.get("evidence_input_sha256")
+    if exp_in_sha is not None and exp_in_sha != in_sha:
+        return False
+    exp_src_sha = exp.get("evidence_source_sha256")
+    if exp_src_sha is not None and exp_src_sha != src_sha:
+        return False
+    return True
+
+
 def _frozen_evidence_dir_write(
     dossier_root: Path,
     *,
@@ -172,40 +209,52 @@ def _frozen_evidence_dir_write(
     plugin: Any,
     now_ms: int,
     slot_ms: int | None = None,
+    plan_doc: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Write `expected.json` + `evidence/` deterministically if not yet frozen (caller holds hand lock)."""
+    """Write evidence contents then commit `expected.json` LAST so partial crashes never leave unrecoverable hands."""
     hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
+    if _is_hand_freeze_complete(hand_dir):
+        return hand_dir
     ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
-    if not (hand_dir / "evidence" / "identity.json").is_file():
-        ev_dir = hand_dir / "evidence"
-        ev_dir.mkdir(parents=True, exist_ok=True)
-        rendered = str(plugin.render_evidence(source, ctx))
-        input_bytes = rendered.encode("utf-8")
-        source_bytes = seal.encode(dict(source))
-        identity_doc = {
-            "input_sha256": seal.sha(input_bytes),
-            "source_sha256": seal.sha(source_bytes),
-            "hand_frozen_at_ms": now_ms,
-            "cognitive_plugin": getattr(plugin, "name", "custom"),
-            "cognitive_version": getattr(plugin, "version", "v2.2"),
-        }
-        expected_doc: dict[str, Any] = {
-            "dossier_id": dossier_id,
-            "hand_id": hand_id,
-            "expiry_ms": int(expiry_ms),
-            "verdict_seal": seal.VERDICT_SEAL,
-            "plan": {
-                "plan_id": f"cog:{getattr(plugin, 'name', 'custom')}",
-                "verdict_interface": instruction.INTERFACE,
-            },
-        }
-        if slot_ms is not None:
-            expected_doc["sample"] = "SCHEDULED"
-            expected_doc["scheduled_at_ms"] = int(slot_ms)
-        _atomic_write_bytes(ev_dir / "input.md", input_bytes)
-        _atomic_write_bytes(ev_dir / "source.json", source_bytes)
-        _atomic_write_bytes(ev_dir / "identity.json", seal.encode(identity_doc))
-        _atomic_write_bytes(hand_dir / "expected.json", seal.encode(expected_doc))
+    ev_dir = hand_dir / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    rendered = str(plugin.render_evidence(source, ctx))
+    input_bytes = rendered.encode("utf-8")
+    source_bytes = seal.encode(dict(source))
+    in_sha = seal.sha(input_bytes)
+    src_sha = seal.sha(source_bytes)
+    identity_doc = {
+        "input_sha256": in_sha,
+        "source_sha256": src_sha,
+        "hand_frozen_at_ms": now_ms,
+        "cognitive_plugin": getattr(plugin, "name", "custom"),
+        "cognitive_version": getattr(plugin, "version", "v2.2"),
+    }
+    plan_block: dict[str, Any] = {
+        "plan_id": str((plan_doc or {}).get("plan_id") or f"cog:{getattr(plugin, 'name', 'custom')}"),
+        "verdict_interface": str((plan_doc or {}).get("verdict_interface") or instruction.INTERFACE),
+    }
+    if isinstance(plan_doc, Mapping):
+        for k in ("candidate_round", "deal_grace_ms", "reply_grace_ms", "mechanical_contract_version"):
+            if plan_doc.get(k) is not None:
+                plan_block[k] = plan_doc[k]
+    expected_doc: dict[str, Any] = {
+        "dossier_id": dossier_id,
+        "hand_id": hand_id,
+        "expiry_ms": int(expiry_ms),
+        "verdict_seal": seal.VERDICT_SEAL,
+        "evidence_input_sha256": in_sha,
+        "evidence_source_sha256": src_sha,
+        "plan": plan_block,
+    }
+    if slot_ms is not None:
+        expected_doc["sample"] = "SCHEDULED"
+        expected_doc["scheduled_at_ms"] = int(slot_ms)
+    # Content-before-commit order: expected.json lands LAST as the atomic visibility boundary.
+    _atomic_write_bytes(ev_dir / "input.md", input_bytes)
+    _atomic_write_bytes(ev_dir / "source.json", source_bytes)
+    _atomic_write_bytes(ev_dir / "identity.json", seal.encode(identity_doc))
+    _atomic_write_bytes(hand_dir / "expected.json", seal.encode(expected_doc))
     return hand_dir
 
 
@@ -242,8 +291,9 @@ def _collect_scheduled_market_cases(
     archive_root: Path | None,
     workbench_url: str | None,
     workbench_token: str = "",
+    plan_doc: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Gather & qualify foreground put/call market cases from local archive or read-only Workbench HTTP GET."""
+    """Gather & qualify foreground put/call (or proven single-side) cases under authoritative Plan rules."""
     cases_by_side: dict[str, dict[str, Any]] = {}
     slot_dt = dt.datetime.fromtimestamp(slot_ms / 1000.0, tz=dt.timezone.utc)
     if archive_root is not None:
@@ -256,7 +306,19 @@ def _collect_scheduled_market_cases(
                         with gzip.open(matches[0], "rt", encoding="utf-8") as fh:
                             loaded = json.loads(fh.read())
                         if isinstance(loaded, dict):
-                            cases_by_side[side] = loaded
+                            # Keep only cases that pass single-side strict qualification for this slot/expiry
+                            # so stale or wrong-expiry archive files never shadow fresh read-only Workbench cases.
+                            probe = market_snap.qualify_foreground_deal_pair(
+                                {side: loaded},
+                                absent_sides={("call" if side == "put" else "put"): {"status": "probe", "reason": "probe"}},
+                                target_expiry_ms=expiry_ms,
+                                slot_ms=slot_ms,
+                                now_ms=now_ms,
+                                allow_single_side=True,
+                                plan=plan_doc,
+                            )
+                            if probe.get("ready"):
+                                cases_by_side[side] = loaded
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
 
@@ -282,6 +344,16 @@ def _collect_scheduled_market_cases(
                         )
                         if isinstance(case_doc, dict):
                             cases_by_side[side] = case_doc
+                if len(cases_by_side) < 2:
+                    proven_abs = market_snap.extract_proven_absent_sides_from_view(
+                        view,
+                        target_expiry_ms=expiry_ms,
+                        slot_ms=slot_ms,
+                        now_ms=now_ms,
+                    )
+                    for abs_side, proof in proven_abs.items():
+                        if abs_side not in cases_by_side:
+                            absent_sides[abs_side] = proof
         except Exception:
             pass
 
@@ -293,7 +365,8 @@ def _collect_scheduled_market_cases(
         target_expiry_ms=expiry_ms,
         slot_ms=slot_ms,
         now_ms=now_ms,
-        allow_single_side=False,
+        allow_single_side=bool(absent_sides),
+        plan=plan_doc,
     )
     if not qual.get("ready"):
         return None
@@ -320,12 +393,16 @@ def _collect_scheduled_market_cases(
             "read_at_ms": (case.get("build") or {}).get("built_at_ms") or now_ms,
             "index_usd": l2_q.get("index_usd") or case.get("index_usd"),
         })
-    return {
+    out_doc: dict[str, Any] = {
         "cases": cases_list,
         "cards": cards_list,
         "received_at_ms": now_ms,
         "source": "deal_runner_foreground_market",
+        "readiness_status": qual["readiness_status"],
     }
+    if qual.get("absent_sides"):
+        out_doc["absent_sides"] = dict(qual["absent_sides"])
+    return out_doc
 
 
 def advance_hand(
@@ -386,6 +463,9 @@ def _advance_hand_locked(
             "action": verified["attempt"]["judgment"]["action"],
         }
 
+    if not _is_hand_freeze_complete(hand_dir):
+        return {"status": "INCOMPLETE_FROZEN_EVIDENCE", "hand_id": hand_dir.name}
+
     expected = _read_optional(hand_dir / "expected.json")
     meta = _read_optional(hand_dir / "evidence" / "identity.json")
     source = _read_optional(hand_dir / "evidence" / "source.json")
@@ -398,6 +478,10 @@ def _advance_hand_locked(
         return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "EXPIRY_OR_DTE_BELOW_30M"}
 
     frozen_at_ms = int(meta.get("hand_frozen_at_ms") or expected.get("frozen_at_ms") or now_ms)
+    plan_cfg = expected.get("plan") if isinstance(expected.get("plan"), Mapping) else {}
+    plan_reply_grace = plan_cfg.get("reply_grace_ms")
+    if type(plan_reply_grace) is int and plan_reply_grace > 0 and now_ms >= min(expiry_ms, frozen_at_ms + plan_reply_grace):
+        return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "REPLY_WINDOW_CLOSED"}
     if (now_ms - frozen_at_ms) > int(retry_budget_ms):
         return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "DEAL_RETRY_BUDGET_EXPIRED"}
 
@@ -572,6 +656,7 @@ def freeze_and_advance_hand(
     check_ntp: bool = False,
     retry_budget_ms: int = DEFAULT_DEAL_RETRY_BUDGET_MS,
     slot_ms: int | None = None,
+    plan_doc: Mapping[str, Any] | None = None,
     lock_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
     """Freeze evidence via any CognitivePlugin and advance directly to sealed decision.json under one lock."""
@@ -593,6 +678,7 @@ def freeze_and_advance_hand(
                 plugin=plugin,
                 now_ms=now_ms,
                 slot_ms=slot_ms,
+                plan_doc=plan_doc,
             )
     except BlockingIOError:
         return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
@@ -619,7 +705,7 @@ def _find_pending_hands(root: Path) -> list[Path]:
             continue
         if (hand_dir / "decision.json").is_file():
             continue
-        if (hand_dir / "expected.json").is_file() and (hand_dir / "evidence" / "identity.json").is_file():
+        if _is_hand_freeze_complete(hand_dir):
             pending.append(hand_dir)
     return pending
 
@@ -630,6 +716,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive", default=os.environ.get("ASTRA_RESEARCH_ARCHIVE_ROOT", "/var/lib/xxproject/research_archive"))
     parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--cognitive-spec", default=None)
+    parser.add_argument("--plan", default=None)
     parser.add_argument("--schedule", default=None)
     parser.add_argument("--hand-dir", default=None)
     parser.add_argument("--check-ntp", action="store_true")
@@ -654,9 +741,10 @@ def main(argv: list[str] | None = None) -> int:
     include_notes = include_notes or bool(getattr(plugin, "include_cognitive_notes", False))
 
     root_path = Path(args.root)
-    schedule_doc = _read_optional(Path(args.schedule)) if args.schedule else None
+    plan_arg = args.plan or args.schedule
+    plan_doc = _read_optional(Path(plan_arg)) if plan_arg else None
     now_ms = int(time.time() * 1000)
-    due_slots = _due_scheduled_slots(schedule_doc, now_ms) if not args.hand_dir else []
+    due_slots = _due_scheduled_slots(plan_doc, now_ms) if not args.hand_dir else []
     targets = [Path(args.hand_dir)] if args.hand_dir else _find_pending_hands(root_path)
     scheduled_new: list[tuple[int, int, str, str, Path]] = []
     for slot_ms, expiry_ms in due_slots:
@@ -664,13 +752,14 @@ def main(argv: list[str] | None = None) -> int:
         did = f"Deribit_BTC_{exp_dt:%Y%m%dT%H%M%SZ}"
         hid = seal.identity("hand", "Deribit", "BTC", expiry_ms, "SCHEDULED", slot_ms)
         hdir = root_path / "dossiers" / did / "hands" / hid
-        if not (hdir / "decision.json").is_file() and not (hdir / "evidence" / "identity.json").is_file():
+        if not (hdir / "decision.json").is_file() and not _is_hand_freeze_complete(hdir):
             scheduled_new.append((slot_ms, expiry_ms, did, hid, hdir))
     if args.dry_run:
         print(json.dumps({
             "status": "DRY_RUN",
             "plugin": plugin.name,
-            "schedule_version": (schedule_doc or {}).get("version") if isinstance(schedule_doc, Mapping) else None,
+            "plan_id": (plan_doc or {}).get("plan_id") if isinstance(plan_doc, Mapping) else None,
+            "schedule_version": (plan_doc or {}).get("version") if isinstance(plan_doc, Mapping) else None,
             "pending_hands": [str(p) for p in targets],
             "due_scheduled_hands": [str(row[4]) for row in scheduled_new],
         }, ensure_ascii=False))
@@ -696,6 +785,7 @@ def main(argv: list[str] | None = None) -> int:
                 archive_root=archive_root,
                 workbench_url=args.workbench_url,
                 workbench_token=wb_token,
+                plan_doc=plan_doc,
             )
             if src_doc is None:
                 results.append({"status": "SCHEDULE_MARKET_NOT_READY", "hand_id": hid, "dossier_id": did})
@@ -712,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
                     check_ntp=bool(args.check_ntp),
                     retry_budget_ms=int(args.retry_budget_ms),
                     slot_ms=slot_ms,
+                    plan_doc=plan_doc,
                     lock_timeout_s=5.0,
                 )
             )

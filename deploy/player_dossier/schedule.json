@@ -1,7 +1,9 @@
 {
   "schema": "player_schedule@2",
-  "version": "2.2.0",
+  "plan_id": "daily_r16@8",
+  "version": "2.2.2",
   "candidate_round": "r16",
+  "input_profile": "p0_strict@1",
   "mechanical_contract_version": "p2_strict@1",
   "effective_at_ms": 1796486400000,
   "effective_at_utc": "2026-12-05T16:00:00Z",

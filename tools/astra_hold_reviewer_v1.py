@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.request import Request, urlopen
 
 try:
     from . import astra_decision_seal_v1 as seal
@@ -124,6 +125,39 @@ def evaluate_post_es_touch(
     }
 
 
+def _position_scope(episode: contracts.EpisodeState) -> str:
+    post_es = episode.matched_qty_btc > contracts.ZERO or episode.entry_closed
+    return "POST_ES_POSITION" if (post_es and episode.matched_qty_btc > contracts.ZERO) else "PRE_ES_ENTRY"
+
+
+def _fetch_incremental_market_context(workbench_url: str | None, *, token: str = "", timeout_s: float = 3.0) -> str:
+    """Read-only fail-soft summary of fresh market context (flow/gamma/vol) beyond raw spot/index touch."""
+    base = (workbench_url or "").strip().rstrip("/")
+    if not base or base.lower() in {"none", "off"}:
+        return ""
+    try:
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = Request(f"{base}/api/workbench?view=full", headers=headers, method="GET")
+        with urlopen(req, timeout=timeout_s) as resp:
+            view = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(view, Mapping):
+            return ""
+        m_ctx = view.get("market_context") if isinstance(view.get("market_context"), Mapping) else {}
+        m_facts = m_ctx.get("market_facts") if isinstance(m_ctx.get("market_facts"), Mapping) else {}
+        parts: list[str] = []
+        vp = m_facts.get("volume_price") if isinstance(m_facts.get("volume_price"), Mapping) else {}
+        if vp:
+            parts.append(f"volume_price={json.dumps(dict(vp), ensure_ascii=False, sort_keys=True)[:600]}")
+        eg = view.get("expiry_gamma") if isinstance(view.get("expiry_gamma"), Mapping) else {}
+        if eg and not eg.get("stale"):
+            parts.append(f"expiry_gamma={json.dumps({k: eg[k] for k in ('walls', 'atm_iv_pct', 'expected_move_usd') if k in eg}, ensure_ascii=False, sort_keys=True)[:300]}")
+        return "\n".join(parts)
+    except Exception:
+        return ""
+
+
 def review_active_episode(
     *,
     episode: contracts.EpisodeState,
@@ -133,6 +167,7 @@ def review_active_episode(
     spot_usd: Decimal,
     extra_evidence_summary: str = "",
     clock: Callable[[], int] | None = None,
+    recheck_episode: Callable[[], contracts.EpisodeState | None] | None = None,
 ) -> dict[str, Any]:
     """Run one typed P5 hold review for an active episode and write its P5 hand event."""
     now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
@@ -155,7 +190,6 @@ def review_active_episode(
     c_text = str(cond_plan.get("accepted_conditions") or "")
     cond_sha = str(sealed["condition_sha256"])
 
-    post_es = episode.matched_qty_btc > contracts.ZERO or episode.entry_closed
     es_fill_ms = episode.m1_entry_at_ms or episode.entry_closed_at_ms
     if spot_usd <= contracts.ZERO or not index_points:
         return _record_hold_review_failure(
@@ -166,8 +200,8 @@ def review_active_episode(
             exc=ValueError("empty_or_invalid_market_index_data"),
             now_ms=now_ms,
         )
-    if post_es and episode.matched_qty_btc > contracts.ZERO:
-        position_scope = "POST_ES_POSITION"
+    position_scope = _position_scope(episode)
+    if position_scope == "POST_ES_POSITION":
         touch_eval = evaluate_post_es_touch(
             side=episode.side,
             short_strike_usd=episode.short_strike_usd,
@@ -184,14 +218,75 @@ def review_active_episode(
                 now_ms=now_ms,
             )
     else:
-        position_scope = "PRE_ES_ENTRY"
         touch_eval = {"status": "PRE_ES_UNFILLED", "qualified": False}
+
+    # Pre-POST applicability & freshness guard: re-verify live status right before invoking the model.
+    if recheck_episode is not None:
+        recheck_now = int((clock or (lambda: time.time_ns() // 1_000_000))())
+        try:
+            latest_ep = recheck_episode()
+        except StaleExecStatusError as exc:
+            return _record_hold_review_failure(
+                hand_dir,
+                episode=episode,
+                review_id=review_id,
+                stage="stale_exec_status",
+                exc=exc,
+                now_ms=recheck_now,
+            )
+        except Exception as exc:
+            return _record_hold_review_failure(
+                hand_dir,
+                episode=episode,
+                review_id=review_id,
+                stage="pre_post_status_changed",
+                exc=exc,
+                now_ms=recheck_now,
+            )
+        if (
+            latest_ep is None
+            or latest_ep.cashflow_settled
+            or latest_ep.exit_latched
+            or latest_ep.episode_id != episode.episode_id
+            or latest_ep.hand_id != episode.hand_id
+            or latest_ep.dossier_id != episode.dossier_id
+            or _position_scope(latest_ep) != position_scope
+        ):
+            reason = (
+                "episode_cleared_or_settled"
+                if latest_ep is None or latest_ep.cashflow_settled
+                else (
+                    f"episode_exit_latched:{latest_ep.exit_latch_reason}"
+                    if latest_ep.exit_latched
+                    else (
+                        f"episode_switched:{latest_ep.episode_id}"
+                        if latest_ep.episode_id != episode.episode_id or latest_ep.hand_id != episode.hand_id
+                        else f"position_scope_changed:{_position_scope(latest_ep)}"
+                    )
+                )
+            )
+            return _record_hold_review_failure(
+                hand_dir,
+                episode=episode,
+                review_id=review_id,
+                stage="pre_post_status_changed",
+                exc=ValueError(reason),
+                now_ms=recheck_now,
+            )
+
+    clean_extra_ev = str(extra_evidence_summary or "").strip()
+    has_independent_c_evidence = bool(clean_extra_ev)
+    inc_facts_text = (
+        clean_extra_ev
+        if has_independent_c_evidence
+        else "UNAVAILABLE (only spot/index path observed; independent C-clause evidence unavailable — cannot authorize discretionary REVOKE solely from spot/touch)."
+    )
     prompt_body = (
         f"Episode: {episode.episode_id} ({episode.short_instrument} / {episode.long_instrument})\n"
         f"Side: {episode.side}, Short Strike: {episode.short_strike_usd}, Spot: {spot_usd}\n"
         f"Position Scope: {position_scope}, Touch Status: {touch_eval['status']}\n"
         f"Original C Clauses:\n{c_text}\n"
-        f"Incremental Facts:\n{extra_evidence_summary or 'No incremental invalidation reported.'}\n"
+        f"Incremental Facts:\n{inc_facts_text}\n"
     )
     input_sha = seal.sha(prompt_body.encode("utf-8"))
     endpoint = instruction.responses_endpoint(str(llm_config["endpoint"]))
@@ -275,7 +370,14 @@ def review_active_episode(
         "public_reply": detail["public_reply"],
         "key_facts": detail["key_facts"],
     }
-    if position_scope == "POST_ES_POSITION" and touch_eval.get("status") == "CONFIRMED_TOUCHED":
+    c_basis_text = str((detail.get("key_facts") or {}).get("c_basis") or "").strip()
+    if (
+        position_scope == "POST_ES_POSITION"
+        and touch_eval.get("status") == "CONFIRMED_TOUCHED"
+        and has_independent_c_evidence
+        and bool(detail.get("affected_conditions"))
+        and bool(c_basis_text)
+    ):
         body = {
             **common_body,
             "shadow_action": "REVOKE_DISCRETIONARY",
@@ -325,12 +427,18 @@ def review_active_episode(
         }
         auth_status = "AI_REVOKE_PRE_ES_HALT"
     else:
+        unver_reason = (
+            "missing_independent_c_clause_evidence"
+            if (position_scope == "POST_ES_POSITION" and touch_eval.get("status") == "CONFIRMED_TOUCHED" and not has_independent_c_evidence)
+            else "short_strike_touch_unconfirmed"
+        )
         body = {
             **common_body,
             "shadow_action": "REVOKE_UNVERIFIED_ATTRIBUTION",
             "protocol_status": "DISCRETIONARY_REVOKE_UNVERIFIED",
             "discretionary_revoke_attribution": "UNVERIFIED",
             "touch_status": touch_eval.get("status"),
+            "unverified_reason": unver_reason,
         }
         auth_status = "AI_REVOKE_UNVERIFIED"
 
@@ -435,17 +543,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dossier-root", required=True)
     parser.add_argument("--cooldown-file", default=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE"))
     parser.add_argument("--deribit-base-url", default=None)
+    parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
+    recheck_fn: Callable[[], contracts.EpisodeState | None]
     if args.exec_status or not args.exec_db:
         status_path = Path(args.exec_status or "/var/lib/xxproject/execution/public_status.json")
         if not status_path.is_file():
             print(json.dumps({"status": "NO_EXEC_STATUS", "exec_status": str(status_path)}, ensure_ascii=False))
             return 0
+        recheck_fn = lambda: _episode_from_public_status(status_path, max_age_ms=int(args.max_status_age_ms))
         try:
-            ep = _episode_from_public_status(status_path, max_age_ms=int(args.max_status_age_ms))
+            ep = recheck_fn()
         except (StaleExecStatusError, ValueError, json.JSONDecodeError, OSError) as exc:
             try:
                 raw_st = json.loads(status_path.read_bytes().decode("utf-8"))
@@ -502,11 +613,15 @@ def main(argv: list[str] | None = None) -> int:
             from .astra_exec_store_v1 import ExecutionStore
         except ImportError:
             from astra_exec_store_v1 import ExecutionStore
-        store = ExecutionStore(exec_db, read_only=True)
-        try:
-            ep = store.get_active_episode()
-        finally:
-            store.close()
+        def _read_db_active() -> contracts.EpisodeState | None:
+            st_ro = ExecutionStore(exec_db, read_only=True)
+            try:
+                return st_ro.get_active_episode()
+            finally:
+                st_ro.close()
+
+        recheck_fn = _read_db_active
+        ep = _read_db_active()
 
     try:
         from .astra_deribit_public_v1 import DeribitPublicClient, MAINNET_BASE_URL
@@ -553,12 +668,16 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(fail_res, ensure_ascii=False))
         return 0
 
+    wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
+    extra_ev = _fetch_incremental_market_context(args.workbench_url, token=wb_token, timeout_s=3.0)
     res = review_active_episode(
         episode=ep,
         hand_dir=hand_dir,
         index_points=index_points,
         llm_config=llm_config,
         spot_usd=spot_usd,
+        extra_evidence_summary=extra_ev,
+        recheck_episode=recheck_fn,
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0
