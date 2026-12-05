@@ -239,42 +239,6 @@ _COSMETIC_ARD_EVENT_KINDS = frozenset({
     "heartbeat",
     "refresh",
 })
-_RESELECTION_RE = re.compile(
-    r"(?:Accept\s*[/／]\s*(?:Put|Call)|(?:改选|切换为|重新选择|改为承接|switch\s+to|re-?select)\s*(?:Put|Call))",
-    re.IGNORECASE,
-)
-_RESELECTION_PROHIBITION_RE = re.compile(
-    r"(?:严禁|禁止|不得|不可|不能|切勿|不予|不要|无需|不必|不会|并未|并非|未|维持|保持|继续|不)[^，,;；。\n]{0,24}(?:Accept\s*[/／]\s*(?:Put|Call)|(?:改选|切换为|重新选择|改为承接|switch\s+to|re-?select)(?:\s*(?:Accept\s*[/／]\s*)?(?:Put|Call))?)",
-    re.IGNORECASE,
-)
-_UNTRIGGERED_CLAIM_RE = re.compile(
-    r"(?:条件未触发|规则未触发|边界规则未触发|并未触发|没有触发|not_triggered)",
-    re.IGNORECASE,
-)
-_UNTRIGGERED_NEGATION_RE = re.compile(
-    r"(?:并非|不是|不能|不得|绝非|不可|不可标为|不认为|并非指|此前|入场时|锁定前|原本|当时)[^，,;；。\n]{0,12}(?:条件未触发|规则未触发|边界规则未触发|并未触发|没有触发|not_triggered)",
-    re.IGNORECASE,
-)
-
-
-def _has_forbidden_reselection(public_text: str, public_reply: str) -> bool:
-    for text in (public_reply, public_text):
-        for seg in re.split(r"[\r\n。；;，,]+", text):
-            cleaned = _RESELECTION_PROHIBITION_RE.sub("", seg)
-            if _RESELECTION_RE.search(cleaned):
-                return True
-    return False
-
-
-def _has_untriggered_claim(public_text: str, public_reply: str) -> bool:
-    for text in (public_reply, public_text):
-        for seg in re.split(r"[\r\n。；;，,]+", text):
-            cleaned = _UNTRIGGERED_NEGATION_RE.sub("", seg)
-            if _UNTRIGGERED_CLAIM_RE.search(cleaned):
-                return True
-    return False
-
-
 def _num(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -902,6 +866,17 @@ def verify_financial_request(payload, *, verify_provider_body=True):
             raise ValueError("typed provider request digest mismatch")
 
 
+def reissue_financial_request(request, attempt_id, requested_at_ms):
+    """Keep the original model, Prompt and input across delivery recovery."""
+    verify_financial_request(request)
+    metadata = request["metadata"]
+    context = dict(metadata["initial_context"], attempt_id=attempt_id)
+    payload = dict(request, metadata=dict(metadata, initial_context=context), requested_at_ms=requested_at_ms)
+    payload["provider_body_sha256"] = instruction.digest(instruction.request_body(payload))
+    payload["body_sha256"] = _initial_body_sha256(payload)
+    return payload
+
+
 def build_hold_review_request_payload(
     input_md_text: str,
     *,
@@ -1062,6 +1037,7 @@ def decide_initial_hand(
     strict_contract: bool | None = None,
     strict_clock_5m: bool | None = None,
     receipt_only: bool = False,
+    receipt_clock: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Send the frozen initial request and return a receipt or a diagnostic interpretation."""
     eff_stream = _resolve_stream_flag(stream, transport=transport)
@@ -1088,10 +1064,13 @@ def decide_initial_hand(
         try:
             if transport is None:
                 result = instruction.post_response(req_payload, api_key, timeout_s,
-                    signal_llm_review._resolve_stream_idle_timeout(None, timeout_s), on_partial)
+                    signal_llm_review._resolve_stream_idle_timeout(None, timeout_s), on_partial,
+                    receipt_clock=receipt_clock)
             else:
                 result = _invoke_transport(transport, api_key, model, instruction.request_body(req_payload),
                                            timeout_s, req_payload["endpoint"])
+                if receipt_clock is not None:
+                    result = dict(result, received_at_ms=receipt_clock())
             if on_response is not None:
                 on_response(result)
         finally:
@@ -3450,6 +3429,7 @@ def complete_review_action(
     failure_kind: str | None = None,
     max_consecutive_failures: int = 3,
     post_touch_qualified: bool = False,
+    retry_delivery: bool = True,
 ) -> dict[str, Any]:
     """Record completion or failure of an inflight review call on scheduler state."""
     state = deepcopy(dict(scheduler_state))
@@ -3481,6 +3461,14 @@ def complete_review_action(
         seen_pending = {_trigger_sig_key(t) for t in pending if isinstance(t, Mapping)}
         for item in batch:
             sig_key = _trigger_sig_key(item)
+            if not retry_delivery:
+                dispatched.setdefault(sig_key, {
+                    "severity": int(item.get("severity") or 0),
+                    "depth_step": _int(item.get("depth_step")),
+                    "at_ms": now_ms,
+                    "evidence_at_ms": _int(item.get("evidence_at_ms")),
+                })
+                continue
             dispatched.pop(sig_key, None)
             if sig_key not in seen_pending:
                 pending.insert(0, item)
@@ -4409,7 +4397,7 @@ def build_hold_review_input(
         "- **承保角色认知**：你管理的是已有保护腿、风险受限的卖方垂直价差，是固定期限内的空间承保者，而非要求有利方向持续成立的趋势交易者；中性、轻微不利、原短窗有利因素消退，均可能属于正常承担和到期盈利路径。B/C/D 只是复核线索，触边本身、已接受风险的普通延续及 S 择优优势衰减均不自动证伪 C。",
         "- **唯一管理问题**：结合真实新增的实质证据，最初继续承担该固定责任的判断是否已经被实质推翻？",
         "### 更新判断要求",
-        "- 只能输出唯一明确结论：`HOLD`、`REVOKE` 或 `UNKNOWN`。诚实输出判断，不以程序是否允许真实执行作为推理结论。",
+        "- 正文可自由讨论备选动作与反证。`HOLD_REVIEW_JSON` 是唯一管理指令，`verdict` 取 `HOLD`、`REVOKE` 或 `UNKNOWN`。诚实输出判断，不以程序是否允许真实执行作为推理结论。",
         "- **严禁空洞套话**：禁止仅以“M1 未触发”或“D 仅作提醒”作为 `HOLD` 理由——若输出 `HOLD`，必须正面说明本次新增事实为何尚未实质推翻 `[C1..]`（或原承担依据仍合理）及后续观察事项。",
         live_revoke_req,
         "- 若存在实质数据冲突，或关键流向/盘口/路径采样不可核验而实质阻塞判断，应输出 `UNKNOWN` 并指明阻塞项。",
@@ -4642,6 +4630,111 @@ def evaluate_live_discretionary_revoke_gate(
     }
 
 
+_HOLD_REVIEW_OPEN = re.compile(r"<HOLD_REVIEW_JSON>", re.IGNORECASE)
+_HOLD_REVIEW_CLOSE = re.compile(r"</HOLD_REVIEW_JSON>", re.IGNORECASE)
+
+
+def _hold_review_instruction(raw_text: str, *, program_triggered: bool) -> tuple[str, dict[str, Any]]:
+    """Read the explicit P5 envelopes while leaving all surrounding analysis as evidence."""
+    if not isinstance(raw_text, str):
+        raise instruction.DeliveryError("NO_HOLD_INSTRUCTION", "missing complete HOLD_REVIEW_JSON")
+    decoder = json.JSONDecoder(object_pairs_hook=_reject_conflicting_json_keys)
+    end = 0
+    prose: list[str] = []
+    deliveries: list[dict[str, Any]] = []
+    while marker := _HOLD_REVIEW_OPEN.search(raw_text, end):
+        prose.append(raw_text[end:marker.start()])
+        content = raw_text[marker.end():].lstrip()
+        start = len(raw_text) - len(content)
+        try:
+            payload, json_end = decoder.raw_decode(raw_text, start)
+        except ValueError as exc:
+            code = "INVALID_HOLD_INSTRUCTION" if deliveries or _HOLD_REVIEW_CLOSE.search(raw_text, start) else "NO_HOLD_INSTRUCTION"
+            raise instruction.DeliveryError(code, "invalid or incomplete hold instruction") from exc
+        close = _HOLD_REVIEW_CLOSE.match(raw_text, len(raw_text) - len(raw_text[json_end:].lstrip()))
+        if close is None:
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "complete JSON lacks its hold instruction envelope")
+        end = close.end()
+        if not isinstance(payload, dict):
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "hold instruction must be an object")
+        deliveries.append(payload)
+    if not deliveries:
+        raise instruction.DeliveryError("NO_HOLD_INSTRUCTION", "missing complete HOLD_REVIEW_JSON")
+
+    authority = set()
+    for payload in deliveries:
+        verdict = str(payload.get("verdict") or "").strip().upper()
+        if verdict not in HOLD_VERDICTS:
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", f"invalid hold verdict: {verdict!r}")
+        affected = payload.get("affected_conditions")
+        valid_affected = isinstance(affected, list) and all(isinstance(x, str) and x.strip() for x in affected)
+        if verdict == "REVOKE" and not valid_affected:
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "affected_conditions must be a list of non-empty strings")
+        payload["verdict"] = verdict
+        payload["affected_conditions"] = sorted({x.strip() for x in affected}) if valid_affected else []
+        if verdict != "REVOKE":
+            authority.add(verdict)
+            continue
+        facts = payload.get("key_facts")
+        references = None
+        if not isinstance(facts, (list, dict)):
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "REVOKE requires key_facts")
+        if isinstance(facts, dict):
+            references = {}
+            for name in ("new_refs", "counter_refs"):
+                if name in facts:
+                    refs = facts[name]
+                    if not isinstance(refs, list) or not all(isinstance(ref, str) and ref.strip() for ref in refs):
+                        raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", f"{name} must be a list of non-empty references")
+                    refs = sorted({ref.strip() for ref in refs})
+                    facts[name] = refs
+                    references[name] = refs
+        try:
+            fingerprint = instruction.canonical([verdict, payload["affected_conditions"], references])
+            fingerprint.encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "invalid hold instruction references") from exc
+        authority.add(fingerprint)
+    if len(authority) != 1:
+        raise instruction.DeliveryError("CONFLICTING_HOLD_INSTRUCTIONS", "conflicting hold instructions")
+    if program_triggered and any(payload.get("program_triggered") is False for payload in deliveries):
+        raise instruction.DeliveryError("INVALID_HOLD_INSTRUCTION", "cannot_overturn_program_triggered")
+
+    prose.append(raw_text[end:])
+    public_text = "\n".join(part.strip() for part in prose if part.strip())
+    # The display payload is selected independently of delivery order. Its
+    # content has no authority over the action or the reference set above.
+    payload = min(deliveries, key=lambda item: json.dumps(item, ensure_ascii=True, sort_keys=True))
+    if payload["verdict"] != "REVOKE":
+        payload["affected_conditions"] = [
+            cid for cid in payload["affected_conditions"] if cid.encode("utf-8", errors="ignore").decode() == cid
+        ]
+    public_reply = payload.get("public_reply")
+    payload["public_reply"] = (public_reply.strip() if isinstance(public_reply, str) else "") or public_text or payload["verdict"]
+    payload["public_reply"] = payload["public_reply"].encode("utf-8", errors="replace").decode("utf-8")
+    if not isinstance(payload.get("key_facts"), (list, dict)):
+        payload["key_facts"] = []
+    # Free evidence text is retained in the receipt. An unencodable
+    # display value cannot make the financial decision unpublishable.
+    try:
+        instruction.canonical(payload["key_facts"]).encode("utf-8")
+    except (TypeError, ValueError):
+        payload["key_facts"] = {
+            key: payload["key_facts"][key] for key in ("new_refs", "counter_refs")
+            if payload["verdict"] == "REVOKE" and key in payload["key_facts"]
+        }
+    return public_text, payload
+
+
+def observed_hold_instruction(raw_text: str) -> bool:
+    """Whether the local response precludes asking the model the same question again."""
+    try:
+        _hold_review_instruction(raw_text, program_triggered=False)
+    except instruction.DeliveryError as exc:
+        return exc.code != "NO_HOLD_INSTRUCTION"
+    return True
+
+
 def parse_hold_review_response(
     raw_text: str,
     *,
@@ -4651,35 +4744,10 @@ def parse_hold_review_response(
     valid_condition_ids: Sequence[str] | None = None,
     live_auth_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Parse HOLD/REVOKE/UNKNOWN verdict + structured JSON, separating mechanical vs AI states."""
-    if not isinstance(raw_text, str) or not raw_text.strip():
-        raise ValueError("empty hold review response")
-
-    public_text, payload = _split_tagged_json(raw_text, "HOLD_REVIEW_JSON")
-    verdict = str(payload.get("verdict") or "").strip().upper()
-    if verdict not in HOLD_VERDICTS:
-        raise ValueError(f"invalid hold verdict: {verdict!r}")
-
-    headings: list[str] = []
-    for line in public_text.splitlines():
-        body = line.strip().lstrip("#* ").rstrip("* ").strip()
-        if m := re.match(r"^(HOLD|REVOKE|UNKNOWN)\s*[。.:：]?$", body, re.IGNORECASE):
-            headings.append(m.group(1).upper())
-    if headings and (len(set(headings)) != 1 or headings[0] != verdict):
-        raise ValueError("ambiguous or mismatched hold verdict heading")
-
-    affected = payload.get("affected_conditions")
-    if not isinstance(affected, list) or not all(isinstance(x, str) and x.strip() for x in affected):
-        raise ValueError("affected_conditions must be a list of non-empty strings")
-    cleaned_affected = [x.strip() for x in affected]
-
-    public_reply = payload.get("public_reply")
-    if not isinstance(public_reply, str) or not public_reply.strip():
-        raise ValueError("public_reply must be a non-empty string")
-    if _has_forbidden_reselection(public_text, public_reply):
-        raise ValueError("side_reselection_forbidden")
-    if "key_facts" not in payload or not isinstance(payload.get("key_facts"), (list, Mapping)):
-        raise ValueError("key_facts must be a list or mapping")
+    """Apply the one structured management instruction against the frozen position."""
+    public_text, payload = _hold_review_instruction(raw_text, program_triggered=program_triggered)
+    verdict = payload["verdict"]
+    cleaned_affected = payload["affected_conditions"]
 
     derived = build_entry_decision_basis(initial_decision={}, frozen_condition=frozen_condition)
     if valid_condition_ids is None:
@@ -4697,8 +4765,6 @@ def parse_hold_review_response(
     discretionary_revoke_attribution = "NOT_APPLICABLE"
     revoke_authorization: dict[str, Any] | None = None
     if program_triggered:
-        if payload.get("program_triggered") is False or _has_untriggered_claim(public_text, public_reply):
-            raise ValueError("cannot_overturn_program_triggered")
         notes.append("程序边界条件已触发（CONDITION_TRIGGERED 不可逆转，不可标为未触发）。")
         if verdict == "HOLD":
             protocol_status = "CONFLICT_WITH_FROZEN_INVALIDATION"
@@ -4775,7 +4841,7 @@ def parse_hold_review_response(
         "discretionary_mapped_condition_ids": discretionary_mapped_ids,
         "discretionary_revoke_attribution": discretionary_revoke_attribution,
         "condition_id_mapping_status": mapping_status,
-        "public_reply": public_reply.strip(),
+        "public_reply": payload["public_reply"],
         "key_facts": deepcopy(payload["key_facts"]),
         "public_text": public_text,
         "program_triggered": bool(program_triggered),

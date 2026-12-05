@@ -1,5 +1,16 @@
 # VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
 
+## V2.1.1 business continuation
+
+The December 5 audit reproductions start at the V2.1.0 release commit. The isolation checks exercise the formal deal, receipt recovery and sync entrypoints, the Workbench HTTP handoff, and the simulated Coordinator.
+
+- A qualified current case pair reaches the frozen hand even when the old archive has two valid case files for the same side. The quote lock preserves the verified native books and collection clocks without consulting review display or rebuilding a research cache. A bounded store reserve covers a scheduled financial handoff and its observations when regular observation capacity is full.
+- A fresh quote can resume the same sealed Accept through deal and sync within the original admission clock, including the 100-second outage and timer phase from the audit. A late shadow lock produces no venue orders.
+- An archived typed reply uses its bound local arrival timestamp. Recovery can proceed after the reply cutoff when the original admission time remains valid. Unfinished model delivery can be retried with the frozen request only when local evidence shows no finalized instruction. Conflicting delivery or missing terminal confirmation after a finalized instruction leaves the original evidence intact.
+- P5 reduces explicit management instructions independently of discussion and block order. Equivalent duplicate authorizations produce a single simulated RX/LX. Conflicts and insufficient evidence cannot cancel TP or authorize an exit.
+
+These checks use recorded fixtures and local model/venue simulations. They report no new production deployment or real order activity.
+
 ## V2.1.0 feasibility decision, 2026-12-04
 
 On December 4 the original route was withheld pending an evaluation of provider-side guarantees. Production uses V2.0.5 commit `8afb0986aa383d8ed41aabb27f87848cdce64d7b`. Ten isolated HTTPS requests exercised the actual high-reasoning `deepseek-v4-pro` and streamed raw responses. The full-schema Responses request on the December 1 board delivered a valid Accept/Call in 180.37 s. An invalid schema received HTTP 400. A 32-token bound ended with `response.incomplete` and `max_output_tokens`. These observations establish support for schema submission and for explicit transport finality.

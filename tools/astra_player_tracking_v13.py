@@ -183,7 +183,8 @@ def accepted(hand):
     deadline = dossier.Dossiers.reply_deadline(expected, meta)
     if (not dossier.model_identity(model)
             or any(type(t) is not int for t in (frozen, requested, decided, recorded, deadline))
-            or not frozen <= requested <= decided <= recorded < deadline
+            or not frozen <= requested <= decided <= recorded
+            or dossier.reply_arrival_ms(attempt, recorded) >= deadline
             or not isinstance(attempt['channel'], str) or not attempt['channel'].strip()
             or meta['input_sha256'] != attempt['input_sha256']):
         raise Blocked('missing_or_invalid_reply_provenance')
@@ -1196,6 +1197,7 @@ def save_link(d, hand, proof, request, result):
 
 _RETRYABLE_LOCK_ERRORS = {
     'tracking_quote_stale_or_unsynced', 'tracking_snapshot_rotated',
+    'tracking_quote_evidence_missing',
     'exact_current_contract_not_found', 'original_contract_not_found',
     'quote_held_not_current', 'lock_snapshot_not_retained',
     'DERIBIT_HTTP_429', 'deribit_rate_limited', 'candidate_temporarily_unavailable',
@@ -1256,59 +1258,80 @@ def _link_with_fresh_quote(d, hand, service, plan=None, *, wait_lock_s=3.0, retr
                 return link(d, hand, service, plan, _proof_cache=proof_cache)
         if pending and d.clock() >= pending['deadline_ms']:
             return link(d, hand, service, plan, _proof_cache=proof_cache)
-        ref_err = None
-        if not (optional(root / 'link.json') or _link_blocked(root)):
+        body = dict(dossier_id=hand.parent.parent.name, hand_id=hand.name)
+        for attempt in range(2 if retry_immediately else 1):
+            ref_err = None
             try:
-                ref = service('refresh_quote', dict(dossier_id=hand.parent.parent.name, hand_id=hand.name))
+                ref = service('refresh_quote', body)
                 if isinstance(ref, dict) and ref.get('state') == 'QUOTE_UNAVAILABLE':
-                    ref_err = ref.get('error') or ref.get('detail') or 'quote_unavailable'
-                    if ref_err == 'tracking_quote_stale_or_unsynced' and ref.get('detail'):
-                        ref_err = ref.get('detail')
+                    ref_err = ref.get('detail') or ref.get('error') or 'quote_unavailable'
             except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
-                ref_err = exc.code if isinstance(exc, Blocked) else type(exc).__name__
-        res = link(d, hand, service, plan, _failure_hint=ref_err, _proof_cache=proof_cache)
-        if (retry_immediately and res.get('state') == 'LINK_UNVERIFIED'
-                and ref_err not in {'shadow_handoff_expired', 'contract_expired'}
-                and res.get('reason') not in {'DERIBIT_HTTP_429', 'deribit_rate_limited', 'original_contract_not_found'}
-                and not (optional(root / 'link.json') or _link_blocked(root))):
+                ref_err = _service_failure_reason(exc)
+            result = link(d, hand, service, plan, _failure_hint=ref_err, _proof_cache=proof_cache)
+            if (attempt or not retry_immediately or result.get('state') != 'LINK_UNVERIFIED'
+                    or ref_err in {'shadow_handoff_expired', 'contract_expired'}
+                    or result.get('reason') in {'DERIBIT_HTTP_429', 'deribit_rate_limited', 'original_contract_not_found'}):
+                return result
             time.sleep(0.5)
-            ref_err2 = None
-            try:
-                ref2 = service('refresh_quote', dict(dossier_id=hand.parent.parent.name, hand_id=hand.name))
-                if isinstance(ref2, dict) and ref2.get('state') == 'QUOTE_UNAVAILABLE':
-                    ref_err2 = ref2.get('error') or ref2.get('detail') or 'quote_unavailable'
-                    if ref_err2 == 'tracking_quote_stale_or_unsynced' and ref2.get('detail'):
-                        ref_err2 = ref2.get('detail')
-            except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
-                ref_err2 = exc.code if isinstance(exc, Blocked) else type(exc).__name__
-            res = link(d, hand, service, plan, _failure_hint=ref_err2, _proof_cache=proof_cache)
-        return res
 
 
-def _link_deal_accept(d, hand, service, plan, service_deadline_mono):
-    result = _link_with_fresh_quote(d, hand, service, plan)
-    if result.get('reason') != 'tracking_quote_stale_or_unsynced':
-        return result
+def _service_failure_reason(exc):
+    if isinstance(exc, Blocked):
+        return exc.code
+    if isinstance(exc, HTTPError) and exc.code == 429:
+        return 'DERIBIT_HTTP_429'
+    return type(exc).__name__
+
+
+def _link_deal_accept(d, hand, service, plan=None, service_deadline_mono=None, *, wait_lock_s=3.0):
     expected = load(hand / 'expected.json')
     if ((expected.get('plan') or {}).get('verdict_interface') != review.instruction.INTERFACE
             or expected.get('sample') != 'SCHEDULED'):
-        return result
+        return _link_with_fresh_quote(d, hand, service, plan, wait_lock_s=wait_lock_s)
     decision = load(hand / 'decision.json')
-    live_until = min(expected['expiry_ms'], decision['decided_at_ms'] + exec_contracts.ExecConfig().max_decision_age_ms)
-    # Retry the public quote for the same sealed Accept, while a live admission
-    # is still possible. Between scheduled timer invocations there may be no
-    # other attempt before the live window closes.
-    for delay_s in (15, 30):
-        if live_until - d.clock() <= (delay_s + 5) * 1000:
+    live_until = min(
+        _lock_deadline_ms(expected, decision, decision['decided_at_ms'], expected['expiry_ms']),
+        decision['decided_at_ms'] + exec_contracts.ExecConfig().max_decision_age_ms,
+    )
+    if d.clock() >= live_until:
+        # Existing late shadow/reconciliation behavior. The Coordinator still checks the original live window.
+        return _link_with_fresh_quote(d, hand, service, plan, wait_lock_s=wait_lock_s, retry_immediately=False)
+
+    mono_until = time.monotonic() + (live_until - d.clock()) / 1000.0
+    if service_deadline_mono is not None:
+        mono_until = min(mono_until, service_deadline_mono)
+
+    def remaining_s():
+        return min((live_until - d.clock()) / 1000.0, mono_until - time.monotonic())
+
+    def timed_service(action, body):
+        seconds = remaining_s()
+        if seconds <= 0:
+            raise TimeoutError('entry continuation window closed')
+        return _call_with_supported_kwargs(service, action, body,
+                                           timeout_s=min(DEFAULT_SERVICE_HTTP_TIMEOUT_S, seconds))
+
+    result = dict(state='LINK_UNVERIFIED', reason='entry_continuation_budget_exhausted')
+    # No model dispatch here. The same sealed hand may wait for public quotes
+    # until its original admission window or the enclosing service budget ends.
+    delay_s = 0.5
+    while remaining_s() > 0:
+        result = _link_with_fresh_quote(d, hand, timed_service, plan,
+                                        wait_lock_s=min(wait_lock_s, max(0.0, remaining_s())),
+                                        retry_immediately=False)
+        reason = result.get('reason')
+        if result.get('state') != 'LINK_UNVERIFIED' or reason not in _RETRYABLE_LOCK_ERRORS | {'native_commit_unconfirmed'}:
             break
-        if service_deadline_mono is not None and service_deadline_mono - time.monotonic() < delay_s + 2 * DEFAULT_SERVICE_HTTP_TIMEOUT_S:
+        if reason in {'DERIBIT_HTTP_429', 'deribit_rate_limited'}:
+            delay_s = max(delay_s, 15.0)
+            if remaining_s() <= delay_s:
+                break
+        remaining = remaining_s()
+        if remaining <= 0:
             break
-        time.sleep(delay_s)
-        if d.clock() >= live_until:
-            break
-        result = _link_with_fresh_quote(d, hand, service, plan, retry_immediately=False)
-        if result.get('reason') != 'tracking_quote_stale_or_unsynced':
-            break
+        # Leave a last chance in the remaining window, even when the next normal poll would fall after it.
+        time.sleep(min(delay_s, max(0.5, remaining - 1.0)))
+        delay_s = 10.0
     return result
 
 
@@ -1399,7 +1422,7 @@ def link(d, hand, service, plan=None, *, _failure_hint=None, _proof_cache=None):
             return blocked
         reason = _resolve_lock_failure_reason(exc.code, _failure_hint)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        reason = type(exc).__name__
+        reason = _service_failure_reason(exc)
     else:
         if result['state'] in {'SHADOW_LOCK_CREATED', 'ALREADY_LINKED'}:
             try:
@@ -3337,6 +3360,19 @@ def _hold_review_context(
     )
 
 
+def _observed_hold_instruction(receipt):
+    if not isinstance(receipt, dict):
+        return False
+    choices = receipt.get('choices')
+    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = first.get('message') if isinstance(first.get('message'), dict) else {}
+    return review.observed_hold_instruction(receipt.get('text') or message.get('content'))
+
+
+def _can_retry_hold_delivery(state, receipt):
+    return not state.get('consecutive_failures') and not _observed_hold_instruction(receipt)
+
+
 def _build_hold_review_artifacts(
     *, frozen, ctx, batch, cats, review_reason, ard_comparison, t0_metrics,
     rev_id, raw_reply, actual_model, effort, usage_dict, http_status, req_ms, fin_ms, packet_hash,
@@ -3788,13 +3824,25 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             for req_file in sorted((episode / 'review_calls').glob('rev_*/request.json')):
                 call_dir = req_file.parent
                 orphan_rev_id = call_dir.name
-                if (episode / 'reviews' / orphan_rev_id / 'decision.json').is_file() or (call_dir / 'parse_failed.json').is_file():
-                    continue
-                reply_doc = optional(call_dir / 'reply.json')
-                if not isinstance(reply_doc, dict):
+                if (episode / 'reviews' / orphan_rev_id / 'decision.json').is_file():
                     continue
                 req_doc = optional(req_file) or {}
                 req_ts = req_doc.get('requested_at_ms')
+                reply_doc = optional(call_dir / 'reply.json')
+                if not isinstance(reply_doc, dict):
+                    if (isinstance(req_ts, int) and req_ts >= started
+                            and at - started >= stale_inflight_ms and (call_dir / 'dispatch.json').is_file()):
+                        partial = optional(call_dir / 'partial_reply.json')
+                        prior_state = _call_with_supported_kwargs(
+                            review.complete_review_action, prior_state,
+                            now_ms=at, success=False, cooldown_ms=cooldown_ms,
+                            expected_inflight_started_at_ms=started,
+                            failure_kind='HOLD_DELIVERY_INTERRUPTED',
+                            retry_delivery=_can_retry_hold_delivery(prior_state, partial),
+                        )
+                        dossier.write(state_path, dossier.encode(prior_state), replace=True)
+                        break
+                    continue
                 dec_ts = reply_doc.get('decided_at_ms')
                 matched_orphan = (
                     req_ts >= started if isinstance(req_ts, int)
@@ -3886,9 +3934,10 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         fin_ms=orphan_fin_ms, packet_hash=orphan_packet_hash,
                         live_auth_context=orphan_auth_ctx, touch_status=orphan_touch_status,
                     )
-                except Exception as parse_exc:
+                except review.instruction.DeliveryError as parse_exc:
                     dossier.write(call_dir / 'parse_failed.json', dossier.encode(dict(
                         review_id=orphan_rev_id, error=type(parse_exc).__name__,
+                        delivery_code=parse_exc.code,
                         detail=str(parse_exc)[:180], recorded_at_ms=at,
                     )), replace=True)
                     prior_state = _call_with_supported_kwargs(
@@ -3900,6 +3949,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         retry_backoff_ms=review.RETRY_BACKOFF_MS,
                         expected_inflight_started_at_ms=started,
                         failure_kind='PARSE_FAILED',
+                        retry_delivery=_can_retry_hold_delivery(prior_state, reply_doc),
                     )
                     err_id = dossier.identity('rev_fail', at, orphan_cats, type(parse_exc).__name__)
                     if not (episode / 'events' / f'{dossier.key(err_id)}.json').exists():
@@ -3907,6 +3957,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                             episode, err_id, 'HOLD_REVIEW_FAILED',
                             dict(review_id=orphan_rev_id, error=type(parse_exc).__name__,
                                  detail=str(parse_exc)[:180], trigger_categories=orphan_cats,
+                                 delivery_code=parse_exc.code,
                                  triggers=orphan_batch_triggers, model=orphan_model,
                                  reasoning_effort=orphan_effort, status='PARSE_FAILED',
                                  usage=orphan_usage, input_sha256=orphan_packet_hash),
@@ -4329,7 +4380,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             review.call_chat_llm,
             hold_req_payload['messages'], api_key=cfg['api_key'] or 'test-key', model=cfg['model'],
             endpoint=cfg.get('endpoint'), timeout_s=eff_hold_timeout_s,
-            retries=0,  # Hold review must never replay an ambiguous POST.
+            retries=0,  # Decide any delivery recovery using the archived local state.
             reasoning_effort=cfg.get('reasoning_effort'),
             stream=hold_stream,
             budget=cfg.get('budget'),
@@ -4341,11 +4392,12 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
         )
         if llm_res.get('endpoint'):
             hold_req_payload['endpoint'] = llm_res['endpoint']
-        raw_reply = llm_res['text']
+        receipt = optional(call / 'reply.json') or llm_res
+        raw_reply = receipt['text']
         actual_model = llm_res.get('model') or cfg['model']
         effort = llm_res.get('reasoning_effort') or cfg.get('reasoning_effort')
         usage_dict = _normalize_usage(llm_res.get('usage'))
-        fin_ms = d.clock()
+        fin_ms = receipt.get('decided_at_ms') or d.clock()
         (
             parsed, raw_bytes, shadow_action, verified_shadow_revoke,
             rev_decision, attempt_rec, review_snapshot,
@@ -4425,6 +4477,8 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 except (OSError, ValueError):
                     pass
             saved = optional(call / 'reply.json')
+            if saved is not None and not isinstance(exc, review.instruction.DeliveryError) and _observed_hold_instruction(saved):
+                return dict(triggers=triggers, action='RECOVERY_PENDING', review_id=rev_id, error=type(exc).__name__)
             err_partial = getattr(exc, 'partial_response', None)
             if not isinstance(err_partial, dict):
                 err_partial = getattr(getattr(exc, 'reason', None), 'partial_response', None)
@@ -4437,6 +4491,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 try:
                     dossier.write(call / 'parse_failed.json', dossier.encode(dict(
                         review_id=rev_id, error=type(exc).__name__,
+                        delivery_code=getattr(exc, 'code', None),
                         detail=str(exc)[:180], recorded_at_ms=fin_ms,
                     )), replace=True)
                 except (OSError, ValueError):
@@ -4450,6 +4505,8 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                     fresh_state, now_ms=fin_ms, success=False, cooldown_ms=cooldown_ms,
                     retry_backoff_ms=backoff_ms, expected_inflight_started_at_ms=dispatch_started_ms,
                     failure_kind=fail_kind,
+                    retry_delivery=(fail_kind == 'DAILY_BUDGET_EXHAUSTED'
+                                    or _can_retry_hold_delivery(fresh_state, saved if saved is not None else partial)),
                 )
                 dossier.write(state_path, dossier.encode(done_state), replace=True)
             err_id = dossier.identity('rev_fail', fin_ms, cats, type(exc).__name__)
@@ -4458,6 +4515,8 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 triggers=batch_triggers, model=cfg['model'], reasoning_effort=cfg.get('reasoning_effort'),
                 status=status, usage=usage, input_sha256=packet_hash,
             )
+            if isinstance(exc, review.instruction.DeliveryError):
+                err_body['delivery_code'] = exc.code
             if saved is None and partial is not None:
                 p_meta = _extract_partial_meta(partial)
                 if 'partial_bytes' in p_meta:
@@ -5930,8 +5989,13 @@ def auto_deal(d, plan, archive_root, service, *, llm_config=None, clock=dossier.
         return _auto_deal(d, plan, archive_root, service, llm_config=llm_config)
 
 
-def _remember_reply(folder, d, reply):
-    dossier.write(folder / 'reply.json', dossier.encode({**reply, 'decided_at_ms': d.clock()}), replace=True)
+def _remember_reply(folder, d, reply, *, received_at_ms=None):
+    path = folder / 'reply.json'
+    previous = optional(path)
+    received = received_at_ms if received_at_ms is not None else d.clock()
+    if previous is not None:
+        received = previous['decided_at_ms']
+    dossier.write(path, dossier.encode({**reply, 'decided_at_ms': received}))
 
 
 def _remember_partial(folder, d, partial):
@@ -5939,8 +6003,11 @@ def _remember_partial(folder, d, partial):
         return
     try:
         dossier.write(folder / 'partial_reply.json', dossier.encode({**partial, 'partial': True, 'updated_at_ms': d.clock()}), replace=True)
-    except (OSError, ValueError, TypeError):
-        pass
+    except (OSError, ValueError, TypeError) as exc:
+        if partial.get('completed_financial_item') is True:
+            raise review.instruction.DeliveryError(
+                'DELIVERY_EVIDENCE_UNAVAILABLE', 'could not persist observed financial instruction evidence',
+            ) from exc
 
 
 def _extract_partial_meta(partial):
@@ -6155,7 +6222,8 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
         delivery = 'DELIVERY_UNKNOWN'
     raw = (saved.get('text', '').encode('utf-8') if structured and isinstance(saved, dict)
            else (result or {}).get('raw_bytes'))
-    detail = f'{type(error).__name__}: {str(error)[:180]}' if error else 'provider delivery unknown; no reply archived; automatic resend disabled' if result is None else None
+    detail = (f'{type(error).__name__}: {str(error)[:180]}' if error else
+              'provider delivery unknown; no reply archived' if saved is None and result is None else None)
     cv_report = (result or {}).get('contract_validation') or (error.contract_validation if is_contract_err else None)
     err_code = 'CONTRACT_VALIDATION_FAILED' if is_contract_err else None
     if isinstance(error, review.instruction.DeliveryError):
@@ -6234,6 +6302,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
         else time.monotonic() + cfg_service_budget_s
     )
     cand_round = plan.get('candidate_round', 'r2')
+    use_current_cases = plan.get('verdict_interface') == review.instruction.INTERFACE
     for slot in reversed(dossier.schedule(plan, now)):
         expiry = slot + plan['expiry_offset_ms']
         hand = None
@@ -6276,7 +6345,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                         )
                         with _short_writer(d):
                             _call_with_supported_kwargs(d.deal, hand, source, input_profile=input_profile)
-                    except (LookupError, ValueError) as collect_exc:
+                    except (LookupError, OSError, ValueError) as collect_exc:
                         if isinstance(collect_exc, dossier.player.HandNotDealt) or (hand / 'evidence').exists():
                             raise
                         dealt_cases = None
@@ -6351,7 +6420,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                                     else:
                                         verified_pair = [dict(dealt_cases[s]) for s in cand_sides]
                                         backfill_fn = getattr(dossier.archive, 'backfill_slot_cases', None)
-                                        if callable(backfill_fn):
+                                        if callable(backfill_fn) and not use_current_cases:
                                             try:
                                                 bf_res = _call_with_supported_kwargs(
                                                     backfill_fn,
@@ -6429,6 +6498,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                             provenance_override='targeted workbench verified native case + Deribit public read',
                             input_profile=input_profile,
                             absent_sides=dealt_absent_sides,
+                            prefer_current=use_current_cases,
                         )
                         with _short_writer(d):
                             _call_with_supported_kwargs(d.deal, hand, source, input_profile=input_profile)
@@ -6450,10 +6520,12 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                 prompt_version=prompt_version, input_profile=input_profile,
                 service_deadline_mono=service_deadline_mono,
             )
+            typed = plan.get('verdict_interface') == review.instruction.INTERFACE
             if (
                 isinstance(deal_res, dict)
-                and deal_res.get('status') in {'PARSE_FAILED', 'REQUEST_FAILED'}
-                and d.clock() >= slot + plan['deal_grace_ms']
+                and (deal_res.get('status') in {'PARSE_FAILED', 'REQUEST_FAILED'}
+                     or (typed and deal_res.get('status') == 'TIMEOUT'))
+                and (typed or d.clock() >= slot + plan['deal_grace_ms'])
                 and (hand / 'evidence' / 'identity.json').is_file()
             ):
                 meta_post = d.verify_evidence(hand)
@@ -6473,8 +6545,8 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                 )
                 rem_svc_post = service_deadline_mono - time.monotonic()
                 rem_reply_s = ((deadline_post - now_post) / 1000.0) if deadline_post is not None else 600.0
-                next_heavy_post = _next_initial_is_heavy(eff_cfg, existing_post)
-                min_inline_svc_s = (
+                next_heavy_post = not typed and _next_initial_is_heavy(eff_cfg, existing_post)
+                min_inline_svc_s = 0.0 if typed else (
                     min(320.0, max(90.0, rem_reply_s + 5.0))
                     if next_heavy_post
                     else 90.0
@@ -6482,8 +6554,9 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                 if (
                     r_post['can_retry']
                     and r_post['ra_ms'] <= 15_000
-                    and rem_svc_post >= min_inline_svc_s
-                    and (deadline_post is None or (deadline_post - now_post) >= 90_000)
+                    and rem_svc_post > min_inline_svc_s + r_post['ra_ms'] / 1000
+                    and _initial_reply_window_open(now_post + r_post['ra_ms'], deadline_post, typed,
+                                                   legacy_min_ms=90_000)
                 ):
                     if r_post['ra_ms'] > 0 and eff_cfg.get('transport') is None:
                         time.sleep(r_post['ra_ms'] / 1000.0)
@@ -6495,7 +6568,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
                         )
                 elif (
                     r_post['can_retry']
-                    and (deadline_post is None or (deadline_post - now_post) >= 90_000)
+                    and _initial_reply_window_open(now_post, deadline_post, typed, legacy_min_ms=90_000)
                 ):
                     with _short_writer(d):
                         d.note(
@@ -6579,6 +6652,10 @@ def _standby_model_target(cfg):
     )
 
 
+def _initial_reply_window_open(now_ms, deadline_ms, typed, *, legacy_min_ms=45_000):
+    return deadline_ms is None or deadline_ms - now_ms >= (1 if typed else legacy_min_ms)
+
+
 def _initial_retry_decision(
     hand,
     existing_auto,
@@ -6603,7 +6680,9 @@ def _initial_retry_decision(
             and (hand / 'api_calls' / dossier.key(last_auto['attempt_id']) / 'partial_reply.json').is_file()
         )
     )
-    window_has_45s = (deadline_ms is None or (deadline_ms - now_ms) >= 45_000)
+    verdict_interface = (load(hand / 'expected.json').get('plan') or {}).get('verdict_interface')
+    typed = verdict_interface == review.instruction.INTERFACE
+    reply_window_open = _initial_reply_window_open(now_ms, deadline_ms, typed)
     retry_precond = bool(
         not recover_only
         and last_auto is not None
@@ -6611,7 +6690,7 @@ def _initial_retry_decision(
         and not any(attempt.get('status') == 'VALID' for attempt in existing_auto)
         and not (hand / 'decision.json').exists()
         and not (hand / 'tracking' / 'link.json').exists()
-        and window_has_45s
+        and reply_window_open
     )
     is_contract_fail = bool(
         isinstance(last_auto, dict)
@@ -6626,8 +6705,8 @@ def _initial_retry_decision(
         and last_auto.get('status') == 'PARSE_FAILED'
         and last_cfg.get('delivery_state') == 'RECEIVED'
         and not is_contract_fail
-        and ((last_auto.get('error_code') == 'OUTPUT_TRUNCATED' and last_cfg.get('finish_reason') == 'length')
-             or not (load(hand / 'expected.json').get('plan') or {}).get('verdict_interface'))
+        and (last_auto.get('error_code') == 'OUTPUT_TRUNCATED' and last_cfg.get('finish_reason') == 'length'
+             or not verdict_interface)
     )
     raw_ra = last_cfg.get('retry_after_s')
     ra_ms = (
@@ -6646,6 +6725,10 @@ def _initial_retry_decision(
         and not has_partial
         and cooldown_ready
     )
+    if typed:
+        empty_delivery = retry_precond and all(_empty_typed_delivery(hand, attempt) for attempt in existing_auto)
+        retry_parse_failed = bool(empty_delivery and cooldown_ready and not retry_provider_overload)
+        retry_provider_overload = bool(empty_delivery and retry_provider_overload)
     return dict(
         can_retry=bool(retry_parse_failed or retry_provider_overload),
         retry_parse_failed=retry_parse_failed,
@@ -6653,7 +6736,35 @@ def _initial_retry_decision(
         ra_ms=ra_ms,
         last_rec_ms=last_rec_ms,
         has_partial=has_partial,
-        window_has_45s=window_has_45s,
+        reply_window_open=reply_window_open,
+    )
+
+
+def _empty_typed_delivery(hand, attempt):
+    """Check the locally recorded instruction inventory before recovering delivery."""
+    attempt_id = dossier.key(attempt['attempt_id'])
+    call = hand / 'api_calls' / attempt_id
+    if not (call / 'request.json').is_file():
+        return False
+    partial = optional(call / 'partial_reply.json')
+    if partial is not None and partial.get('completed_financial_item') is not False:
+        return False  # Unknown old partial records and finalized items both need protection.
+    cfg = attempt.get('configuration') or {}
+    if cfg.get('delivery_state') == 'RECEIVED':
+        if attempt.get('error_code') not in {'OUTPUT_TRUNCATED', 'PROVIDER_INCOMPLETE',
+                                             'PROVIDER_FAILED', 'MISSING_FINANCIAL_INSTRUCTION'}:
+            return False
+        try:
+            receipt = load(call / 'reply.json')
+            response = review.instruction.decode(receipt['text'])['response']
+            return not review.instruction.has_completed_financial_item(response)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+    return (
+        attempt.get('status') in {'TIMEOUT', 'REQUEST_FAILED'}
+        and (cfg.get('delivery_state') == 'DELIVERY_UNKNOWN'
+             or (cfg.get('delivery_state') in {'PROVIDER_REJECTED', 'PROVIDER_UNAVAILABLE'}
+                 and cfg.get('http_status') in {429, 503, 529}))
     )
 
 
@@ -6695,7 +6806,7 @@ def _initial_dispatch_eligibility(
         not recover_only
         and not existing_auto
         and not has_sent_call
-        and r_dec['window_has_45s']
+        and r_dec['reply_window_open']
     )
     return {
         **r_dec,
@@ -6731,6 +6842,10 @@ def _deal_hand(
         )
     )
     exp = load(hand / 'expected.json')
+    plan_cfg = exp.get('plan') or {}
+    verdict_interface = plan_cfg.get('verdict_interface')
+    typed = verdict_interface == review.instruction.INTERFACE
+    min_service_s = 0.0 if typed else 45.0
     link_todo = None
     llm_input = None
     retry_parse_failed = False
@@ -6797,7 +6912,7 @@ def _deal_hand(
             retry_parse_failed = elig['retry_parse_failed']
             retry_provider_overload = elig['retry_provider_overload']
             can_retry_initial = elig['can_retry']
-            window_has_45s = elig['window_has_45s']
+            reply_window_open = elig['reply_window_open']
             budget_exhausted_today = any(
                 n.get('state') == 'DAILY_BUDGET_EXHAUSTED'
                 and ((n.get('recorded_at_ms') or 0) + 8 * 3_600_000) // dossier.DAY == bjt_today
@@ -6812,12 +6927,12 @@ def _deal_hand(
                 result = dict(hand_id=hand.name, status='DAILY_BUDGET_EXHAUSTED')
             elif recover_only:
                 return dict(hand_id=hand.name, status='NOT_DISPATCHED')
-            elif not window_has_45s:
+            elif not reply_window_open:
                 result = dict(hand_id=hand.name, status='REPLY_WINDOW_CLOSED')
             elif not cfg.get('api_key') and cfg.get('transport') is None:
                 d.note(hand, 'LLM_NOT_CONFIGURED', 'missing_api_key')
                 result = dict(hand_id=hand.name, status='LLM_NOT_CONFIGURED')
-            elif rem_service_s is not None and rem_service_s < 45.0:
+            elif rem_service_s is not None and rem_service_s <= min_service_s:
                 d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
                 result = dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
             else:
@@ -6837,22 +6952,28 @@ def _deal_hand(
         return result
     meta, input_bytes, contracts_pair = llm_input
     req_ms = d.clock()
-    if deadline is not None and (deadline - req_ms) < 45_000:
+    if not _initial_reply_window_open(req_ms, deadline, typed):
         return dict(
             hand_id=hand.name,
             status='AUTO_ATTEMPTED' if existing_auto else 'REPLY_WINDOW_CLOSED',
             **({'last_status': existing_auto[-1].get('status')} if existing_auto else {}),
         )
     rem_service_s = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
-    if rem_service_s is not None and rem_service_s < 45.0:
+    if rem_service_s is not None and rem_service_s <= min_service_s:
         with _short_writer(d):
             d.note(hand, 'SERVICE_BUDGET_DEFERRED', f'remaining_service_s={rem_service_s:.1f}')
             _safe_summary(d, exp['expiry_ms'])
         return dict(hand_id=hand.name, status='SERVICE_BUDGET_DEFERRED')
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
-    plan_cfg = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
-    verdict_interface = plan_cfg.get('verdict_interface')
+    retry_request = None
+    if typed and existing_auto:
+        first_attempt = dossier.key(existing_auto[0]['attempt_id'])
+        retry_request = load(hand / 'api_calls' / first_attempt / 'request.json')
+        # Keep recovery on the originally authorized provider route.
+        endpoint = review.instruction.responses_endpoint(review._normalize_endpoint(cfg.get('endpoint')))
+        if retry_request['endpoint'] != endpoint:
+            return dict(hand_id=hand.name, status='AUTO_ATTEMPTED', error='initial_retry_provider_changed')
     eff_prompt_version = prompt_version or plan_cfg.get('prompt_version')
     if verdict_interface is None and eff_prompt_version is None:
         eff_prompt_version = review.INITIAL_SYSTEM_PROMPT_VERSION
@@ -6860,7 +6981,7 @@ def _deal_hand(
         p0_profile if review.uses_p5_contract(eff_prompt_version) else legacy_profile
     )
     req_input_profile = eff_input_profile if eff_input_profile != legacy_profile else None
-    fb_target = _standby_model_target(cfg)
+    fb_target = None if typed else _standby_model_target(cfg)
     already_used_fallback = any((a.get('configuration') or {}).get('is_fallback') is True for a in existing_auto)
     use_fallback = bool(
         (retry_parse_failed or retry_provider_overload)
@@ -6883,10 +7004,10 @@ def _deal_hand(
                                 else (last_auto or {}).get('error_code') or 'PARSE_FAILED'),
         }
     else:
-        active_model = cfg['model']
-        active_endpoint = cfg.get('endpoint')
+        active_model = retry_request['model'] if retry_request else cfg['model']
+        active_endpoint = retry_request['endpoint'] if retry_request else cfg.get('endpoint')
         active_key = cfg.get('api_key')
-        active_effort = cfg.get('reasoning_effort')
+        active_effort = retry_request['parameters']['reasoning_effort'] if retry_request else cfg.get('reasoning_effort')
         active_transport = cfg.get('transport')
         call_timeout_s = float(cfg.get('initial_timeout_s') or cfg.get('timeout_s', 300))
         is_heavy_model = ('pro' in str(active_model or '').lower() or 'reasoner' in str(active_model or '').lower())
@@ -6896,10 +7017,11 @@ def _deal_hand(
         fallback_context = None
     call_timeout_s = min(call_timeout_s, 720.0)
     if rem_service_s is not None:
-        call_timeout_s = min(call_timeout_s, rem_service_s - 20.0)
+        call_timeout_s = min(call_timeout_s, rem_service_s if typed else rem_service_s - 20.0)
     if deadline is not None:
-        call_timeout_s = min(call_timeout_s, (deadline - req_ms) / 1000.0 - 15.0)
-    eff_stream = _stream_enabled(cfg)
+        remaining_reply_s = (deadline - req_ms) / 1000.0
+        call_timeout_s = min(call_timeout_s, remaining_reply_s if typed else remaining_reply_s - 15.0)
+    eff_stream = retry_request['parameters']['stream'] if retry_request else _stream_enabled(cfg)
     attempt_id = dossier.identity('auto', hand.name, req_ms, active_model, len(existing_auto))
     request_metadata = None
     if verdict_interface is not None:
@@ -6907,21 +7029,25 @@ def _deal_hand(
         request_metadata = dict(initial_context=dict(
             dossier_id=exp['dossier_id'], hand_id=hand.name, attempt_id=attempt_id,
         ))
-    req_payload = review.build_initial_request_payload(
-        input_bytes.decode('utf-8'),
-        contract_pair=contracts_pair,
-        model=active_model,
-        prompt_version=eff_prompt_version,
-        verdict_interface=verdict_interface,
-        input_profile=req_input_profile,
-        reasoning_effort=active_effort,
-        stream=eff_stream,
-        endpoint=review._normalize_endpoint(active_endpoint),
-        packet_hash=meta['input_sha256'],
-        requested_at_ms=req_ms,
-        fidelity='EXACT',
-        metadata=request_metadata,
-    )
+    if retry_request is not None:
+        dossier.verify_financial_hand_request(hand, first_attempt, retry_request, contracts_pair, verdict_interface)
+        req_payload = review.reissue_financial_request(retry_request, attempt_id, req_ms)
+    else:
+        req_payload = review.build_initial_request_payload(
+            input_bytes.decode('utf-8'),
+            contract_pair=contracts_pair,
+            model=active_model,
+            prompt_version=eff_prompt_version,
+            verdict_interface=verdict_interface,
+            input_profile=req_input_profile,
+            reasoning_effort=active_effort,
+            stream=eff_stream,
+            endpoint=review._normalize_endpoint(active_endpoint),
+            packet_hash=meta['input_sha256'],
+            requested_at_ms=req_ms,
+            fidelity='EXACT',
+            metadata=request_metadata,
+        )
     if fallback_context is not None:
         req_payload['fallback_context'] = dict(fallback_context)
     call = hand / 'api_calls' / attempt_id
@@ -6951,7 +7077,7 @@ def _deal_hand(
             input_profile=req_input_profile,
             endpoint=active_endpoint,
             timeout_s=call_timeout_s,
-            retries=0,  # An ambiguous POST must never be automatically replayed.
+            retries=0,  # The dossier decides whether another delivery attempt is eligible.
             reasoning_effort=active_effort,
             stream=eff_stream,
             budget=cfg.get('budget'),
@@ -6959,8 +7085,10 @@ def _deal_hand(
             packet_hash=meta['input_sha256'],
             transport=active_transport,
             on_partial=lambda partial: _remember_partial(call, d, partial),
-            on_response=lambda reply: _remember_reply(call, d, reply),
+            on_response=lambda reply: _remember_reply(call, d, reply,
+                                                     received_at_ms=reply.get('received_at_ms') if typed else None),
             receipt_only=verdict_interface is not None,
+            receipt_clock=d.clock if typed else None,
         )
     except signal_llm_review.DailyBudgetExceeded as exc:
         with _short_writer(d):
@@ -7044,9 +7172,8 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
     """Finish an existing frozen hand after the dispatch window.
 
     Default `allow_post_window_retry=False` is receipt-only and never calls the model.
-    When `allow_post_window_retry=True` (used by `sync-open --review` after the last
-    scheduled deal timer tick), any frozen scheduled hand still inside `reply_deadline`
-    with zero sent calls or a bounded retryable attempt runs under `.auto-deal` lock.
+    Review sync can continue a typed delivery inside the original reply window.
+    Both recovery modes reconcile archived receipts under the deal lock first.
     """
     out = []
     eff_cfg = _llm_settings(llm_config) if allow_post_window_retry else {}
@@ -7078,6 +7205,8 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
                         continue
                     if (hand / 'tracking/request.json').exists() or (hand / 'tracking/link.json').exists():
                         continue  # sync-open already recovers native lock requests
+                    plan_cfg = exp.get('plan') or {}
+                    typed = plan_cfg.get('verdict_interface') == review.instruction.INTERFACE
                     decision = optional(hand / 'decision.json')
                     if decision and decision['judgment']['action'] != 'Accept':
                         continue
@@ -7087,7 +7216,11 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
                     now = d.clock()
                     if unfinished or (saved_valid and not decision) or (decision and now < exp['expiry_ms']):
                         if not _link_blocked(hand / 'tracking'):
-                            out.append(_deal_hand(d, hand, service, {}, recover_only=True))
+                            can_continue = typed and allow_post_window_retry and now < exp['expiry_ms']
+                            out.append(_deal_hand(
+                                d, hand, service, eff_cfg if can_continue else {},
+                                recover_only=not can_continue, service_deadline_mono=eff_service_deadline,
+                            ))
                         continue
                     if (
                         allow_post_window_retry
@@ -7096,7 +7229,6 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
                         and (hand / 'evidence' / 'identity.json').is_file()
                         and now < exp['expiry_ms']
                     ):
-                        plan_cfg = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
                         slot_ms = exp.get('scheduled_at_ms')
                         grace_ms = int(plan_cfg.get('deal_grace_ms') or 30 * dossier.MINUTE)
                         # Wait until strictly after the final 16:32:00Z (+15s AccuracySec) deal timer tick.
@@ -7105,11 +7237,11 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
                             if type(slot_ms) is int
                             else None
                         )
-                        if post_schedule_cutoff_ms is None or now < post_schedule_cutoff_ms:
+                        if not typed and (post_schedule_cutoff_ms is None or now < post_schedule_cutoff_ms):
                             continue
                         meta = d.verify_evidence(hand)
                         deadline = dossier.Dossiers.reply_deadline(exp, meta)
-                        if deadline is not None and (deadline - now) < 45_000:
+                        if not _initial_reply_window_open(now, deadline, typed):
                             if now >= deadline:
                                 with _short_writer(d):
                                     notes_exp = [load(p) for p in (hand / 'issuance').glob('*.json')]
@@ -7129,13 +7261,13 @@ def recover_initial(d, service, *, llm_config=None, allow_post_window_retry=Fals
                         )
                         if elig['can_dispatch']:
                             rem_svc = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
-                            next_heavy = _next_initial_is_heavy(eff_cfg, existing_auto)
-                            min_post_svc_s = (
+                            next_heavy = not typed and _next_initial_is_heavy(eff_cfg, existing_auto)
+                            min_post_svc_s = 0.0 if typed else (
                                 320.0
                                 if next_heavy and (deadline is None or (deadline - now) >= 420_000)
                                 else 45.0
                             )
-                            if rem_svc is not None and rem_svc < min_post_svc_s:
+                            if rem_svc is not None and rem_svc <= min_post_svc_s:
                                 with _short_writer(d):
                                     d.note(
                                         hand,
@@ -9606,7 +9738,7 @@ def sync_open(
     exec_status_path=None,
     live_budget_path=None,
 ):
-    """Single orchestrator for `sync-open`: receipt recovery -> lock handoffs -> open-hand hold reviews -> post-window deal recovery."""
+    """Service open hands and current handoffs before historical maintenance."""
     eff_cfg = _llm_settings(llm_config) if run_review else None
     service_deadline_mono = None
     if run_review and isinstance(eff_cfg, dict):
@@ -9618,44 +9750,10 @@ def sync_open(
         )
         eff_cfg = {**eff_cfg, 'service_deadline_mono': service_deadline_mono}
 
-    # Phase 0: Idempotently archive settled LIVE execution episodes, permanent per-hand admission rejects & unentered expired trajectories.
     live_mode = _is_live_production_mode(exec_status_path, now_ms=d.clock())
-    archived_live = archive_settled_live_executions(d, exec_status_path=exec_status_path, service=service)
-    archived_rejects = archive_hand_admission_rejects(d, exec_status_path=exec_status_path)
-    archived_unentered = archive_unentered_expired_trajectories(d, service, exec_status_path=exec_status_path) if live_mode else []
+    out = []
 
-    # Phase 1: Receipt-only initial reconciliation (0 LLM HTTP; promotes persisted replies/verdicts to locks).
-    phase1_rows = recover_initial(d, service, allow_post_window_retry=False)
-    out = list(archived_live) + list(archived_rejects) + list(archived_unentered)
-
-    # Phase 2: Pending native lock handoffs (0 LLM HTTP).
-    for request_file in sorted((d.root / 'dossiers').glob('*/hands/hand_*/tracking/request.json')):
-        hand = request_file.parent.parent
-        try:
-            if (request_file.parent / 'link.json').exists() or _link_blocked(request_file.parent):
-                continue
-            expiry = load(hand / 'expected.json')['expiry_ms']
-            if d.clock() < expiry:
-                link_res = _link_with_fresh_quote(d, hand, service, wait_lock_s=0.0)
-                if isinstance(link_res, dict) and 'hand_id' not in link_res:
-                    link_res = {**link_res, 'hand_id': hand.name,
-                                'dossier_id': hand.parent.parent.name, 'phase': 'request'}
-                out.append(link_res)
-                with _short_writer(d):
-                    d.summary(expiry)
-        except (BlockingIOError, PermissionError):
-            continue
-        except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
-            out.append(dict(
-                state='LINK_UNVERIFIED',
-                hand_id=hand.name,
-                dossier_id=hand.parent.parent.name,
-                phase='request',
-                error=type(exc).__name__,
-                reason=getattr(exc, 'code', type(exc).__name__),
-            ))
-
-    # Phase 3: Active open positions grid checks & hold reviews (highest LLM priority).
+    # Open positions and their hold reviews have priority.
     for link_file in sorted(
         (d.root / 'dossiers').glob('*/hands/hand_*/tracking/link.json'),
         key=_open_hand_sync_priority_key,
@@ -9733,7 +9831,7 @@ def sync_open(
                 exec_status_path=exec_status_path,
             ))
             with _short_writer(d):
-                d.summary(load(hand / 'expected.json')['expiry_ms'])
+                _safe_summary(d, load(hand / 'expected.json')['expiry_ms'])
         except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
             try:
                 with _short_writer(d):
@@ -9750,7 +9848,39 @@ def sync_open(
                 reason=getattr(exc, 'code', type(exc).__name__),
             ))
 
-    # Phase 4: Post-window initial dispatch/retry for frozen scheduled hands (lowest LLM priority).
+    # Receipt-only initial reconciliation also resumes a sealed handoff.
+    phase1_rows = recover_initial(d, service, allow_post_window_retry=False,
+                                  service_deadline_mono=service_deadline_mono)
+
+    # Pending native lock handoffs left by earlier processes.
+    for request_file in sorted((d.root / 'dossiers').glob('*/hands/hand_*/tracking/request.json')):
+        hand = request_file.parent.parent
+        try:
+            if (request_file.parent / 'link.json').exists() or _link_blocked(request_file.parent):
+                continue
+            expiry = load(hand / 'expected.json')['expiry_ms']
+            if d.clock() < expiry:
+                link_res = _link_deal_accept(d, hand, service, service_deadline_mono=service_deadline_mono,
+                                             wait_lock_s=0.0)
+                if isinstance(link_res, dict) and 'hand_id' not in link_res:
+                    link_res = {**link_res, 'hand_id': hand.name,
+                                'dossier_id': hand.parent.parent.name, 'phase': 'request'}
+                out.append(link_res)
+                with _short_writer(d):
+                    _safe_summary(d, expiry)
+        except (BlockingIOError, PermissionError):
+            continue
+        except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
+            out.append(dict(
+                state='LINK_UNVERIFIED',
+                hand_id=hand.name,
+                dossier_id=hand.parent.parent.name,
+                phase='request',
+                error=type(exc).__name__,
+                reason=getattr(exc, 'code', type(exc).__name__),
+            ))
+
+    # Post-window initial dispatch uses the same frozen receipts and budget.
     post_rows = []
     if run_review:
         post_rows = recover_initial(
@@ -9765,7 +9895,18 @@ def sync_open(
         r for r in phase1_rows
         if not (isinstance(r, dict) and r.get('hand_id') in superseded_hands)
     ]
-    return [*kept_phase1, *out, *post_rows]
+    # Maintenance runs after current hand work and must not discard its results.
+    archived = []
+    for task in (
+        lambda: archive_settled_live_executions(d, exec_status_path=exec_status_path, service=service),
+        lambda: archive_hand_admission_rejects(d, exec_status_path=exec_status_path),
+        lambda: archive_unentered_expired_trajectories(d, service, exec_status_path=exec_status_path) if live_mode else [],
+    ):
+        try:
+            archived.extend(task())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            archived.append(dict(state='ARCHIVE_UNAVAILABLE', reason=getattr(exc, 'code', type(exc).__name__)))
+    return [*kept_phase1, *archived, *out, *post_rows]
 
 
 _SYNC_OPEN_FAILED_STATES = {'LINK_UNVERIFIED', 'LOCK_BLOCKED', 'TRACKER_EXPORT_UNAVAILABLE', 'RECOVERY_PENDING'}

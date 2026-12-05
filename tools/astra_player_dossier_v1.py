@@ -190,6 +190,14 @@ def decision_projection(attempt):
     return decision
 
 
+def reply_arrival_ms(attempt, recorded_at_ms):
+    """Receipt clock for request-bound API delivery, submission clock for manual imports."""
+    if (attempt.get('channel') == 'API_AUTO' and attempt.get('verdict_interface')
+            and type(attempt.get('decided_at_ms')) is int):
+        return attempt['decided_at_ms']
+    return recorded_at_ms
+
+
 def _verdict_digest(hand, attempt, plan_bytes):
     evidence = hand / 'evidence'
     return sha(encode({
@@ -684,8 +692,9 @@ def _normalize_fallback_cases(fallback_cases):
 
 
 def collect(archive_root, expiry, slot, *, startup=False, clock=now_ms, band_snapshot=None, candidate_round='r2',
-            fallback_cases=None, provenance_override=None, input_profile='legacy_v1', absent_sides=None):
-    """Use the existing archive's native cases. Public reads fill the current path and expiry proof."""
+            fallback_cases=None, provenance_override=None, input_profile='legacy_v1', absent_sides=None,
+            prefer_current=False):
+    """Read native cases and fill the current path and expiry proof with public reads."""
     archive_root = Path(archive_root)
     day = utc(expiry).date().isoformat()
     case_dir = archive_root / 'cases' / utc(slot).date().isoformat()
@@ -698,9 +707,11 @@ def collect(archive_root, expiry, slot, *, startup=False, clock=now_ms, band_sna
     expected_sides = [s for s in ('put', 'call') if s not in absent_map]
     if not expected_sides:
         raise LookupError('双侧市场发现均无合格价差候选')
+    if prefer_current and not all(s in fallback_by_side for s in expected_sides):
+        raise LookupError('当前原生案卷不完整')
     is_single_side = len(expected_sides) == 1
     disk_matches = {
-        s: list(case_dir.glob(f'{utc(slot):%H}_{s}_*.json.gz')) if case_dir.is_dir() else []
+        s: list(case_dir.glob(f'{utc(slot):%H}_{s}_*.json.gz')) if not prefer_current and case_dir.is_dir() else []
         for s in ('put', 'call')
     }
     for s in expected_sides:
@@ -714,7 +725,7 @@ def collect(archive_root, expiry, slot, *, startup=False, clock=now_ms, band_sna
         if not isinstance(cid, str) or not cid.startswith('cf_'):
             raise LookupError(f'无效的 {side} 回退案卷身份')
         fb_build = fb_case.get('build') if isinstance(fb_case.get('build'), dict) else {}
-        if fb_build.get('content_sha256') is not None:
+        if prefer_current or fb_build.get('content_sha256') is not None:
             if fb_build.get('content_sha256') != evidence_qual.canonical_case_content_sha256(fb_case):
                 raise LookupError(f'{side} 回退案卷内容哈希校验失败')
     has_full_fallback = all(s in fallback_by_side for s in expected_sides)
@@ -902,7 +913,7 @@ def collect(archive_root, expiry, slot, *, startup=False, clock=now_ms, band_sna
                                 r.get('at_ms') or 0))
     known = [r for r in history if r.get('available_at_ms') is not None and r['available_at_ms'] <= max(reads)]
     cards = []
-    existing = rows(archive_root / 'levels' / f'{day}.jsonl')
+    existing = [] if prefer_current else rows(archive_root / 'levels' / f'{day}.jsonl')
     allow_backfill_card = fallback_cases is not None or provenance_override is not None
     for case, c, tick in zip(candidates, contracts, reads):
         native = [r for r in existing if r.get('schema') == levels.CARD_SCHEMA and r.get('round') == candidate_round
@@ -1302,7 +1313,7 @@ class Dossiers:
                 status, record_error = 'PARSE_FAILED', str(exc)
             else:
                 deadline = self.reply_deadline(exp, meta)
-                status = 'LATE' if deadline is not None and at >= deadline else 'VALID'
+                status = 'LATE' if deadline is not None and reply_arrival_ms(declared, at) >= deadline else 'VALID'
                 if (status == 'VALID' and deadline is not None and self.require_reply_provenance
                         and not (requested is not None and decided is not None and model_identity(model))):
                     status, record_error = 'PROVENANCE_MISSING', 'actual model, request and completion clocks required'
@@ -1337,6 +1348,8 @@ class Dossiers:
                                     or dispatched.get('body_sha256') != request_payload['body_sha256']
                                     or dispatched.get('requested_at_ms') != requested):
                                 raise ValueError('verdict receipt differs from the dispatched request or archived reply')
+                            if delivered.get('decided_at_ms') != decided:
+                                raise ValueError('decision clock differs from the archived reply')
                         if request_payload.get('requested_at_ms') != requested:
                             raise ValueError('request clock differs from reply provenance')
                         if any(sibling['status'] == 'VALID' for sibling in siblings):
@@ -1345,7 +1358,6 @@ class Dossiers:
                             if verdict_interface == instruction.INTERFACE:
                                 if (channel != 'API_AUTO' or model != request_payload['model']
                                         or delivered.get('model') != model or requested is None or decided is None
-                                        or delivered.get('decided_at_ms') != decided
                                         or delivered.get('request_identity') != request_payload['body_sha256']
                                         or delivered.get('request_body_sha256') != request_payload['provider_body_sha256']):
                                     raise ValueError('typed receipt lacks the dispatched request or completion provenance')

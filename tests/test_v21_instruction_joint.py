@@ -376,10 +376,12 @@ def test_manual_response_cannot_bypass_typed_transport_provenance(run_board):
     ("429", "REQUEST_FAILED", None, "PROVIDER_REJECTED", True),
     ("503", "REQUEST_FAILED", None, "PROVIDER_UNAVAILABLE", True),
     ("truncated", "PARSE_FAILED", "OUTPUT_TRUNCATED", "RECEIVED", True),
-    ("local_timeout", "TIMEOUT", None, "DELIVERY_UNKNOWN", False),
+    ("local_timeout", "TIMEOUT", None, "DELIVERY_UNKNOWN", True),
+    ("eof_without_instruction", "REQUEST_FAILED", "DELIVERY_UNKNOWN", "DELIVERY_UNKNOWN", True),
+    ("no_instruction", "PARSE_FAILED", "MISSING_FINANCIAL_INSTRUCTION", "RECEIVED", True),
     ("invalid_args", "PARSE_FAILED", "DELIVERY_PROTOCOL_ERROR", "RECEIVED", False),
 ])
-def test_typed_retry_follows_confirmed_delivery_not_local_failure(
+def test_typed_retry_depends_on_locally_received_instruction(
     run_board, case, first_status, code, delivery, retry,
 ):
     wb, archive, d, plan, now, expiry, _, _ = run_board
@@ -395,6 +397,10 @@ def test_typed_retry_follows_confirmed_delivery_not_local_failure(
         if case == "local_timeout":
             release_withheld_response.wait(5)
             return _script(body, case="reject")
+        if case == "no_instruction":
+            return [_response_event("response.created", body), _response_event("response.completed", body)]
+        if case == "eof_without_instruction":
+            return [_response_event("response.created", body)]
         return _script(body, case=case)
 
     with joint.serving(wb) as url, _responses_server(script) as (endpoint, posted):
@@ -406,11 +412,20 @@ def test_typed_retry_follows_confirmed_delivery_not_local_failure(
             first, = tracking.auto_deal(d, plan, archive, service, llm_config=cfg)
         finally:
             release_withheld_response.set()
-        assert first["status"] == first_status, first
+        inline_retry = case in {"truncated", "local_timeout", "no_instruction", "eof_without_instruction"}
+        assert first["status"] == ("VALID" if inline_retry else first_status), first
         hand = d.path(expiry) / "hands" / first["hand_id"]
-        attempt, = [dossier.read(path) for path in dossier.attempts(hand)]
+        attempt, *other_attempts = [dossier.read(path) for path in dossier.attempts(hand)]
+        assert attempt["status"] == first_status
         assert attempt.get("error_code") == code
         assert attempt["configuration"]["delivery_state"] == delivery
+        if inline_retry:
+            assert len(other_attempts) == 1 and first["decision"] == "Reject"
+            assert dict(received[1], user=received[0]["user"]) == received[0]
+            assert received[1]["user"] != received[0]["user"]
+            assert tracking._deal_hand(d, hand, service, tracking._llm_settings(cfg))["status"] == "ALREADY_DECIDED"
+            assert len(posted) == 2 and not (hand / "tracking" / "request.json").exists()
+            return
         assert not (hand / "decision.json").exists() and len(posted) == 1
         if case in {"429", "503"}:
             assert attempt["configuration"]["retry_after_s"] == 7
@@ -532,6 +547,7 @@ def test_december5_transient_quote_can_recover_only_within_original_live_window(
     wb, archive, d, plan, now, expiry, _, _ = run_board
     refreshes = []
     real_time = tracking.time
+    market_ready = now[0] + (100_000 if remaining_ms > 15_000 else 181_000)
 
     def simulated_sleep(seconds):
         now[0] += int(seconds * 1000)
@@ -547,9 +563,9 @@ def test_december5_transient_quote_can_recover_only_within_original_live_window(
                 refreshes.append(now[0])
                 if len(refreshes) == 1:
                     now[0] += 180_000 - remaining_ms
-                if len(refreshes) <= 2:
+                if now[0] < market_ready:
                     return {"state": "QUOTE_UNAVAILABLE", "error": "tracking_quote_stale_or_unsynced"}
-            if action == "lock" and len(refreshes) <= 2:
+            if action == "lock" and now[0] < market_ready:
                 raise tracking.Blocked("tracking_quote_stale_or_unsynced")
             return official(action, body)
 
@@ -559,11 +575,11 @@ def test_december5_transient_quote_can_recover_only_within_original_live_window(
     decision = dossier.read(hand / "decision.json")
     assert decision["judgment"]["action"] == "Accept"
     pending = dossier.read(hand / "tracking" / "pending_lock.json")
-    assert len(pending["attempts"]) == 2
+    assert len(pending["attempts"]) >= 2
+    assert max(refreshes) < decision["decided_at_ms"] + 180_000
     if remaining_ms > 15_000:
-        assert len(refreshes) == 3
         link = dossier.read(hand / "tracking" / "link.json")
         assert link["t0"]["locked_at_ms"] - decision["decided_at_ms"] < 180_000
         assert link["lock_mode"] == "DELAYED_LOCK"
     else:
-        assert len(refreshes) == 2 and not (hand / "tracking" / "link.json").exists()
+        assert not (hand / "tracking" / "link.json").exists()

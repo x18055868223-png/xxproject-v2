@@ -634,14 +634,15 @@ def test_build_hold_review_input_and_parse_response_protocol():
         parsed = review.parse_hold_review_response(reply, frozen_condition=frozen, program_triggered=False)
         assert parsed["verdict"] == verdict
 
-    # Reject Put/Call re-selection
+    # Discussion has no authority to switch the frozen side.
     reselect_reply = (
         "## REVOKE\n\n建议改选 Call 侧，Accept / Call。\n\n"
         "<HOLD_REVIEW_JSON>{\"verdict\": \"REVOKE\", \"affected_conditions\": [\"c1\"], "
         "\"public_reply\": \"建议改选 Call\", \"key_facts\": []}</HOLD_REVIEW_JSON>"
     )
-    with pytest.raises(ValueError, match="side_reselection_forbidden"):
-        review.parse_hold_review_response(reselect_reply, frozen_condition=frozen)
+    parsed = review.parse_hold_review_response(reselect_reply, frozen_condition=frozen)
+    assert parsed["verdict"] == "REVOKE"
+    assert "side" not in parsed
 
     # program_triggered=True cannot be marked untriggered, and attaches flag/notes
     overturn_reply = (
@@ -1098,22 +1099,24 @@ def test_parse_hold_review_tolerates_trailing_text_and_historical_untriggered():
     assert parsed["verdict"] == "REVOKE"
     assert parsed["protocol_status"] == "ALIGNED"
 
-    # Mixed-clause bypass attempts must STILL fail
+    # Mixed-clause analysis cannot change the selected side or the actual M1 state.
     bypass_reselect = (
         "## REVOKE\n\n严禁改选 Put，建议改选 Call。\n\n"
         "<HOLD_REVIEW_JSON>{\"verdict\": \"REVOKE\", \"affected_conditions\": [\"M1\"], "
         "\"public_reply\": \"禁止改选 Put，建议重新选择 Call\", \"key_facts\": [\"M1\"]}</HOLD_REVIEW_JSON>"
     )
-    with pytest.raises(ValueError, match="side_reselection_forbidden"):
-        review.parse_hold_review_response(bypass_reselect, frozen_condition=frozen)
+    parsed = review.parse_hold_review_response(bypass_reselect, frozen_condition=frozen)
+    assert parsed["verdict"] == "REVOKE"
+    assert "side" not in parsed
 
     bypass_untriggered = (
         "## HOLD\n\n程序规则并非未触发，但目前仍认为条件未触发。\n\n"
         "<HOLD_REVIEW_JSON>{\"verdict\": \"HOLD\", \"affected_conditions\": [\"M1\"], "
         "\"public_reply\": \"此前条件未触发，目前仍认为条件未触发。\", \"key_facts\": [\"M1\"]}</HOLD_REVIEW_JSON>"
     )
-    with pytest.raises(ValueError, match="cannot_overturn_program_triggered"):
-        review.parse_hold_review_response(bypass_untriggered, frozen_condition=frozen, program_triggered=True)
+    parsed = review.parse_hold_review_response(bypass_untriggered, frozen_condition=frozen, program_triggered=True)
+    assert parsed["protocol_status"] == "CONFLICT_WITH_FROZEN_INVALIDATION"
+    assert parsed["program_triggered"] is True
 
 
 def test_call_chat_llm_raises_clear_length_reason_when_empty():

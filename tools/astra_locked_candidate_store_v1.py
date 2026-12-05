@@ -41,6 +41,9 @@ EXPIRED = "expired"
 MAX_REQUEST_KEY_BYTES = 256
 MAX_STORED_GAPS_PER_EPISODE = 128
 MAX_REQUEST_KEYS = 4096
+# Space for one verified scheduled hand and its minute evidence through expiry.
+FINANCIAL_SAMPLE_RESERVE = 1_440
+FINANCIAL_BYTE_RESERVE = 64 * 1024 * 1024
 SERIES_SCHEMA = "astra_locked_candidate_series_row@1.0.0"
 
 # Retention of full evidence files. Every sampled point keeps its small metrics row in
@@ -326,7 +329,7 @@ class LockedCandidateStore:
 
     def lock(self, point: Mapping[str, Any], *, request_key: str, now_ms: int,
              new_reference: bool = False, source_episode_id: str | None = None,
-             shadow_origin: Mapping[str, Any] | None = None) -> dict[str, Any]:
+             shadow_origin: Mapping[str, Any] | None = None, financial_handoff: bool = False) -> dict[str, Any]:
         request_key = _request_key(request_key)
         now_ms = _clock(now_ms, "invalid_now_ms")
         checked = _prepare_point_for_write(point)
@@ -349,7 +352,8 @@ class LockedCandidateStore:
                                                "request_key cannot be reused for a different lock point")
                 return {"created": False, "episode": self._summary(state["episodes"][prior["episode_id"]])}
 
-            if len(state["request_keys"]) >= MAX_REQUEST_KEYS:
+            reserve = int(financial_handoff)
+            if len(state["request_keys"]) >= MAX_REQUEST_KEYS + reserve:
                 raise LockedCandidateError("request_key_budget_exhausted", "durable request key budget exhausted")
             if source_episode_id:
                 source = self._episode(state, source_episode_id)
@@ -399,7 +403,7 @@ class LockedCandidateStore:
                 1 for item in state["episodes"].values()
                 if not (isinstance(item, Mapping) and isinstance(item.get("cold_archived_at_ms"), int))
             )
-            if hot_count >= self.max_episodes:
+            if hot_count >= self.max_episodes + reserve:
                 raise LockedCandidateError("episode_budget_exhausted", "locked candidate episode budget exhausted")
             active_count = 0
             for item in state["episodes"].values():
@@ -409,10 +413,12 @@ class LockedCandidateStore:
                     self._validate_episode_index(item)
                 except LockedCandidateError:
                     continue
+                if financial_handoff and (item["contract"].get("expiry_ms") or 0) <= now_ms:
+                    continue
                 active_count += 1
-            if active_count >= self.max_active:
+            if active_count >= self.max_active + reserve:
                 raise LockedCandidateError("active_budget_exhausted", "active locked candidate budget exhausted")
-            if self._point_count(state) >= self.max_samples:
+            if self._point_count(state) >= self.max_samples + reserve * FINANCIAL_SAMPLE_RESERVE:
                 raise LockedCandidateError("sample_budget_exhausted", "locked candidate sample budget exhausted")
             self._check_point_size(checked)
 
@@ -443,6 +449,8 @@ class LockedCandidateStore:
             }
             if shadow_origin is not None:
                 episode["ai_shadow"] = deepcopy(dict(shadow_origin))
+            if financial_handoff:
+                episode["financial_handoff"] = True
             state["episodes"][episode_id] = episode
             state["order"].append(episode_id)
             state["request_keys"][request_key] = {
@@ -455,7 +463,7 @@ class LockedCandidateStore:
                 "new_reference": bool(new_reference),
                 "source_episode_id": source_episode_id,
             }
-            self._save_point_and_state_unlocked(checked, state)
+            self._save_point_and_state_unlocked(checked, state, financial=financial_handoff)
             return {"created": True, "episode": self._summary(episode)}
 
     def lookup_shadow_request(self, request_key: str, origin: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -524,7 +532,8 @@ class LockedCandidateStore:
             if newest is not None and isinstance(checked.get("recorded_at_ms"), int) and checked["recorded_at_ms"] <= newest:
                 return {**self._summary(episode), "stale_point": True}
             write_plan = self._point_write_plan(checked, episode)
-            reason = self._budget_gap_reason(state, checked, write_plan)
+            financial = episode.get("financial_handoff") is True
+            reason = self._budget_gap_reason(state, checked, write_plan, financial=financial)
             next_state = deepcopy(state)
             next_episode = next_state["episodes"][episode_id]
             next_episode["observations"].append(self._point_event(checked, now_ms, step=len(episode["observations"])))
@@ -535,7 +544,7 @@ class LockedCandidateStore:
             if reason is None:
                 extra = 0 if write_plan["exists"] else len(write_plan["gz"])
                 try:
-                    self._check_total_budget(_state_bytes(next_state), extra + self._control_reserve_bytes)
+                    self._check_total_budget(_state_bytes(next_state), extra + self._control_reserve_bytes, financial=financial)
                 except LockedCandidateError:
                     reason = "byte_budget_exhausted"
             if reason is not None:
@@ -1071,18 +1080,21 @@ class LockedCandidateStore:
                 raise LockedCandidateError("index_integrity_error", "episode order references missing episode")
         return state
 
-    def _save_point_and_state_unlocked(self, checked: Mapping[str, Any], state: Mapping[str, Any]) -> None:
+    def _save_point_and_state_unlocked(self, checked: Mapping[str, Any], state: Mapping[str, Any], *, financial: bool = False) -> None:
         self._check_point_size(checked)
         point_exists = self._point_path(checked["point_id"]).exists()
         state_data = _state_bytes(state)
         extra = 0 if point_exists else len(checked["gz"])
-        self._check_total_budget(state_data, extra + self._control_reserve_bytes)
+        self._check_total_budget(state_data, extra + self._control_reserve_bytes, financial=financial)
         self._ensure_point_file(checked)
         _atomic_write_bytes(self.index_path, state_data)
 
     def _save_state_with_budget_unlocked(self, state: Mapping[str, Any], *, extra_point_bytes: int) -> None:
         state_data = _state_bytes(state)
-        self._check_total_budget(state_data, extra_point_bytes)
+        self._check_total_budget(state_data, extra_point_bytes, financial=any(
+            isinstance(episode, Mapping) and episode.get("financial_handoff") is True
+            for episode in state["episodes"].values()
+        ))
         _atomic_write_bytes(self.index_path, state_data)
 
     def _point_write_plan(self, checked: Mapping[str, Any],
@@ -1355,10 +1367,10 @@ class LockedCandidateStore:
                 total += path.stat().st_size
         return total
 
-    def _check_total_budget(self, next_index: bytes, extra_point_bytes: int) -> None:
+    def _check_total_budget(self, next_index: bytes, extra_point_bytes: int, *, financial: bool = False) -> None:
         current_index = self.index_path.stat().st_size if self.index_path.exists() else 0
         projected = self._total_bytes() - current_index + len(next_index) + extra_point_bytes
-        if projected > self.max_bytes:
+        if projected > self.max_bytes + (FINANCIAL_BYTE_RESERVE if financial else 0):
             raise LockedCandidateError("byte_budget_exhausted", "locked candidate byte budget exhausted")
 
     def _check_point_size(self, checked: Mapping[str, Any]) -> None:
@@ -1366,15 +1378,15 @@ class LockedCandidateStore:
             raise LockedCandidateError("point_byte_budget_exhausted", "single point exceeds max_point_bytes")
 
     def _budget_gap_reason(self, state: Mapping[str, Any], checked: Mapping[str, Any],
-                           write_plan: Mapping[str, Any] | None = None) -> str | None:
-        if self._point_count(state) >= self.max_samples:
+                           write_plan: Mapping[str, Any] | None = None, *, financial: bool = False) -> str | None:
+        if self._point_count(state) >= self.max_samples + (FINANCIAL_SAMPLE_RESERVE if financial else 0):
             return "sample_budget_exhausted"
         if len(checked["raw"]) > self.max_point_bytes:
             return "point_byte_budget_exhausted"
         if self._point_path(checked["point_id"]).exists():
             return None
         point_bytes = len((write_plan or {}).get("gz") or checked["gz"])
-        if self._total_bytes() + point_bytes > self.max_bytes:
+        if self._total_bytes() + point_bytes > self.max_bytes + (FINANCIAL_BYTE_RESERVE if financial else 0):
             return "byte_budget_exhausted"
         return None
 

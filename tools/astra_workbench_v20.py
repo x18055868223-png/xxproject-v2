@@ -3162,6 +3162,7 @@ class AstraWorkbench:
         btc_map_projection: Mapping[str, Any] | None = None,
         tracking: bool = False,
         sink: dict[str, Any] | None = None,
+        financial_quote: bool = False,
     ) -> dict[str, Any]:
         candidate_info = ((discovered.get("candidates") or {}).get(side) or {})
         if candidate_info.get("status") != "candidate":
@@ -3182,6 +3183,17 @@ class AstraWorkbench:
                 **quote_options,
             ))
             quote_valuation_ms = int((payload.get("market") or {})["valuation_ts_ms"])
+            if financial_quote:
+                # The raw instrument metadata, books and collection clocks are
+                # retained in the lock packet. Research/cache projections are
+                # not needed to acquire or attest this financial quote.
+                payload["origins"] = ["state_refresh"]
+                snapshot = underwriting_core.evaluate(payload)
+                if sink is not None:
+                    sink[snapshot["snapshot_id"]] = payload
+                return {"side": side, "status": "snapshot", "snapshot": snapshot,
+                        "capture_gaps": payload.get("capture_gaps") or [],
+                        "market_marks": _market_marks(payload)}
             candidate_fact = self.latest_fact(quote_valuation_ms)
             candidate_gate = self.space_gate_view(candidate_fact, quote_valuation_ms)
             payload["origins"] = ["state_refresh"]
@@ -3267,7 +3279,7 @@ class AstraWorkbench:
                 "review": {"status": "not_attached"},
                 "review_gate": {"enabled": False,
                                 "reasons": ["candidate_refresh_error", type(exc).__name__]},
-                "reading_guidance": guidance.build_reading_guidance(None, fmz_fact),
+                "reading_guidance": None if financial_quote else guidance.build_reading_guidance(None, fmz_fact),
                 "error": str(exc)[:240],
             }
 
@@ -3830,18 +3842,19 @@ class AstraWorkbench:
         fast_quote: bool = False,
     ) -> dict[str, Any]:
         contract = episode["contract"]
-        fact = self.latest_fact(now_ms)
-        gate = self.space_gate_view(fact, now_ms)
-        try:
-            # The producer map rotates every few minutes; a capture must not bind to the
-            # cached view's manifest once it has been replaced.
-            projection = self._build_btc_map_projection(now_ms, fact, collect_slow_sources=False)
-        except Exception:
-            projection = view.get("btc_map_projection")
+        fact, gate, projection = {}, {}, None
+        if not fast_quote:
+            fact = self.latest_fact(now_ms)
+            gate = self.space_gate_view(fact, now_ms)
+            try:
+                # Capture against the current producer rotation.
+                projection = self._build_btc_map_projection(now_ms, fact, collect_slow_sources=False)
+            except Exception:
+                projection = view.get("btc_map_projection")
         sink: dict[str, Any] = {}
         item = self._capture_candidate(
             contract["side"], self._locked_binding(contract), fact, gate, now_ms,
-            btc_map_projection=projection, tracking=True, sink=sink)
+            btc_map_projection=projection, tracking=True, sink=sink, financial_quote=fast_quote)
         if (item.get("snapshot") or {}).get("candidate_id") != episode["candidate_id"]:
             # When the capture itself failed, its error type rides on the exception (not in
             # the HTTP payload); the sampler appends it to the gap reason.
@@ -3853,29 +3866,7 @@ class AstraWorkbench:
             raise error
         snapshot_id = item["snapshot"]["snapshot_id"]
         if fast_quote:
-            displayed = self._apply_current_review_availability(
-                {**view, "space_gate": view.get("space_gate") or gate, "candidates": [dict(item)]},
-                now_ms,
-            )["candidates"][0]
-            snapshot = displayed["snapshot"]
-            try:
-                packet = candidate_asof.build_packet(
-                    snapshot,
-                    raw_payload=sink.get(snapshot_id),
-                    source_receipts=candidate_asof.collect_source_receipts(snapshot, self.data_engine),
-                    interval_ms=max(1, self.config.locked_sample_interval_ms),
-                )
-            except Exception as exc:
-                raise WorkbenchError(
-                    409,
-                    "locked_packet_unavailable:" + type(exc).__name__,
-                    "original contract packet did not validate",
-                ) from exc
-            return {
-                "candidate": deepcopy(displayed),
-                "packet": packet,
-                "recorded_at_ms": max(now_ms, int(snapshot["market"]["valuation_ts_ms"])),
-            }
+            return self._build_shadow_lock_point(item, now_ms, sink.get(snapshot_id))
         local_view = self._wpem_view_for_candidate(view, item)
         local_view["space_gate"] = gate
         with self._view_lock:
@@ -3993,29 +3984,20 @@ class AstraWorkbench:
     def _build_shadow_lock_point(
         self,
         item: Mapping[str, Any],
-        fact: Mapping[str, Any],
-        gate: Mapping[str, Any],
         now_ms: int,
         raw_payload: Mapping[str, Any] | None,
     ) -> Mapping[str, Any]:
-        """Build a self-contained lock point for one shadow capture without mutating view caches."""
-        displayed = self._apply_current_review_availability(
-            {"candidates": [dict(item)], "space_gate": gate, "market_context": fact},
-            now_ms,
-        )["candidates"][0]
-        snapshot = displayed["snapshot"]
+        """Preserve the quote, raw books and clocks for the existing lock protocol."""
+        snapshot = item["snapshot"]
         packet = candidate_asof.build_packet(
-            snapshot,
-            raw_payload=raw_payload,
-            source_receipts=candidate_asof.collect_source_receipts(snapshot, self.data_engine),
+            snapshot, raw_payload=raw_payload,
             interval_ms=max(1, self.config.locked_sample_interval_ms),
         )
-        point = {
-            "candidate": deepcopy(displayed),
+        return {
+            "candidate": deepcopy(item),
             "packet": packet,
             "recorded_at_ms": max(now_ms, int(snapshot["market"]["valuation_ts_ms"])),
         }
-        return self._with_expiry_levels(point, allow_refresh=False)
 
     def _lock_ready_point(self, point: Mapping[str, Any]) -> Mapping[str, Any]:
         """The point a lock takes as t0. Since the refresh composes WPEM only for contracts
@@ -6398,26 +6380,20 @@ class AstraWorkbench:
                 }
 
             with self._shadow_slot_lock(key):
+                if (hand / "tracking/request.json").is_file():
+                    lock_proof, _ = player_tracking.request_proof(hand, _proof=proof)
+                    if self.locked_candidates.lookup_shadow_request(key, lock_proof["origin"]):
+                        return {"state": "QUOTE_ALREADY_LOCKED", "execution_allowed": False}
                 cooldown_ms = self._deribit_cooldown_remaining_ms(now)
                 if cooldown_ms > 0:
                     return _record_unavailable("DERIBIT_HTTP_429", f"deribit cooldown active ({cooldown_ms}ms)")
 
-                # Pre-warm heavy caches BEFORE grabbing the live orderbook so total book age stays << 5000ms.
-                self._ledger_review_index()
-                with self._view_lock:
-                    view_projection = deepcopy((self._current_view or {}).get("btc_map_projection"))
-                fact = self.latest_fact(now)
-                gate = self.space_gate_view(fact, now)
-                try:
-                    projection = self._build_btc_map_projection(now, fact, collect_slow_sources=False)
-                except Exception:
-                    projection = view_projection
                 capture_now = self.clock_ms()
                 sink: dict[str, Any] = {}
                 try:
                     item = self._capture_candidate(
-                        contract["side"], self._locked_binding(contract), fact, gate, capture_now,
-                        btc_map_projection=projection, tracking=False, sink=sink)
+                        contract["side"], self._locked_binding(contract), {}, {}, capture_now,
+                        sink=sink, financial_quote=True)
                 except Exception as exc:
                     return _record_unavailable(type(exc).__name__)
                 snap = item.get("snapshot")
@@ -6434,7 +6410,7 @@ class AstraWorkbench:
                 refreshed_at = max(capture_now, self.clock_ms())
                 try:
                     ready_point = self._build_shadow_lock_point(
-                        item, fact, gate, refreshed_at, sink.get(snap["snapshot_id"])
+                        item, refreshed_at, sink.get(snap["snapshot_id"])
                     )
                 except Exception as exc:
                     return _record_unavailable("packet_validation_failed:" + type(exc).__name__)
@@ -6689,7 +6665,8 @@ class AstraWorkbench:
                 raise WorkbenchError(409, "contract_expired", "expired contract cannot start regular observation")
             if _shadow:
                 player_tracking.confirm_quote(point["candidate"]["snapshot"], self.clock_ms())
-                point = self._with_expiry_levels(point, allow_refresh=False)
+                if not shadow_proof.get("sealed_contract_plan"):
+                    point = self._with_expiry_levels(point, allow_refresh=False)
             else:
                 point = self._lock_ready_point(point)
             at = self.clock_ms()
@@ -6705,9 +6682,23 @@ class AstraWorkbench:
                 player_tracking.confirm_quote(snapshot, at)
                 player_tracking.condition_at_t0(shadow_proof, shadow_request["condition"], snapshot, at)
             try:
+                formal_handoff = bool(origin and origin.get("scheduled_at_ms") is not None
+                                      and shadow_proof.get("sealed_contract_plan"))
+                financial_handoff = (formal_handoff and
+                                     at < origin["decided_at_ms"] + exec_contracts.ExecConfig().max_decision_age_ms)
+                if formal_handoff:
+                    packet = point["packet"]
+                    raw = packet.get("raw_payload") or {}
+                    clocks = raw.get("metadata_received_ts_ms") or {}
+                    asof = snapshot["market"]["valuation_ts_ms"]
+                    if (packet["replay"]["raw_quote_status"] != "raw_leg_books_replayed"
+                            or not {"short_book", "long_book"} <= (raw.get("market") or {}).keys()
+                            or any(type(clocks.get(side)) is not int or not 0 < clocks[side] <= asof
+                                   for side in ("short", "long"))):
+                        raise player_tracking.Blocked("tracking_quote_evidence_missing")
                 result = self.locked_candidates.lock(point, request_key=request_key, now_ms=at,
                                                      new_reference=new_reference, source_episode_id=source_episode_id,
-                                                     shadow_origin=origin)
+                                                     shadow_origin=origin, financial_handoff=financial_handoff)
             except locked_store.LockedCandidateError as exc:
                 # the lock-time composition makes every attempt a new point: a retry of the same key
                 # that raced the first one gets the first result, not request_key_reused
