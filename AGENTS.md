@@ -1,5 +1,11 @@
 # AGENTS.md — xxproject V2 Agent Operating Doctrine
 
+## Financial authority for the V2.1 candidate
+
+Keep cognitive expression free, financial meaning definite, freezing single and execution strict. Treat the original response as evidence. Give financial authority only to the request-bound instruction admitted by Dossier. Preserve all conflicting instructions as evidence without granting entry. Downstream code consumes the sealed choice and condition bytes.
+
+FHS, Bayesian updates, new historical observations and revised underwriting guidance enter through the cognitive Prompt or the frozen evidence producer. As long as the same financial choices and responsibilities are offered, those changes require no modification to instruction reduction, Tracking, Workbench locking or Coordinator. A new execution power or mechanical rule requires an explicit change to the financial interface and institutional rules.
+
 ## 1. Mandatory Entry Style & Pre-Delivery Self-Check
 
 Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) (v1.4) and global `Ponytail 5` (`full`). Workspace rules and explicit user constraints override defaults.

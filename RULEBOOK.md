@@ -1,5 +1,11 @@
 # RULEBOOK — Financial Contract, AI Player & Execution Invariants
 
+## Initial financial instruction in candidate Plan 8
+
+Accept identifies one offered frozen candidate, a mechanical M1 choice, continuous underwriting conditions, the strongest adverse evidence, and the reason for participation. ARD dependence requires both its responsibility and the basis for review. Reject records the reason participation is declined. Unknown records the facts preventing judgment. Neither branch authorizes entry. Textual reasoning can take any form within these responsibilities.
+
+The program derives instrument legs, candidate facts, M1 monitoring cadence and mechanical confirmation from the frozen market evidence and selected rule. The sealed responsibility is subject to the existing capital authorization, margin, timing, quote, two-leg protection, TP and M1/P5 checks. Financial validity is distinct from delivery success. A missing or conflicting instruction produces a delivery record and carries no authority.
+
 ## 1. Active Schedule & Contract Identity (`daily_r16@7`)
 
 - **Plan File**: `deploy/player_dossier/plan.daily_r16.v7_financial_interface.json` (`plan_id: "daily_r16@7"`, `version: "7.0.0"`, `supersedes: "daily_r16@6"`)

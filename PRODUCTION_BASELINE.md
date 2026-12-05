@@ -1,5 +1,9 @@
 # PRODUCTION_BASELINE — `xx-eu` Host Layout, Inheritance & Cutover Procedure
 
+## Observed production on 2026-12-05
+
+At 01:43 UTC `current` resolved to `xxproject-server-8afb0986aa38-4c1ec33a0b2c` and `previous` to `xxproject-server-2fd7cadedca2-cb8feb14de91`. Deal and prewarm used Plan 7. The read-only execution guard reported LIVE, 0.1 BTC authorization, zero open positions, open orders and active or unknown commands, and no unsettled episode. The independent map release was `553505d9b821e072808f`. This is a dated observation. Any later cutover requires a fresh operational preflight and a safe window. V2.1 experiments run outside production.
+
 ## Release identity and production status
 
 The last verified baseline before the V2.0.5 delivery was V2.0.4 commit `2fd7cadedca25b2d52550b928ee9de43d4b86cbb`, release `v2.0.4-2fd7cad`, installed as `xxproject-server-2fd7cadedca2-cb8feb14de91` on 2026-12-04 at 09:23:24 UTC. V2.0.5 retains that release as the rollback asset and uses the same immutable `daily_r16@7` Plan. The published GitHub tag, Manifest and asset digest identify the shipped build. The host `release_pointers.json`, `current`/`previous` symlinks and successful deployment receipt establish actual cutover. The [V2.0.5 release notes](https://github.com/x18055868223-png/xxproject-v2/releases) report the observed cutover and post-deploy health separately from publication. After a quiet-window rollback, keep V2.0.5 dossier bytes intact. Use V2.0.5 or later to verify the new sealed verdict format.

@@ -2,9 +2,9 @@
 
 ## V2.1.0 feasibility decision, 2026-12-04
 
-Release qualification stopped at the provider capability gate. Production uses V2.0.5 commit `8afb0986aa383d8ed41aabb27f87848cdce64d7b`. Ten isolated HTTPS requests exercised the actual high-reasoning `deepseek-v4-pro` and streamed raw responses. The full-schema Responses request on the December 1 board delivered a valid Accept/Call in 180.37 s. An invalid schema received HTTP 400. A 32-token bound ended with `response.incomplete` and `max_output_tokens`. These observations establish support for schema submission and for explicit transport finality.
+On December 4 the original route was withheld pending an evaluation of provider-side guarantees. Production uses V2.0.5 commit `8afb0986aa383d8ed41aabb27f87848cdce64d7b`. Ten isolated HTTPS requests exercised the actual high-reasoning `deepseek-v4-pro` and streamed raw responses. The full-schema Responses request on the December 1 board delivered a valid Accept/Call in 180.37 s. An invalid schema received HTTP 400. A 32-token bound ended with `response.incomplete` and `max_output_tokens`. These observations establish support for schema submission and for explicit transport finality.
 
-The following controls falsified the stronger generation guarantees required by V2.1. These are transport probes on an archived board. No probe authorized execution.
+The following controls falsified the stronger provider-side generation guarantee originally proposed. These are transport probes on an archived board. No probe authorized execution.
 
 | Request | Observed final output |
 | --- | --- |
@@ -14,7 +14,27 @@ The following controls falsified the stronger generation guarantees required by 
 
 The [four archived protocol counterexamples](evidence_archive/baselines/v21-provider-capability-20261204.json) include request controls, original event identifiers, final public output, and hashes of the exact request and raw stream. The Responses cases match completed items against the terminal event. The Beta case reconstructs the public content and counts tool deltas over the entire stream through `[DONE]`. The compact record omits the frozen market packet and private reasoning. These are historical observations of the tested endpoints. For a future provider revision, compare new outputs against the requested schema and single-item requirement.
 
-The next prospective acceptance requires one high-reasoning generation whose decoding or serving protocol enforces both the typed object and its cardinality. Re-run the adversarial probes before implementing admission. The G1–G8 qualification, prospective cognitive comparison, held-out end-to-end calls, migration and rollback remain open. The route evidence archive SHA-256 is `522a1450c94e4483b716556d8c25789d932e3435bddb4c7b438412accafa6b03`.
+On December 5 the acceptance criterion was revised to local financial uniqueness. Multiple completed instructions can authorize one decision only when all are individually valid and agree on all financial responsibilities. The experiment archive SHA-256 is `522a1450c94e4483b716556d8c25789d932e3435bddb4c7b438412accafa6b03`.
+
+## V2.1 candidate qualification
+
+The independent loopback suite exercises the formal request builder, actual HTTP streaming client, Dossier, Workbench HTTP and simulated Coordinator. Both candidate sides reached TP_MANAGED with two 0.1 BTC simulated fills. The suite covers equivalent duplicates, conflicting terms, missing or mismatched stream items, malformed input, provider-confirmed truncation, HTTP 429/503 cooldown, ambiguous EOF and local timeout. Injected crashes before bundle publication and before decision projection recovered from the archived reply without a second POST. Disabling the parser after the freeze preserved execution. These tests cover transport and execution behavior under controlled faults. They do not measure model cognition.
+
+The isolated migration exercise installed Plan 7, upgraded to Plan 8 and rolled back to Plan 7 under a disposable prefix. It verified byte preservation of 15 selected state files and blocked operations with outstanding responsibilities. This rehearsal used a loopback control endpoint. Linux systemd, host ACLs, the real-model comparison and the prospective unseen sample are separate evidence.
+
+### Real DeepSeek comparison on two archived boards
+
+The December 3 and 4 boards used identical frozen evidence across arms, one official `deepseek-v4-pro` call per arm and board at high effort and a 32768 output-token cap. Both V2.0.5 replies expressed Accept/Put. Admission failed with `missing selected counterevidence` and `missing or invalid M1 selection`, respectively. Both initial V2.1 replies froze and reached `TP_MANAGED` in the simulated venue. The blind review found market evidence and meaningful counterevidence across all four replies and identified inconsistent treatment of temporary boundary crossings in the initial V2.1 terms for `new_entry`.
+
+The follow-up kept the same financial rules and gave the tool schema the full existing semantics of each M1 choice and the relationship between C and M1. Two new V2.1 replies on those same boards chose `entry_not_returned` and reached simulated `TP_MANAGED`. The earlier temporary-crossing conflict did not recur. Independent review still flagged a reversed description of short-leg clearance and an overly narrow description of P5 exit authority on December 3, and an imprecise distance attribution and weak ARD dependence justification on December 4. The execution records retain the actual M1 and P5 rules. These repeated boards provide local comparison evidence and are excluded from prospective acceptance. The comparison archive SHA-256 is `3055bcf6621a4077e7010a553e62247aca3f876e99f4cc4ebd30078f4127f33e`. The follow-up archive SHA-256 is `d8b4eecd9dbd05793ea999292c1187ce17a49d5c139811f691d1ce085274edf8`. A production projection check for the comparison found zero matches across 2,590 dossier and candidate files and four production application views.
+
+The POSIX ownership and ACL test passed on Linux in a separate mount and network namespace. It exercises the production unit-file installer with the `systemctl` call stubbed. The remaining release evidence includes a frozen candidate run on prospective unseen boards and the final release-qualification review.
+
+### December 5 delayed lock
+
+For `Deribit_BTC_20261205T080000Z`, the production Plan 7 model returned Accept/Put at 00:05:18.283 Beijing time and Dossier recorded `VALID` with contract audit `PASSED`. Two deal invocations recorded four `tracking_quote_stale_or_unsynced` lock failures through 00:07:21.067. The first successful shadow lock at 00:10:09.658 was 291.375 seconds after the decision. The Coordinator's `DECISION_TIMESTAMP_OUT_OF_WINDOW` at 00:10:22.858 correctly enforced the 180-second execution limit. The old receipts do not identify which specific freshness or leg synchrony comparison failed.
+
+The V2.1 scheduled deal path can retry the public quote twice for the same sealed decision after delays of 15 and 30 seconds. It stops these extra attempts when the original execution window or service budget is too short, on success, or when the error changes. The limits and Coordinator eligibility rules remain in force. A controlled stale-quote injection verifies recovery before the original deadline and absence of extra retries when insufficient time remains. It does not establish that a fresh quote was available during the historical interval.
 
 ## 1. Release Verification Philosophy
 

@@ -1233,7 +1233,7 @@ def _resolve_lock_failure_reason(code, failure_hint):
     return 'quote_unavailable'
 
 
-def _link_with_fresh_quote(d, hand, service, plan=None, *, wait_lock_s=3.0):
+def _link_with_fresh_quote(d, hand, service, plan=None, *, wait_lock_s=3.0, retry_immediately=True):
     root = hand / 'tracking'
     saved = optional(root / 'link.json') or _link_blocked(root)
     if saved:
@@ -1267,7 +1267,7 @@ def _link_with_fresh_quote(d, hand, service, plan=None, *, wait_lock_s=3.0):
             except (Blocked, OSError, ValueError, KeyError, TypeError) as exc:
                 ref_err = exc.code if isinstance(exc, Blocked) else type(exc).__name__
         res = link(d, hand, service, plan, _failure_hint=ref_err, _proof_cache=proof_cache)
-        if (res.get('state') == 'LINK_UNVERIFIED'
+        if (retry_immediately and res.get('state') == 'LINK_UNVERIFIED'
                 and ref_err not in {'shadow_handoff_expired', 'contract_expired'}
                 and res.get('reason') not in {'DERIBIT_HTTP_429', 'deribit_rate_limited', 'original_contract_not_found'}
                 and not (optional(root / 'link.json') or _link_blocked(root))):
@@ -1283,6 +1283,33 @@ def _link_with_fresh_quote(d, hand, service, plan=None, *, wait_lock_s=3.0):
                 ref_err2 = exc.code if isinstance(exc, Blocked) else type(exc).__name__
             res = link(d, hand, service, plan, _failure_hint=ref_err2, _proof_cache=proof_cache)
         return res
+
+
+def _link_deal_accept(d, hand, service, plan, service_deadline_mono):
+    result = _link_with_fresh_quote(d, hand, service, plan)
+    if result.get('reason') != 'tracking_quote_stale_or_unsynced':
+        return result
+    expected = load(hand / 'expected.json')
+    if ((expected.get('plan') or {}).get('verdict_interface') != review.instruction.INTERFACE
+            or expected.get('sample') != 'SCHEDULED'):
+        return result
+    decision = load(hand / 'decision.json')
+    live_until = min(expected['expiry_ms'], decision['decided_at_ms'] + exec_contracts.ExecConfig().max_decision_age_ms)
+    # Retry the public quote for the same sealed Accept, while a live admission
+    # is still possible. Between scheduled timer invocations there may be no
+    # other attempt before the live window closes.
+    for delay_s in (15, 30):
+        if live_until - d.clock() <= (delay_s + 5) * 1000:
+            break
+        if service_deadline_mono is not None and service_deadline_mono - time.monotonic() < delay_s + 2 * DEFAULT_SERVICE_HTTP_TIMEOUT_S:
+            break
+        time.sleep(delay_s)
+        if d.clock() >= live_until:
+            break
+        result = _link_with_fresh_quote(d, hand, service, plan, retry_immediately=False)
+        if result.get('reason') != 'tracking_quote_stale_or_unsynced':
+            break
+    return result
 
 
 def _seal_terminal_block(d, hand, reason, *, terminal=True):
@@ -6131,6 +6158,9 @@ def _record_initial_reply(d, hand, call, req, *, result=None, error=None):
     detail = f'{type(error).__name__}: {str(error)[:180]}' if error else 'provider delivery unknown; no reply archived; automatic resend disabled' if result is None else None
     cv_report = (result or {}).get('contract_validation') or (error.contract_validation if is_contract_err else None)
     err_code = 'CONTRACT_VALIDATION_FAILED' if is_contract_err else None
+    if isinstance(error, review.instruction.DeliveryError):
+        err_code = error.code
+        delivery = error.code
     cfg_meta = dict(
         reasoning_effort=reply.get('reasoning_effort') or (req.get('parameters') or {}).get('reasoning_effort'),
         usage=reply.get('usage'),
@@ -6796,7 +6826,7 @@ def _deal_hand(
                                   for case, card in zip(source['cases'], source['cards'])]
                 llm_input = (meta, input_bytes, contracts_pair)
     if link_todo is not None:
-        link_res = _link_with_fresh_quote(d, hand, service, link_todo)
+        link_res = _link_deal_accept(d, hand, service, link_todo, eff_service_deadline)
         result = dict(hand_id=hand.name, status='ALREADY_DECIDED', decision='Accept', link=link_res)
         with _short_writer(d):
             _safe_summary(d, exp['expiry_ms'])
@@ -6895,7 +6925,7 @@ def _deal_hand(
     if fallback_context is not None:
         req_payload['fallback_context'] = dict(fallback_context)
     call = hand / 'api_calls' / attempt_id
-    dossier.publish(call, {
+    dispatch_files = {
         'request.json': dossier.encode(review.sanitize_model_request(req_payload)),
         'dispatch.json': dossier.encode(dict(
             started_at_ms=d.clock(),
@@ -6903,7 +6933,11 @@ def _deal_hand(
             model=active_model,
             timeout_s=call_timeout_s,
         )),
-    })
+    }
+    if verdict_interface == review.instruction.INTERFACE:
+        body = review.instruction.request_body(req_payload)
+        dispatch_files['provider_request.json'] = review.instruction.canonical(body).encode('utf-8')
+    dossier.publish(call, dispatch_files)
     attempt_start_mono = time.monotonic()
     try:
         ai_res = _call_with_supported_kwargs(
@@ -6945,7 +6979,7 @@ def _deal_hand(
             if result['decision'] == 'Accept':
                 c_plan = _recover_condition_plan(hand, load(hand / 'decision.json'))
                 if c_plan:
-                    result['link'] = _link_with_fresh_quote(d, hand, service, c_plan)
+                    result['link'] = _link_deal_accept(d, hand, service, c_plan, eff_service_deadline)
                 else:
                     with _short_writer(d):
                         result['link'] = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
@@ -6995,7 +7029,7 @@ def _deal_hand(
             legacy_plan = ai_res.get('condition_plan') if att['parser'] != dossier.VERDICT_SEAL else None
             c_plan = legacy_plan or _recover_condition_plan(hand, load(hand / 'decision.json'))
             if c_plan:
-                link_res = _link_with_fresh_quote(d, hand, service, c_plan)
+                link_res = _link_deal_accept(d, hand, service, c_plan, eff_service_deadline)
             else:
                 with _short_writer(d):
                     link_res = _seal_terminal_block(d, hand, 'condition_plan_missing', terminal=True)
@@ -8334,6 +8368,13 @@ def export_model_input(hand, *, review_id=None):
         }
         attempt_id = precall_attempt.get('attempt_id')
         req_path = (hand / 'responses' / dossier.key(attempt_id) / 'request.json') if attempt_id else None
+        if req_path is None:
+            dispatched = [p for p in (hand / 'api_calls').glob('*/request.json')
+                          if not p.parent.name.startswith('.') and (p.parent / 'dispatch.json').is_file()]
+            req_path = max(dispatched, key=lambda p: (load(p).get('requested_at_ms') or 0, p.parent.name),
+                           default=None)
+        elif not req_path.is_file():
+            req_path = hand / 'api_calls' / dossier.key(attempt_id) / 'request.json'
         if req_path is not None and req_path.is_file():
             req_bytes = bounded(req_path)
             if isinstance(attempt, dict) and attempt.get('request_sha256') and dossier.sha(req_bytes) != attempt['request_sha256']:

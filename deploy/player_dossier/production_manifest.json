@@ -22,7 +22,12 @@
     "plan_file": "deploy/player_dossier/plan.daily_r16.v2.json",
     "plan_id": "daily_r16@2",
     "anchor_utc": "16:00",
-    "deal_timer_utc": ["16:02", "16:07", "16:12", "16:17"],
+    "deal_timer_utc": [
+      "16:02",
+      "16:07",
+      "16:12",
+      "16:17"
+    ],
     "reply_grace_ms": 1800000,
     "historical_120s_note": "120s deadline applies only to legacy 2026-11-16 receipts; current plan uses 30m reply grace."
   },
@@ -97,14 +102,14 @@
     }
   },
   "p5_release_candidate": {
-    "verdict_interface": "financial-verdict@1",
+    "verdict_interface": "financial-instruction@2",
     "input_profile": "p0_strict@1",
     "mechanical_contract_version": "p2_strict@1",
-    "promotion_plan_file": "deploy/player_dossier/plan.daily_r16.v7_financial_interface.json",
-    "promotion_plan_id": "daily_r16@7",
+    "promotion_plan_file": "deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json",
+    "promotion_plan_id": "daily_r16@8",
     "quiet_cutover_window_utc": "08:35-15:50",
-    "rollback_plan_file": "deploy/player_dossier/plan.daily_r16.v5_p5_native_types.json",
-    "rollback_plan_id": "daily_r16@5",
+    "rollback_plan_file": "deploy/player_dossier/plan.daily_r16.v7_financial_interface.json",
+    "rollback_plan_id": "daily_r16@7",
     "rollback_policy": "After settlement with zero open exposure, orders and commands, roll back the complete release using deploy_release.py and the previous pointer. Preserve historical plans and dossiers.",
     "p5_owned_runtime_files": [
       "tools/astra_player_tracking_v13.py",
@@ -112,7 +117,8 @@
       "tools/astra_player_dossier_v1.py",
       "tools/astra_player_input_v1.py",
       "tools/astra_player_condition_v1.py",
-      "tools/astra_anchor_relative_v1.py"
+      "tools/astra_anchor_relative_v1.py",
+      "tools/astra_financial_instruction.py"
     ],
     "server_native_release": {
       "live_baseline_commit": "2802262aa9c5cba6aca5f4d83f6934a1ebbb7f3e",
@@ -136,7 +142,9 @@
         "deploy/xxproject_server/deploy_release.py": "335bb636d12034ab8e553171fa9c3601acc144a9c0f6aab18489025a48080e53"
       }
     },
-    "restart_required_services_on_deploy": ["astra-workbench-v20.service"],
+    "restart_required_services_on_deploy": [
+      "astra-workbench-v20.service"
+    ],
     "restart_reason": "deploy_release.py installs /opt/xxproject/current atomically and restarts all managed xxproject services/timers including astra-workbench-v20.service.",
     "upstream_workstream_files": [
       "tools/astra_underwriting_discovery_v20.py",
@@ -175,7 +183,10 @@
     },
     "T01": {
       "artifact": "deploy/player_dossier/plan.daily_r16.v2.json",
-      "keys": ["debounce_ms", "cooldown_ms"],
+      "keys": [
+        "debounce_ms",
+        "cooldown_ms"
+      ],
       "summary": "Snapshot documentation values only; sync-open systemd unit does not pass plan JSON and uses Python defaults in astra_player_review_v1.py."
     }
   }

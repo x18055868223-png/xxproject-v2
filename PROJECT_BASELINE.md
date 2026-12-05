@@ -1,5 +1,9 @@
 # PROJECT_BASELINE — First-Principles Mission & Cognitive Baseline
 
+## V2.1.0 qualification status
+
+Production V2.0.5 uses `daily_r16@7`. The development candidate uses `daily_r16@8`, `financial-instruction@2` and `player_initial_system@1.6-underwriting`. It moves initial financial selection out of free-text JSON extraction into one request-bound typed tool and deterministic local admission. Signed-off cognitive comparison, unseen real calls and release qualification are tracked in VALIDATION.md. Candidate source or an isolated experiment package does not identify the running production release.
+
 > **The market sets the price, the workbench observes local state, the AI player makes conditional underwriting choices under explicit rules and quantitative guards, the execution coordinator enforces mechanical boundaries, the capital owner bounds exposure, and the venue settles final cashflows.**
 
 ## 1. System Identity

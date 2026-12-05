@@ -1,12 +1,29 @@
 # ARCHITECTURE — Production Pipeline, Authorities & Module Boundaries
 
+## V2.1 candidate delivery path
+
+The packaged deal and prewarm units select immutable Plan `daily_r16@8`. The request builder loads the cognitive Prompt from `deploy/player_dossier/initial_prompt.json`. The initial market packet, model, attempt, clocks and candidate contracts are bound to the request. `tools/astra_financial_instruction.py` supplies one named Responses function, `deliver_verdict`. It offers only the candidates frozen for that hand. A hand with no candidates offers Reject and Unknown.
+
+The transport records the complete provider event and verifies its model, response identity, finalized arguments and output inventory against observed stream events. The dispatcher also archives the exact provider request body. Only completed calls of the named function carry financial authority. Dossier admission validates every call against the same request-scoped schema. It collapses equivalent instructions, combines distinct audit reasons deterministically for the same responsibility, and withholds admission if any authoritative call is invalid or responsibilities conflict. C and ARD compare byte-for-byte after trimming outer whitespace. The original reply and a deterministic representative preserve the source wording. Differently worded responsibilities require separate evidence of equivalence that this interface does not infer.
+
+`Dossiers.respond` seals the first valid attempt and its condition plan. `decision.json` projects that attempt. Workbench, Tracking and Coordinator operate on the seal and the existing quote, time, capital and order checks. Recovery verifies the seal without rerunning the instruction reducer. Earlier Plan versions retain their own interpretation for old receipts. Neither an unsuccessful tool call nor analysis prose invokes that interpretation for Plan 8.
+
+| Observed delivery | Local result |
+| --- | --- |
+| All completed calls agree on the same valid responsibility | Seal one immutable attempt. Accept proceeds to quote lock. Reject or Unknown completes the hand without an entry request. |
+| A completed call is malformed, its candidate was never offered, or a second call changes the responsibility | Preserve the response and record a delivery error. No entry request or automatic reinterpretation. |
+| The provider confirms an output-token limit before complete financial delivery | Use the existing bounded recovery policy if the reply window and budget permit. |
+| Explicit 429 or 503/529 overload before any receipt | Use the existing cooldown and bounded recovery policy. |
+| Missing terminal event or local timeout | Preserve available evidence as ambiguous. No automatic resend. |
+| Committed decision with a missing projection or lock | Recover the projection from the seal and continue from the existing decision. |
+
 ## 1. End-to-End Business Chain
 
 1. **Observation & Market Archive (`astra_signal_producer_v1.py`, `astra_kpf_light_v1.py`, `astra_map_data_server_v24.py`, `astra_research_archive_v1.py`)**:
    - Consumes read-only FMZ signal snapshots (`neutral_regulation_demo_fmz.py` v2.0.7, `read_only_demo=True`), Deribit books/index/options chain, KPF light metrics, and MAP levels into `/var/lib/xxproject/research_archive`.
 2. **Prewarm & Scheduled Deal (`astra_player_tracking_v13.py` `prewarm` / `auto-deal`, `astra_player_dossier_v1.py`)**:
-   - Daily schedule follows active plan `daily_r16@7` (`deploy/player_dossier/plan.daily_r16.v7_financial_interface.json`, effective `2026-12-04T16:00:00Z`).
-   - `15:50Z`: `prewarm` validates archive readability, compatibility of `plan.daily_r16.v7_financial_interface.json` against `shadow_dossiers/plans/`, and readiness.
+   - Deployed V2.0.5 uses `daily_r16@7`. The V2.1 package selects `daily_r16@8` without overwriting historical plans.
+   - At 15:50 UTC `prewarm` validates archive readability, the configured Plan against `shadow_dossiers/plans/`, and readiness.
    - `16:02Z–16:17Z`: `auto-deal` builds frozen `evidence/{input.md, source.json, identity.json}`, requests the AI player under strict `p0_strict@1` / `p2_strict@1` contracts, and sends the exact request under `financial-verdict@1`. Dossier admission binds the reply to the frozen candidates and generates the canonical M1 condition.
    - Historical missed slots (`> deal_grace_ms`) are never backfilled automatically.
 3. **Quote-Lock Handoff & Tracking (`astra_player_tracking_v13.py`, `astra_workbench_v20.py`, `astra_locked_candidate_store_v1.py`)**:

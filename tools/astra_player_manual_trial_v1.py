@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover - Windows
     pwd = None  # type: ignore[assignment]
 
 DEFAULT_TOOLS_DIR = Path(__file__).resolve().parent
-DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v7_financial_interface.json")
+DEFAULT_PLAN = Path("/opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json")
 DEFAULT_ARCHIVE = Path("/var/lib/xxproject/research_archive")
 DEFAULT_LLM_ENV = Path("/etc/signal-audit/llm.env")
 DEFAULT_WORKBENCH_ENV = Path("/etc/signal-audit/workbench-v20.env")

@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import wraps
 import hashlib
 import json
 import os
@@ -18,12 +19,14 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 try:
+    from . import astra_financial_instruction as instruction
     from . import astra_commercial_math_v17 as cash, astra_evidence_qual_v1 as evidence_qual
     from . import astra_level_behaviour_v1 as levels
     from . import astra_player_condition_v1 as condition, astra_player_input_v1 as player
     from . import astra_research_archive_v1 as archive
     from . import astra_underwriting_v20 as underwriting
 except ImportError:
+    import astra_financial_instruction as instruction
     import astra_commercial_math_v17 as cash
     import astra_evidence_qual_v1 as evidence_qual
     import astra_level_behaviour_v1 as levels
@@ -99,7 +102,8 @@ def verify_execution_verdict(hand, episode, decision, link, frozen):
     """Verify new-format verdicts at Coordinator admission using the existing lock proof."""
     expected_path = hand / 'expected.json'
     expected = read(expected_path) if expected_path.is_file() else {}
-    if not (decision.get('parser') == VERDICT_SEAL or 'verdict_sha256' in decision or 'verdict_seal' in expected):
+    typed = (expected.get('plan') or {}).get('verdict_interface') == instruction.INTERFACE
+    if not (typed or decision.get('parser') == VERDICT_SEAL or 'verdict_sha256' in decision or 'verdict_seal' in expected):
         req_path = hand / 'responses' / key(decision['attempt_id']) / 'request.json' if decision.get('attempt_id') else None
         if req_path is None or not req_path.is_file() or 'verdict_seal' not in read(req_path):
             return
@@ -107,7 +111,7 @@ def verify_execution_verdict(hand, episode, decision, link, frozen):
         from . import astra_player_tracking_v13 as tracking
     else:
         import astra_player_tracking_v13 as tracking
-    proof, _ = tracking.request_proof(hand)
+    proof, request = tracking.request_proof(hand)
     origin = proof['origin']
     binding = mechanical_condition_binding(episode, frozen)
     if (proof['decision'] != decision or origin != link.get('origin') or origin['dossier_episode_id'] != episode.name
@@ -115,6 +119,12 @@ def verify_execution_verdict(hand, episode, decision, link, frozen):
             or binding['condition_sha256'] != origin['condition_sha256']
             or frozen['contract'] != tracking.contract_fields(proof['contract'])):
         raise ValueError('frozen execution handoff identity mismatch')
+    if typed:
+        t0 = hand / 'tracking' / 't0'
+        expected_condition = tracking.condition_at_t0(proof, request['condition'],
+            read(t0 / 'point.json')['candidate']['snapshot'], read(t0 / 'identity.json')['locked_at_ms'])
+        if encode(frozen) != encode(expected_condition):
+            raise ValueError('frozen execution conditions differ from sealed responsibility at T0')
 
 
 def key(value):
@@ -198,7 +208,8 @@ def verify_frozen_verdict(hand, attempt, raw):
     req_path = bundle / 'request.json'
     req_bytes = req_path.read_bytes() if req_path.is_file() else None
     request = json.loads(req_bytes) if req_bytes is not None else {}
-    if (seal != VERDICT_SEAL and 'verdict_sha256' not in attempt
+    if ((expected.get('plan') or {}).get('verdict_interface') != instruction.INTERFACE
+            and seal != VERDICT_SEAL and 'verdict_sha256' not in attempt
             and 'verdict_seal' not in expected and 'verdict_seal' not in request):
         return None
     if (seal != VERDICT_SEAL or attempt.get('hand_id') != hand.name
@@ -298,6 +309,16 @@ def writer(root, *, timeout_s: float = 0.0):
         yield  # closing the descriptor also releases the lock after process failure
 
 
+def _serialize_admission(method):
+    @wraps(method)
+    def admitted(self, hand, *args, **kwargs):
+        if not hand.is_dir():
+            raise ValueError('response hand does not exist')
+        with writer(hand, timeout_s=60):
+            return method(self, hand, *args, **kwargs)
+    return admitted
+
+
 def public(method, **params):
     if method not in {'get_instruments', 'get_index_chart_data', 'get_delivery_prices'}:
         raise ValueError('unsupported market data endpoint')
@@ -310,22 +331,7 @@ DAILY_SCHEDULES = {
     'r2': (14 * 60 * MINUTE, 18 * 60 * MINUTE),
     'r16': (16 * 60 * MINUTE, 16 * 60 * MINUTE),
 }
-ACTIVE_PLAYER_PLAN_FILENAME = 'plan.daily_r16.v7_financial_interface.json'
-PLAYER_PLAN_FALLBACK_ORDER = (
-    ACTIVE_PLAYER_PLAN_FILENAME,
-    'plan.daily_r16.v6_financial_verdict.json',
-    'plan.daily_r16.v3_p5.json',
-    'plan.daily_r16.v2.json',
-)
-
-
-def resolve_active_player_plan_name(available_names) -> str:
-    """Resolve the active player plan filename using the single canonical fallback order."""
-    names = set(available_names)
-    for cand in PLAYER_PLAN_FALLBACK_ORDER:
-        if cand in names:
-            return cand
-    return PLAYER_PLAN_FALLBACK_ORDER[0]
+ACTIVE_PLAYER_PLAN_FILENAME = 'plan.daily_r16.v8_financial_instruction.json'
 
 
 def check_plan_compatibility(root, plan, *, now_ms=None):
@@ -1216,6 +1222,7 @@ class Dossiers:
             write(path, encode(dict(data, recorded_at_ms=self.clock())))
         return path
 
+    @_serialize_admission
     def respond(self, hand, attempt, status, raw=None, annotation=None, *, model=None, configuration=None,
                 requested=None, decided=None, channel='MANUAL_IMPORT', error=None, request_payload=None,
                 full_raw=None, condition_plan=None, prompt_version=None, system_sha256=None,
@@ -1335,10 +1342,31 @@ class Dossiers:
                         if any(sibling['status'] == 'VALID' for sibling in siblings):
                             status, record_error = 'LATE', 'verdict_already_selected'
                         else:
-                            receipt = review_mod.parse_initial_reply(
-                                {**delivered, 'text': raw.decode('utf-8'), 'model': model}, dict(request_payload),
-                                contracts=contracts_pair,
-                            )
+                            if verdict_interface == instruction.INTERFACE:
+                                if (channel != 'API_AUTO' or model != request_payload['model']
+                                        or delivered.get('model') != model or requested is None or decided is None
+                                        or delivered.get('decided_at_ms') != decided
+                                        or delivered.get('request_identity') != request_payload['body_sha256']
+                                        or delivered.get('request_body_sha256') != request_payload['provider_body_sha256']):
+                                    raise ValueError('typed receipt lacks the dispatched request or completion provenance')
+                                if sha((call / 'provider_request.json').read_bytes()) != delivered['request_body_sha256']:
+                                    raise ValueError('archived provider request differs from dispatched body')
+                                terminal = instruction.decode(raw)
+                                response = terminal['response']
+                                if (response.get('model') != model or not response.get('id')
+                                        or terminal['type'] not in instruction.TERMINALS
+                                        or instruction.TERMINALS[terminal['type']] != response.get('status')):
+                                    raise instruction.DeliveryError('DELIVERY_PROTOCOL_ERROR', 'invalid provider terminal')
+                                catalog = instruction.candidates(contracts_pair, meta['input_sha256'], hand.name)
+                                chosen, terms = instruction.reduce_response(response, catalog)
+                                receipt = dict(decision=chosen, condition_plan=terms,
+                                    contract_validation=dict(status='PASSED',audit_scope='FINANCIAL_INSTRUCTION',
+                                                             provider_response_id=response['id']))
+                            else:
+                                receipt = review_mod.parse_initial_reply(
+                                    {**delivered, 'text': raw.decode('utf-8'), 'model': model}, dict(request_payload),
+                                    contracts=contracts_pair,
+                                )
                             judgment = receipt['decision']
                             if annotation is not None and annotation != judgment:
                                 raise ValueError('stored judgment differs from the authoritative reply')
@@ -1347,6 +1375,8 @@ class Dossiers:
                                 raise ValueError('condition plan differs from the authoritative reply')
                             condition_plan, eff_cv = bound, receipt['contract_validation']
                             declared['contract_validation_status'] = eff_cv['status']
+                    except instruction.DeliveryError as exc:
+                        status, record_error, eff_error_code = 'PARSE_FAILED', str(exc), exc.code
                     except review_mod.TruncatedInitialReply as exc:
                         status, record_error = 'PARSE_FAILED', str(exc)
                         eff_error_code = 'OUTPUT_TRUNCATED'
@@ -2700,7 +2730,7 @@ def hand_contract_pair(hand):
             for case, card in zip(source['cases'], source['cards']) if card['side'] in {'put', 'call'}}
 
 
-def verify_financial_hand_request(hand, attempt_id, request, contracts, verdict_interface):
+def verify_financial_hand_request(hand, attempt_id, request, contracts, verdict_interface, *, sealed=False):
     if __package__:
         from . import astra_player_review_v1 as review
     else:
@@ -2709,15 +2739,16 @@ def verify_financial_hand_request(hand, attempt_id, request, contracts, verdict_
             or not review.uses_financial_verdict(verdict_interface=verdict_interface)
             or request.get('stage') != 'initial' or request.get('fidelity') != 'EXACT'):
         raise ValueError('request interface or provenance differs from frozen hand')
-    review.verify_financial_request(request)
+    review.verify_financial_request(request, verify_provider_body=not sealed)
     metadata = request.get('metadata') or {}
     context = dict(dossier_id=hand.parent.parent.name, hand_id=hand.name, attempt_id=attempt_id)
     if metadata.get('initial_context') != context:
         raise ValueError('request dossier, hand or attempt identity differs')
     evidence_bytes = (hand / 'evidence' / 'input.md').read_bytes()
-    expected_text = review._initial_user_content(evidence_bytes.decode('utf-8'), contracts)
-    if request.get('packet_hash') != sha(evidence_bytes) or request['messages'][1]['content'] != expected_text:
+    if request.get('packet_hash') != sha(evidence_bytes):
         raise ValueError('request packet differs from frozen hand')
+    if not sealed and request['messages'][1]['content'] != review._initial_user_content(evidence_bytes.decode('utf-8'), contracts):
+        raise ValueError('request text differs from frozen hand')
     reference = metadata.get('contract_pair') or {}
     if set(reference) != set(contracts) or any(
         reference[side].get('side', side) != side
@@ -2734,7 +2765,7 @@ def saved_financial_request(hand, attempt, contracts, verdict_interface):
             or attempt.get('request_sha256') != sha(req_bytes)):
         raise ValueError('request identity mismatch')
     request = json.loads(req_bytes)
-    verify_financial_hand_request(hand, attempt['attempt_id'], request, contracts, verdict_interface)
+    verify_financial_hand_request(hand, attempt['attempt_id'], request, contracts, verdict_interface, sealed=True)
     if any(request.get(k) != attempt.get(k) for k in ('prompt_version', 'system_sha256', 'input_profile', 'requested_at_ms')):
         raise ValueError('request provenance differs from selected attempt')
     return request

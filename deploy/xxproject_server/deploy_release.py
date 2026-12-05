@@ -1436,12 +1436,17 @@ def _check_execution_deploy_safety(
         raise RuntimeError(f"UNSAFE_EXECUTION_STATE: health_fresh_unreachable:{exc}") from exc
     if status != 200 or not isinstance(data, dict) or data.get("ok") is not True:
         raise RuntimeError(f"UNSAFE_EXECUTION_STATE: health_fresh_failed status={status} payload={data}")
+    counts = ("open_positions_count", "open_orders_count", "active_or_unknown_commands_count")
+    if ("active_unsettled_episode" not in data
+            or any(type(data.get(field)) is not int or data[field] < 0 for field in counts)):
+        raise RuntimeError("UNSAFE_EXECUTION_STATE: incomplete or invalid execution inventory")
+    episode = data["active_unsettled_episode"]
+    if episode is not None and episode is not False and not episode:
+        raise RuntimeError("UNSAFE_EXECUTION_STATE: invalid unsettled episode identity")
     if (
         data.get("safe_for_deploy") is not True
-        or int(data.get("open_positions_count") or 0) > 0
-        or int(data.get("open_orders_count") or 0) > 0
-        or int(data.get("active_or_unknown_commands_count") or 0) > 0
-        or bool(data.get("active_unsettled_episode"))
+        or any(data[field] > 0 for field in counts)
+        or bool(episode)
     ):
         if (
             allow_active_episode_hotfix

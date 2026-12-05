@@ -1508,7 +1508,7 @@ def test_financial_verdict_deal_to_coordinator(tmp_path, monkeypatch, action, si
     wb, archive, root, _, _, expiry, _, sync_market = p5_e2e._setup_nov26_workbench_and_archive(
         tmp_path, monkeypatch, clock=clk,
     )
-    template = dossier.read(ROOT / "deploy/player_dossier" / dossier.ACTIVE_PLAYER_PLAN_FILENAME)
+    template = dossier.read(ROOT / "deploy/player_dossier" / "plan.daily_r16.v7_financial_interface.json")
     plan = dict(template, effective_at_ms=slot, plan_id="isolated-slot@107")
     version, current_prompt = review.active_initial_prompt()
     evolved_prompt = current_prompt + "\n以你认为清晰的方式组织分析，不改变金融判断。"
@@ -1742,7 +1742,7 @@ def _run_frozen_reply_simulation(tmp_path, monkeypatch, label, side, request_has
     wb.config.expiry_gamma_enabled = False
     write_fmz(snapshots, native_gate(ts=now[0] - 1_000), now=now[0])
     d = dossier.Dossiers(wb.config.shadow_dossier_root, clock=lambda: now[0], require_reply_provenance=True)
-    plan = dossier.read(ROOT / "deploy" / "player_dossier" / dossier.ACTIVE_PLAYER_PLAN_FILENAME)
+    plan = dossier.read(ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v7_financial_interface.json")
     hand = d.expect(expiry, "SCHEDULED", plan=dict(plan, effective_at_ms=slot), slot=slot)
     md = frozen_hand["input"].encode("utf-8")
     assert dossier.sha(md) == receipt["input_sha256"]
@@ -2003,7 +2003,7 @@ def test_financial_verdict_retries_only_confirmed_recoverable_delivery(tmp_path,
     wb, archive, root, _, _, expiry, _, sync_market = p5_e2e._setup_nov26_workbench_and_archive(
         tmp_path, monkeypatch, clock=now,
     )
-    plan = dossier.read(ROOT / "deploy/player_dossier" / dossier.ACTIVE_PLAYER_PLAN_FILENAME)
+    plan = dossier.read(ROOT / "deploy/player_dossier" / "plan.daily_r16.v7_financial_interface.json")
     plan = dict(plan, effective_at_ms=slot, plan_id="isolated-verdict-retry")
     sync_market()
     wb.refresh(now_ms=now[0], record_daily=False)

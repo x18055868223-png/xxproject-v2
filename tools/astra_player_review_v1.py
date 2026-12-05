@@ -15,10 +15,12 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 
 try:
+    from . import astra_financial_instruction as instruction
     from . import astra_evidence_qual_v1 as evidence_qual
     from . import astra_player_dossier_v1 as dossier
     from . import signal_llm_review
 except ImportError:
+    import astra_financial_instruction as instruction
     import astra_evidence_qual_v1 as evidence_qual
     import astra_player_dossier_v1 as dossier
     import signal_llm_review
@@ -146,7 +148,7 @@ ACTIVE_INITIAL_PROMPT = Path(__file__).resolve().parents[1] / "deploy/player_dos
 
 def uses_financial_verdict(version=None, *, verdict_interface=None):
     if verdict_interface is not None:
-        if verdict_interface != FINANCIAL_VERDICT_INTERFACE:
+        if verdict_interface not in (instruction.INTERFACE, FINANCIAL_VERDICT_INTERFACE):
             raise ValueError(f"unsupported verdict_interface: {verdict_interface!r}")
         return True
     # Compatibility for frozen requests written before the interface was recorded.
@@ -854,6 +856,11 @@ def build_initial_request_payload(
     payload["messages_sha256"] = _sha256_canonical_json(payload["messages"])
     if verdict_interface is not None:
         payload["verdict_interface"] = verdict_interface
+    if verdict_interface == instruction.INTERFACE and fidelity == "EXACT":
+        if not payload["parameters"]["stream"] or not thinking or not reasoning_effort:
+            raise ValueError("financial instruction requires a streaming reasoning model")
+        payload["endpoint"] = instruction.responses_endpoint(endpoint or DEFAULT_CHAT_ENDPOINT)
+        payload["provider_body_sha256"] = instruction.digest(instruction.request_body(payload))
     payload["body_sha256"] = _initial_body_sha256(payload)
     if eff_input_profile is not None:
         payload["input_profile"] = eff_input_profile
@@ -868,10 +875,12 @@ def _initial_body_sha256(payload):
     if "verdict_interface" in payload:
         body.update(verdict_interface=payload["verdict_interface"], packet_hash=payload.get("packet_hash"),
                     initial_context=(payload.get("metadata") or {}).get("initial_context"))
+    if payload.get("verdict_interface") == instruction.INTERFACE and payload.get("fidelity") == "EXACT":
+        body.update(provider_body_sha256=payload["provider_body_sha256"], endpoint=payload["endpoint"])
     return _sha256_canonical_json(body)
 
 
-def verify_financial_request(payload):
+def verify_financial_request(payload, *, verify_provider_body=True):
     messages = payload.get("messages")
     version = payload.get("prompt_version")
     if (not isinstance(version, str) or not version.strip()
@@ -888,6 +897,9 @@ def verify_financial_request(payload):
     }
     if any(payload.get(field) != value for field, value in hashes.items()):
         raise ValueError("initial request digest mismatch")
+    if verify_provider_body and payload.get("verdict_interface") == instruction.INTERFACE:
+        if payload["provider_body_sha256"] != instruction.digest(instruction.request_body(payload)):
+            raise ValueError("typed provider request digest mismatch")
 
 
 def build_hold_review_request_payload(
@@ -1066,6 +1078,27 @@ def decide_initial_hand(
         packet_hash=packet_hash,
         fidelity="EXACT",
     )
+    if req_payload.get("verdict_interface") == instruction.INTERFACE:
+        if req_payload.get("fidelity") != "EXACT":
+            raise ValueError("dispatch requires an exact frozen request")
+        verify_financial_request(req_payload)
+        reservation = budget.reserve(count=1, role=budget_role, packet_hash=packet_hash, provider="deepseek",
+                                     model=model) if budget is not None else {}
+        result = None
+        try:
+            if transport is None:
+                result = instruction.post_response(req_payload, api_key, timeout_s,
+                    signal_llm_review._resolve_stream_idle_timeout(None, timeout_s), on_partial)
+            else:
+                result = _invoke_transport(transport, api_key, model, instruction.request_body(req_payload),
+                                           timeout_s, req_payload["endpoint"])
+            if on_response is not None:
+                on_response(result)
+        finally:
+            if budget is not None:
+                budget.complete(reservation.get("reservation_id"), "HTTP_OK" if result else "HTTP_ERROR",
+                                usage=(result or {}).get("usage") or {})
+        return result
     effective_retries = (0 if float(timeout_s) >= 300 else 1) if retries is None else retries
     llm_result = call_chat_llm(
         req_payload["messages"],
