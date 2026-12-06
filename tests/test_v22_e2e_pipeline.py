@@ -173,7 +173,7 @@ def test_e2e_v22_deal_to_hold_review_dual_proof_revoke_and_settlement(tmp_path: 
                     "key_facts": {
                         "min_buffer_usd": "4000" if v == "HOLD" else "0",
                         "path_summary": "平稳震荡" if v == "HOLD" else "放量触及58000短腿",
-                        "c_basis": "买流转负" if v == "REVOKE" else "买流保持稳定",
+                        "c_basis": "买流转负 [E_FLOW_4H]" if v == "REVOKE" else "买流保持稳定",
                     },
                     "public_reply": f"Hold review verdict={v}",
                 },
@@ -280,7 +280,16 @@ def test_e2e_v22_deal_to_hold_review_dual_proof_revoke_and_settlement(tmp_path: 
                 index_points=[(es_ts + 150_000, 58_000)],
                 llm_config=llm_cfg,
                 spot_usd=D("58000"),
-                extra_evidence_summary="Taker buy flow turned net negative.",
+                qualified_evidence=[
+                    {
+                        "ref_id": "E_FLOW_4H",
+                        "channel": "spot_flow",
+                        "source": "binance_spot_aggtrades",
+                        "asof_ms": es_ts + 150_000,
+                        "available_at_ms": es_ts + 151_000,
+                        "summary": "fast_4h BTCUSDT cvd=-420.00 BTC ret=-2.10%",
+                    }
+                ],
                 clock=lambda: es_ts + 155_000,
             )
             assert r_auth["status"] == "AI_REVOKE_AUTHORIZED"

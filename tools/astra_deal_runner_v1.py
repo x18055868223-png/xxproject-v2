@@ -162,41 +162,49 @@ def _reduce_and_seal_saved_reply(
     }
 
 
-def _is_hand_freeze_complete(hand_dir: Path) -> bool:
-    """Single authoritative freeze-commit boundary: expected.json committed last & hashes match."""
-    exp = _read_optional(hand_dir / "expected.json")
+def _freeze_state(hand_dir: Path) -> str:
+    """Classify committed freeze state: UNCOMMITTED, COMMITTED_VALID, or COMMITTED_CORRUPT."""
+    exp_path = hand_dir / "expected.json"
+    if not exp_path.exists():
+        return "UNCOMMITTED"
+    exp = _read_optional(exp_path)
     if not isinstance(exp, dict) or exp.get("hand_id") != hand_dir.name:
-        return False
+        return "COMMITTED_CORRUPT"
     exp_ms = exp.get("expiry_ms")
     if type(exp_ms) is not int or exp_ms <= 0:
-        return False
+        return "COMMITTED_CORRUPT"
     ev_dir = hand_dir / "evidence"
     input_path = ev_dir / "input.md"
     source_path = ev_dir / "source.json"
     id_doc = _read_optional(ev_dir / "identity.json")
     if not (input_path.is_file() and source_path.is_file() and isinstance(id_doc, dict)):
-        return False
+        return "COMMITTED_CORRUPT"
     in_sha = id_doc.get("input_sha256")
     src_sha = id_doc.get("source_sha256")
     if not (isinstance(in_sha, str) and in_sha and isinstance(src_sha, str) and src_sha):
-        return False
+        return "COMMITTED_CORRUPT"
     try:
         input_bytes = input_path.read_bytes()
         source_bytes = source_path.read_bytes()
         src_obj = json.loads(source_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return False
+        return "COMMITTED_CORRUPT"
     if not isinstance(src_obj, dict):
-        return False
+        return "COMMITTED_CORRUPT"
     if not (seal.sha_matches(input_bytes, in_sha) and seal.sha_matches(source_bytes, src_sha)):
-        return False
+        return "COMMITTED_CORRUPT"
     exp_in_sha = exp.get("evidence_input_sha256")
     if exp_in_sha is not None and exp_in_sha != in_sha:
-        return False
+        return "COMMITTED_CORRUPT"
     exp_src_sha = exp.get("evidence_source_sha256")
     if exp_src_sha is not None and exp_src_sha != src_sha:
-        return False
-    return True
+        return "COMMITTED_CORRUPT"
+    return "COMMITTED_VALID"
+
+
+def _is_hand_freeze_complete(hand_dir: Path) -> bool:
+    """Single authoritative freeze-commit boundary: expected.json committed last & hashes match."""
+    return _freeze_state(hand_dir) == "COMMITTED_VALID"
 
 
 def _frozen_evidence_dir_write(
@@ -213,8 +221,11 @@ def _frozen_evidence_dir_write(
 ) -> Path:
     """Write evidence contents then commit `expected.json` LAST so partial crashes never leave unrecoverable hands."""
     hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
-    if _is_hand_freeze_complete(hand_dir):
+    fstate = _freeze_state(hand_dir)
+    if fstate == "COMMITTED_VALID":
         return hand_dir
+    if fstate == "COMMITTED_CORRUPT":
+        raise ValueError(f"FROZEN_EVIDENCE_CORRUPT:{hand_dir.name}")
     ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
     ev_dir = hand_dir / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -463,7 +474,10 @@ def _advance_hand_locked(
             "action": verified["attempt"]["judgment"]["action"],
         }
 
-    if not _is_hand_freeze_complete(hand_dir):
+    fstate = _freeze_state(hand_dir)
+    if fstate == "COMMITTED_CORRUPT":
+        return {"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hand_dir.name}
+    if fstate != "COMMITTED_VALID":
         return {"status": "INCOMPLETE_FROZEN_EVIDENCE", "hand_id": hand_dir.name}
 
     expected = _read_optional(hand_dir / "expected.json")
@@ -682,6 +696,10 @@ def freeze_and_advance_hand(
             )
     except BlockingIOError:
         return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
+    except ValueError as exc:
+        if str(exc).startswith("FROZEN_EVIDENCE_CORRUPT"):
+            return {"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hand_dir.name}
+        raise
     return advance_hand(
         hand_dir,
         llm_config=llm_config,
@@ -746,13 +764,19 @@ def main(argv: list[str] | None = None) -> int:
     now_ms = int(time.time() * 1000)
     due_slots = _due_scheduled_slots(plan_doc, now_ms) if not args.hand_dir else []
     targets = [Path(args.hand_dir)] if args.hand_dir else _find_pending_hands(root_path)
+    corrupt_results: list[dict[str, Any]] = []
     scheduled_new: list[tuple[int, int, str, str, Path]] = []
     for slot_ms, expiry_ms in due_slots:
         exp_dt = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc)
         did = f"Deribit_BTC_{exp_dt:%Y%m%dT%H%M%SZ}"
         hid = seal.identity("hand", "Deribit", "BTC", expiry_ms, "SCHEDULED", slot_ms)
         hdir = root_path / "dossiers" / did / "hands" / hid
-        if not (hdir / "decision.json").is_file() and not _is_hand_freeze_complete(hdir):
+        if (hdir / "decision.json").is_file():
+            continue
+        fstate = _freeze_state(hdir)
+        if fstate == "COMMITTED_CORRUPT":
+            corrupt_results.append({"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hid, "dossier_id": did})
+        elif fstate == "UNCOMMITTED":
             scheduled_new.append((slot_ms, expiry_ms, did, hid, hdir))
     if args.dry_run:
         print(json.dumps({
@@ -762,9 +786,13 @@ def main(argv: list[str] | None = None) -> int:
             "schedule_version": (plan_doc or {}).get("version") if isinstance(plan_doc, Mapping) else None,
             "pending_hands": [str(p) for p in targets],
             "due_scheduled_hands": [str(row[4]) for row in scheduled_new],
+            "corrupt_hands": [r["hand_id"] for r in corrupt_results],
         }, ensure_ascii=False))
         return 0
     if not targets and not scheduled_new:
+        if corrupt_results:
+            print(json.dumps({"status": "FROZEN_EVIDENCE_CORRUPT", "results": corrupt_results}, ensure_ascii=False))
+            return 0
         print(json.dumps({"status": "IDLE", "pending_hands": 0}, ensure_ascii=False))
         return 0
 
@@ -775,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
 
     wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
     archive_root = Path(args.archive) if args.archive else None
-    results = []
+    results = list(corrupt_results)
     for slot_ms, expiry_ms, did, hid, hdir in scheduled_new:
         try:
             src_doc = _collect_scheduled_market_cases(

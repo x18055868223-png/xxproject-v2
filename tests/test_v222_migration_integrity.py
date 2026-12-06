@@ -433,6 +433,7 @@ def test_sec5_freeze_crash_and_mp_race(
             (ev_dir / "identity.json").write_bytes(
                 seal.encode({"input_sha256": seal.sha(in_b), "source_sha256": seal.sha(src_b), "hand_frozen_at_ms": now_ms})
             )
+        assert deal_runner._freeze_state(hdir) == "UNCOMMITTED"
         assert deal_runner._is_hand_freeze_complete(hdir) is False
         assert deal_runner._find_pending_hands(dos_c) == []
         adv = deal_runner.advance_hand(
@@ -553,10 +554,207 @@ def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Pa
     with _responses_server(_revoke_script) as (ep_url, posted):
         cfg = {"endpoint": ep_url, "api_key": "k", "model": "gpt-test", "timeout_s": 5}
 
+        assert seal.verify_sealed_hand_decision(decs[0].parent)["decision"]["attempt_id"]
+
+
+def test_sec5_post_commit_freeze_corruption_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Committed freeze (expected.json exists) with missing/tampered evidence MUST fail closed with 0 overwrites/POSTs."""
+    from tools import cognitive
+
+    now_ms = int(time.time() * 1000)
+    slot_ms = now_ms - 20_000
+    expiry_ms = slot_ms + 57_600_000
+    plan_file = _write_plan_for_slot(tmp_path, "pc.json", slot_ms)
+    exp_dt = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc)
+    did = f"Deribit_BTC_{exp_dt:%Y%m%dT%H%M%SZ}"
+    hid = seal.identity("hand", "Deribit", "BTC", expiry_ms, "SCHEDULED", slot_ms)
+
+    put_ok = _make_p0_case(
+        side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms,
+    )
+    call_ok = _make_p0_case(
+        side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+        short_strike=66_000, long_strike=68_000, expiry_ms=expiry_ms, now_ms=now_ms,
+    )
+    arch = tmp_path / "ac"
+    _write_archive_case(arch, slot_ms, "put", put_ok)
+    _write_archive_case(arch, slot_ms, "call", call_ok)
+    plugin = cognitive.get_plugin("default_v1")
+    source_doc = {"cases": [put_ok, call_ok], "cards": [], "received_at_ms": now_ms}
+
+    def _snapshot_tree(root_dir: Path) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(root_dir)): p.read_bytes()
+            for p in sorted(root_dir.rglob("*"))
+            if p.is_file() and p.name != seal.HAND_LOCK_FILENAME
+        }
+
+    with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, posted):
+        monkeypatch.setenv("LLM_API_KEY", "test-key")
+        monkeypatch.setenv("LLM_BASE_URL", ep_url)
+        monkeypatch.setenv("LLM_MODEL", "gpt-test")
+        cfg = {"endpoint": ep_url, "api_key": "test-key", "model": "gpt-test", "timeout_s": 5}
+        prompt_spec = {"prompt_version": "v22", "system_prompt": "test"}
+
+        # Case A: expected.json exists, input.md bytes corrupted post-commit
+        dos_a = tmp_path / "da"
+        h_a = deal_runner._frozen_evidence_dir_write(
+            dos_a, dossier_id=did, hand_id=hid, expiry_ms=expiry_ms, source=source_doc,
+            plugin=plugin, now_ms=now_ms, slot_ms=slot_ms, plan_doc=json.loads(plan_file.read_text(encoding="utf-8")),
+        )
+        assert deal_runner._freeze_state(h_a) == "COMMITTED_VALID"
+        (h_a / "evidence" / "input.md").write_bytes(b"TAMPERED_INPUT")
+        snap_a = _snapshot_tree(h_a)
+
+        assert deal_runner._freeze_state(h_a) == "COMMITTED_CORRUPT"
+        assert deal_runner._is_hand_freeze_complete(h_a) is False
+        assert deal_runner._find_pending_hands(dos_a) == []
+        assert deal_runner.advance_hand(h_a, llm_config=cfg, prompt_spec=prompt_spec, clock=lambda: now_ms + 500)["status"] == "FROZEN_EVIDENCE_CORRUPT"
+        assert deal_runner.freeze_and_advance_hand(
+            dos_a, dossier_id=did, hand_id=hid, expiry_ms=expiry_ms, source=source_doc,
+            plugin=plugin, llm_config=cfg, clock=lambda: now_ms + 500, slot_ms=slot_ms,
+        )["status"] == "FROZEN_EVIDENCE_CORRUPT"
+        assert deal_runner.main([
+            "--root", str(dos_a), "--archive", str(arch), "--workbench-url", "none",
+            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+        ]) == 0
+        assert _snapshot_tree(h_a) == snap_a
+        assert not (h_a / "decision.json").exists()
+        assert len(posted) == 0
+
+        # Case B: expected.json exists, source.json deleted post-commit
+        dos_b = tmp_path / "db"
+        h_b = deal_runner._frozen_evidence_dir_write(
+            dos_b, dossier_id=did, hand_id=hid, expiry_ms=expiry_ms, source=source_doc,
+            plugin=plugin, now_ms=now_ms, slot_ms=slot_ms, plan_doc=json.loads(plan_file.read_text(encoding="utf-8")),
+        )
+        (h_b / "evidence" / "source.json").unlink()
+        snap_b = _snapshot_tree(h_b)
+
+        assert deal_runner._freeze_state(h_b) == "COMMITTED_CORRUPT"
+        assert deal_runner.main([
+            "--root", str(dos_b), "--archive", str(arch), "--workbench-url", "none",
+            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+        ]) == 0
+        assert _snapshot_tree(h_b) == snap_b
+        assert not (h_b / "decision.json").exists()
+        assert len(posted) == 0
+
+
+def _make_wb_view(
+    *,
+    now_ms: int,
+    flow_end_ms: int,
+    expiry_ms: int,
+    pin_computed_ms: int,
+    pin_stale: bool = False,
+    flow_gap: bool = False,
+    flow_bar_complete: bool = True,
+) -> dict[str, Any]:
+    return {
+        "updated_at_ms": now_ms,
+        "market_context": {
+            "market_facts": {
+                "volume_price": {
+                    "micro_flow": {
+                        "fast_4h": {
+                            "data_ready": True,
+                            "symbol": "BTCUSDT",
+                            "source": "binance_spot_aggtrades",
+                            "cvd_unit": "BTC",
+                            "cvd_sum": -420.5,
+                            "momentum_return_pct": -2.15,
+                            "bar_complete": flow_bar_complete,
+                            "gap": flow_gap,
+                            "window_start_ms": flow_end_ms - 4 * 3_600_000,
+                            "end_ts_ms": flow_end_ms,
+                            "available_at_ms": flow_end_ms,
+                        }
+                    }
+                }
+            }
+        },
+        "expiry_gamma": {
+            "status": "ok",
+            "computed_at_ms": pin_computed_ms,
+            "available_at_ms": pin_computed_ms,
+            "by_expiry": {
+                "TESTEXP": {
+                    "expiry_ms": expiry_ms,
+                    "stale": pin_stale,
+                    "walls": {"pin": 58_000},
+                    "expected_move_usd": 2200.0,
+                    "atm_iv_pct": 58.0,
+                    "computed_at_ms": pin_computed_ms,
+                    "pin_source": evidence_qual.PIN_SOURCE,
+                    "pin_method": evidence_qual.PIN_METHOD,
+                    "pin_status": "ok",
+                }
+            },
+        },
+    }
+
+
+def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Path) -> None:
+    """Pre-POST staleness/switch/exit aborts with 0 LLM calls; REVOKE requires qualified post-ES evidence & frozen C binding."""
+    from tests.test_v22_direct_admission import _build_direct_sealed_hand
+
+    now_ms = int(time.time() * 1000)
+    expiry_ms = now_ms + 8 * 3_600_000
+    dos_root = tmp_path / "dos_p5"
+    hand_dir = _build_direct_sealed_hand(
+        dos_root, dossier_id="D_P5_V222", hand_id="hand_p5_v222", side="put",
+        short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms,
+        decided_at_ms=now_ms - 5_000, spot_usd=62_000,
+    )
+    es_fill_ms = now_ms - 1_000
+
+    def _mk_ep(ep_id: str = "ep_1", *, exit_latched: bool = False, exit_reason: str | None = None, matched: str = "0.1"):
+        return contracts.EpisodeState(
+            episode_id=ep_id, env="LIVE", subaccount_id="sub-1", dossier_id="D_P5_V222",
+            hand_id="hand_p5_v222", p5_episode_id="p5_1", side="put",
+            short_instrument="BTC-TEST-58000-P", long_instrument="BTC-TEST-56000-P",
+            short_strike_usd=D("58000"), long_strike_usd=D("56000"), expiry_ms=expiry_ms,
+            contract_hash="", phase=contracts.LifecyclePhase.TP_MANAGED,
+            created_at_ms=now_ms - 2_000, decided_at_ms=now_ms - 5_000, link_recorded_at_ms=0,
+            auth_epoch=1, target_qty_btc=D("0.1"), entry_spot_usd=D("62000"),
+            entry_closed=True, entry_closed_at_ms=es_fill_ms, matched_qty_btc=D(matched),
+            exit_latched=exit_latched, exit_latch_reason=exit_reason,
+            m1_invalidation="new_entry", m1_check_interval_ms=300_000, m1_entry_at_ms=es_fill_ms,
+        )
+
+    ep = _mk_ep()
+    reply_cfg = {"c_ids": ["C1"], "c_basis": "C1 broken [E_FLOW_4H]"}
+
+    def _revoke_script(body):
+        args = json.dumps({
+            "verdict": "REVOKE",
+            "affected_conditions": list(reply_cfg["c_ids"]),
+            "key_facts": {"min_buffer_usd": "0", "path_summary": "touched 58000", "c_basis": str(reply_cfg["c_basis"])},
+            "public_reply": "revoke requested",
+        })
+        item = {
+            "type": "function_call", "id": "fc_h1", "status": "completed", "call_id": "call_h1",
+            "name": "deliver_hold_verdict", "arguments": args,
+        }
+        return [_response_event("response.created", body), _done(item, 0), _response_event("response.completed", body, [item])]
+
+    def _read_revoke_event(hdir: Path, rev_id: str) -> dict[str, Any]:
+        matches = list((hdir / "events").glob(f"revoke_{rev_id}_*.json"))
+        assert len(matches) == 1
+        return json.loads(matches[0].read_text(encoding="utf-8"))
+
+    with _responses_server(_revoke_script) as (ep_url, posted):
+        cfg = {"endpoint": ep_url, "api_key": "k", "model": "gpt-test", "timeout_s": 5}
+
         # 1) Stale status right before POST -> 0 LLM calls
         r_stale = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
-            llm_config=cfg, spot_usd=D("58000"), extra_evidence_summary="flow negative",
+            llm_config=cfg, spot_usd=D("58000"),
             clock=lambda: now_ms + 100,
             recheck_episode=lambda: (_ for _ in ()).throw(hold_reviewer.StaleExecStatusError("status_expired")),
         )
@@ -565,7 +763,7 @@ def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Pa
         # 2) Episode switched during Deribit fetch -> 0 LLM calls
         r_sw = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
-            llm_config=cfg, spot_usd=D("58000"), extra_evidence_summary="flow negative",
+            llm_config=cfg, spot_usd=D("58000"),
             clock=lambda: now_ms + 200,
             recheck_episode=lambda: _mk_ep(ep_id="ep_2"),
         )
@@ -574,7 +772,7 @@ def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Pa
         # 3) TP/M1 exit latched or cleared during Deribit fetch -> 0 LLM calls
         r_ex = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
-            llm_config=cfg, spot_usd=D("58000"), extra_evidence_summary="flow negative",
+            llm_config=cfg, spot_usd=D("58000"),
             clock=lambda: now_ms + 300,
             recheck_episode=lambda: _mk_ep(exit_latched=True, exit_reason="M1_MECHANICAL"),
         )
@@ -582,37 +780,91 @@ def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Pa
 
         r_clr = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
-            llm_config=cfg, spot_usd=D("58000"), extra_evidence_summary="flow negative",
+            llm_config=cfg, spot_usd=D("58000"),
             clock=lambda: now_ms + 400,
             recheck_episode=lambda: None,
         )
         assert r_clr["status"] == "HOLD_REVIEW_FAILED" and r_clr["stage"] == "pre_post_status_changed"
         assert len(posted) == 0
 
-        # 4) CONFIRMED_TOUCHED WITHOUT independent C-clause evidence -> downgraded to AI_REVOKE_UNVERIFIED!
-        r_no_c = hold_reviewer.review_active_episode(
+        # 4a) CONFIRMED_TOUCHED + raw unverified extra_evidence_summary string (no qualified_evidence) -> UNVERIFIED
+        r_raw = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
-            llm_config=cfg, spot_usd=D("58000"), extra_evidence_summary="",
+            llm_config=cfg, spot_usd=D("58000"),
+            extra_evidence_summary="unverified raw string pretending to be C evidence",
             clock=lambda: now_ms + 500,
             recheck_episode=lambda: _mk_ep(),
         )
-        assert r_no_c["status"] == "AI_REVOKE_UNVERIFIED"
+        assert r_raw["status"] == "AI_REVOKE_UNVERIFIED"
         assert len(posted) == 1
-        unver_ev = sorted((hand_dir / "events").glob("revoke_*.json"))[-1]
-        unver_doc = json.loads(unver_ev.read_text(encoding="utf-8"))
+        unver_doc = _read_revoke_event(hand_dir, r_raw["review_id"])
         assert unver_doc["body"]["shadow_action"] == "REVOKE_UNVERIFIED_ATTRIBUTION"
-        assert unver_doc["body"]["unverified_reason"] == "missing_independent_c_clause_evidence"
+        assert unver_doc["body"]["unverified_reason"] == "missing_qualified_c_clause_evidence"
         assert "revoke_authorization" not in unver_doc["body"]
 
-        # 5) CONFIRMED_TOUCHED WITH independent C-clause evidence -> AI_REVOKE_AUTHORIZED
+        # 4b) Stale / degraded / pre-ES Workbench view -> rejected by evidence_qual -> AI_REVOKE_UNVERIFIED
+        bad_views = (
+            _make_wb_view(now_ms=now_ms + 600, flow_end_ms=now_ms - 65 * 60_000, expiry_ms=expiry_ms, pin_computed_ms=now_ms - 25 * 60_000),  # stale (>60m flow, >20m pin)
+            _make_wb_view(now_ms=now_ms + 600, flow_end_ms=now_ms, expiry_ms=expiry_ms, pin_computed_ms=now_ms - 25 * 60_000, flow_gap=True),  # degraded gap
+            _make_wb_view(now_ms=now_ms + 600, flow_end_ms=es_fill_ms - 5_000, expiry_ms=expiry_ms, pin_computed_ms=es_fill_ms - 5_000),  # pre-ES!
+            _make_wb_view(now_ms=now_ms + 600, flow_end_ms=es_fill_ms, expiry_ms=expiry_ms + 86_400_000, pin_computed_ms=now_ms, flow_bar_complete=False),  # incomplete bar + wrong expiry
+        )
+        for bad_view in bad_views:
+            r_bad_v = hold_reviewer.review_active_episode(
+                episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
+                llm_config=cfg, spot_usd=D("58000"),
+                qualified_evidence=bad_view,
+                clock=lambda: now_ms + 600,
+                recheck_episode=lambda: _mk_ep(),
+            )
+            assert r_bad_v["status"] == "AI_REVOKE_UNVERIFIED"
+            bad_doc = _read_revoke_event(hand_dir, r_bad_v["review_id"])
+            assert bad_doc["body"]["unverified_reason"] == "missing_qualified_c_clause_evidence"
+            assert "revoke_authorization" not in bad_doc["body"]
+
+        # 4c) Valid qualified Workbench view + invalid C ID ["C99"] -> affected_condition_not_in_frozen_c
+        valid_view = _make_wb_view(
+            now_ms=now_ms + 700, flow_end_ms=now_ms + 500, expiry_ms=expiry_ms, pin_computed_ms=now_ms + 600,
+        )
+        reply_cfg["c_ids"] = ["C99"]
+        reply_cfg["c_basis"] = "claiming C99 broken [E_FLOW_4H]"
+        r_bad_c = hold_reviewer.review_active_episode(
+            episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
+            llm_config=cfg, spot_usd=D("58000"),
+            qualified_evidence=valid_view,
+            clock=lambda: now_ms + 700,
+            recheck_episode=lambda: _mk_ep(),
+        )
+        assert r_bad_c["status"] == "AI_REVOKE_UNVERIFIED"
+        assert _read_revoke_event(hand_dir, r_bad_c["review_id"])["body"]["unverified_reason"] == "affected_condition_not_in_frozen_c"
+
+        # 4d) Valid qualified Workbench view + C1 + c_basis missing qualified ref ID -> c_basis_missing_qualified_ref
+        reply_cfg["c_ids"] = ["C1"]
+        reply_cfg["c_basis"] = "generic prose without citing manifest ref"
+        r_no_ref = hold_reviewer.review_active_episode(
+            episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
+            llm_config=cfg, spot_usd=D("58000"),
+            qualified_evidence=valid_view,
+            clock=lambda: now_ms + 750,
+            recheck_episode=lambda: _mk_ep(),
+        )
+        assert r_no_ref["status"] == "AI_REVOKE_UNVERIFIED"
+        assert _read_revoke_event(hand_dir, r_no_ref["review_id"])["body"]["unverified_reason"] == "c_basis_missing_qualified_ref"
+
+        # 5) CONFIRMED_TOUCHED + qualified post-ES Workbench evidence + valid C1 + cited E_FLOW_4H -> AI_REVOKE_AUTHORIZED
+        reply_cfg["c_ids"] = ["C1"]
+        reply_cfg["c_basis"] = "spot taker CVD turned negative [E_FLOW_4H], short leg pin confirmed [E_GAMMA_PIN]"
         r_ok = hold_reviewer.review_active_episode(
             episode=ep, hand_dir=hand_dir, index_points=[(now_ms, 58_000)],
             llm_config=cfg, spot_usd=D("58000"),
-            extra_evidence_summary="4h/12h spot taker CVD turned strongly negative across support.",
-            clock=lambda: now_ms + 600,
+            qualified_evidence=valid_view,
+            clock=lambda: now_ms + 800,
             recheck_episode=lambda: _mk_ep(),
         )
         assert r_ok["status"] == "AI_REVOKE_AUTHORIZED"
+        ok_doc = _read_revoke_event(hand_dir, r_ok["review_id"])
+        assert ok_doc["body"]["revoke_authorization"]["c_ids"] == ["C1"]
+        assert ok_doc["body"]["revoke_authorization"]["qualified_evidence_refs"] == ["E_FLOW_4H", "E_GAMMA_PIN"]
 
 
 def test_section10_full_single_chain_official_plan_to_settlement(
@@ -716,3 +968,191 @@ def test_section10_full_single_chain_official_plan_to_settlement(
         assert seal.verify_sealed_hand_decision(hand_dir)["decision"]["attempt_id"] == dec_doc["attempt_id"]
     finally:
         st.close()
+
+
+@contextmanager
+def _mock_deribit_http_server(spot_price: float, chart_points: list[list[float]]):
+    class _DHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt, *_args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/api/v2/public/get_index_price"):
+                body = json.dumps({"result": {"index_price": spot_price}}).encode("utf-8")
+            elif self.path.startswith("/api/v2/public/get_index_chart_data"):
+                body = json.dumps({"result": {"data": chart_points}}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _DHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Full CLI chain: Official Plan -> Deal CLI -> Coordinator -> EP/ES -> hold_reviewer.main() CLI -> RX/LX -> Settle."""
+    t_base = int(time.time() * 1000)
+    slot_ms = t_base - 25_000
+    case_now = t_base - 20_000
+    expiry_ms = slot_ms + 57_600_000
+    plan_file = _write_plan_for_slot(tmp_path, "pcli.json", slot_ms)
+    dos_root = tmp_path / "dc"
+    arch_root = tmp_path / "ac"
+
+    put_ok = _make_p0_case(
+        side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=case_now, spot_usd=62_000,
+    )
+    call_ok = _make_p0_case(
+        side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+        short_strike=66_000, long_strike=68_000, expiry_ms=expiry_ms, now_ms=case_now, spot_usd=62_000,
+    )
+    _write_archive_case(arch_root, slot_ms, "put", put_ok)
+    _write_archive_case(arch_root, slot_ms, "call", call_ok)
+
+    def _dual_sse_router(body):
+        tools = body.get("tools") or []
+        tname = tools[0]["name"] if tools else ""
+        created = _response_event("response.created", body)
+        if tname == "deliver_verdict":
+            return _script(body, side="put", rule="new_entry")
+        item = {
+            "type": "function_call",
+            "id": "fc_cli_hold",
+            "call_id": "call_cli_hold",
+            "name": "deliver_hold_verdict",
+            "status": "completed",
+            "arguments": json.dumps(
+                {
+                    "verdict": "REVOKE",
+                    "affected_conditions": ["C1"],
+                    "key_facts": {
+                        "min_buffer_usd": "0",
+                        "path_summary": "short leg 58000 touched after ES",
+                        "c_basis": "post-ES taker flow negative [E_FLOW_4H] and pin confirmed [E_GAMMA_PIN]",
+                    },
+                    "public_reply": "cli dual-proof revoke",
+                },
+                ensure_ascii=False,
+            ),
+        }
+        return [created, _done(item, 0), _response_event("response.completed", body, [item])]
+
+    with _responses_server(_dual_sse_router) as (ep_url, posted):
+        monkeypatch.setenv("LLM_API_KEY", "test-key")
+        monkeypatch.setenv("LLM_BASE_URL", ep_url)
+        monkeypatch.setenv("LLM_MODEL", "gpt-test")
+        assert deal_runner.main([
+            "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
+            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+        ]) == 0
+        capsys.readouterr()
+        assert len(posted) == 1
+
+        decs = list((dos_root / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
+        assert len(decs) == 1
+        hand_dir = decs[0].parent
+        dec_doc = json.loads(decs[0].read_text(encoding="utf-8"))
+        decided_ms = int(dec_doc["decided_at_ms"])
+        coord_start_ms = decided_ms + 100
+
+        venue = joint._new_venue_from_p5_contract(
+            {
+                "side": "put",
+                "short_instrument": "BTC-TEST-58000-P",
+                "long_instrument": "BTC-TEST-56000-P",
+                "short_strike_usd": 58_000,
+                "long_strike_usd": 56_000,
+                "expiry_ms": expiry_ms,
+            },
+            now_ms=coord_start_ms,
+            spot_usd=62_000,
+        )
+        exec_dir = tmp_path / "ec"
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        st = store_mod.ExecutionStore(exec_dir / "exec_store.sqlite")
+        adp = _ChartMockAdapter(venue)
+        status_path = exec_dir / "public_status.json"
+        coord = coord_mod.ExecutionCoordinator(
+            mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
+            store=st, adapter=adp, status_path=status_path, dossier_root=dos_root,
+            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1")),
+        )
+        try:
+            coord.startup_init(now_ms=coord_start_ms)
+            coord.handle_capital_policy(
+                {"entry_armed": True, "budget_cap_btc": "0.50", "max_qty_btc": "0.1", "operator": "cli"},
+                now_ms=coord_start_ms, run_tick_after=False,
+            )
+            exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=8, dt_ms=5)
+            ep = st.get_active_episode()
+            assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
+            es_ts = ep.m1_entry_at_ms or ep.entry_closed_at_ms
+            assert es_ts is not None
+            # Advance real wall clock slightly past venue fill so post-ES timestamps satisfy > es_ts and <= wall_now
+            while int(time.time() * 1000) < es_ts + 40:
+                time.sleep(0.01)
+            wall_now = int(time.time() * 1000)
+            touch_ts = es_ts + 10
+            stale_view = _make_wb_view(
+                now_ms=wall_now, flow_end_ms=es_ts - 60_000, expiry_ms=expiry_ms, pin_computed_ms=es_ts - 60_000,
+            )
+            fresh_view = _make_wb_view(
+                now_ms=wall_now,
+                flow_end_ms=es_ts + 20,
+                expiry_ms=expiry_ms,
+                pin_computed_ms=es_ts + 25,
+            )
+            cd_file = tmp_path / "cd.json"
+
+            with _mock_deribit_http_server(58_000.0, [[touch_ts, 58_000.0]]) as deribit_url:
+                # Negative CLI run: pre-ES Workbench data -> AI_REVOKE_UNVERIFIED -> Coordinator ignores exit!
+                with _readonly_workbench_server(stale_view, {}) as wb_stale_url:
+                    assert hold_reviewer.main([
+                        "--exec-status", str(status_path),
+                        "--dossier-root", str(dos_root),
+                        "--cooldown-file", str(cd_file),
+                        "--deribit-base-url", deribit_url,
+                        "--workbench-url", wb_stale_url,
+                    ]) == 0
+                    res_unver = json.loads(capsys.readouterr().out.strip())
+                    assert res_unver["status"] == "AI_REVOKE_UNVERIFIED"
+                exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=100)
+                ep_mid = st.get_episode(ep.episode_id)
+                assert ep_mid is not None and ep_mid.exit_latched is False
+                assert any("P5_UNVERIFIED_REVOKE_IGNORED" in a for a in ep_mid.alerts)
+
+                # Positive CLI run: qualified post-ES Workbench flow + pin -> AI_REVOKE_AUTHORIZED -> RX/LX -> Settled!
+                with _readonly_workbench_server(fresh_view, {}) as wb_fresh_url:
+                    assert hold_reviewer.main([
+                        "--exec-status", str(status_path),
+                        "--dossier-root", str(dos_root),
+                        "--cooldown-file", str(cd_file),
+                        "--deribit-base-url", deribit_url,
+                        "--workbench-url", wb_fresh_url,
+                    ]) == 0
+                    res_auth = json.loads(capsys.readouterr().out.strip())
+                    assert res_auth["status"] == "AI_REVOKE_AUTHORIZED"
+
+            exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=8, dt_ms=5_000)
+            ep_done = st.get_episode(ep.episode_id)
+            assert ep_done is not None
+            assert ep_done.exit_latched is True and ep_done.exit_latch_reason == "AI_REVOKE"
+            assert ep_done.cashflow_settled is True
+            assert seal.verify_sealed_hand_decision(hand_dir)["decision"]["attempt_id"] == dec_doc["attempt_id"]
+        finally:
+            st.close()
