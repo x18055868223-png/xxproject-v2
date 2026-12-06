@@ -1,55 +1,115 @@
-# AGENTS.md — xxproject V2 Agent Operating Doctrine
+# AGENTS.md — xxproject-v2 项目级 Agent 权威规则入口
 
-## V2.2.0 Architectural Governance Invariants (Mandatory Harness)
+## 1. 项目身份与适用范围
 
-Future changes must preserve these five V2.2.0 structural invariants enforced by `pytest -q tests/test_architecture_invariants.py`:
-1. **No Workbench / LockedCandidateStore / Legacy Dossier Coupling in Execution**: Execution Coordinator (`astra_execution_coordinator_v1.py`), policy, store, and contracts consume sealed `decision.json` via `astra_decision_seal_v1.py` only; never reintroduce `astra_player_dossier_v1`, `astra_player_input_v1`, `astra_workbench_v20`, or `astra_locked_candidate_store_v1` into execution closure.
-2. **M1 Remains In-Process & Non-Blocking**: Mechanical checks execute inside Coordinator on bounded-timeout non-blocking index fetches; never depend on slow HTTP/LLM or P5 timers inside M1 exit logic.
-3. **Typed Tool-Call Instructions Only**: Initial deal (`financial-instruction@2` `deliver_verdict`) and P5 hold review (`hold-instruction@1` `deliver_hold_verdict`) share `astra_llm_transport_v1.py` (300s idle timeout, keepalive, SNTP `<=5s`); never add free-text prose parsers or new runtime contracts/arbiters.
-4. **Foreground / Background Cooldown Isolation**: All Deribit background callers (`signal_producer`, `research_archive`, `expiry_gamma`, `gex`) must use `lane="background"`; formal deal/hold/quote callers use `lane="foreground"`.
-5. **Cognitive Freedom & Market Qualification Boundary**: FHS priors, Bayesian updates, EV models, and prompt changes live exclusively under `tools/cognitive/` and `deploy/cognitive/` implementing `CognitivePlugin` without editing transport, sealing, or execution modules; authoritative Plan `p0_strict@1` (L4 RV24) and verified `MARKET_SINGLE_SIDE_ONLY` proofs stay encapsulated in `tools/astra_market_snapshot_v1.py`.
+- **唯一权威代码仓库**：`https://github.com/x18055868223-png/xxproject-v2`（局部市场动力学观测站 + Deribit BTC 币本位次日 `08:00 UTC` 垂直信用价差条件承保系统）。V1 `xxproject` 仅作只读历史归档，`signal-audit-deploy` 仅作静态镜像。
+- **唯一项目级规则入口**：根目录 `AGENTS.md` 是本项目面向所有 Agent、模型、子 Agent 与工作树（含新克隆/新 worktree）的**唯一项目级权威工作规则入口**。
+- **外部与薄指针分工**：通用编码克制与代码评审遵循外部全局 `Ponytail 5`（不复制全文入仓）；`.agents/rules/core_style.md`（Antigravity `always_on`）与 `CLAUDE.md`（Claude Code 原生入口）仅为指向本文件的薄指针，严禁演变为平行规则。
 
-## Financial authority for the V2.1 candidate
+## 2. 强制开工前阅读
 
-Keep cognitive expression free, financial meaning definite, freezing single and execution strict. Treat the original response as evidence. Give financial authority only to the request-bound instruction admitted by Dossier. Preserve all conflicting instructions as evidence without granting entry. Downstream code consumes the sealed choice and condition bytes.
+### A. 所有任务必读
+1. 根目录 [AGENTS.md](AGENTS.md)（本文件）。
+2. 外部全局 `Ponytail 5`（默认 `full`，若当前 Harness 可用则按全局规则或 skill 加载；不可用时直接按本文件第 4–5 节执行，不得假装已自动加载）。
+3. [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md)（v1.5，Astra 模型工作风格、AI 牌手规范、连续牌局原则与交付前自审）。
+4. 当前 Git 状态（`git status`、当前 Commit/分支及本地未提交改动），确认无其他 Agent 正在修改相关文件，并保护本地未提交的研究原型（例如独立工作区中的 FHS 原型）。
 
-FHS, Bayesian updates, new historical observations and revised underwriting guidance enter through the cognitive Prompt or the frozen evidence producer. As long as the same financial choices and responsibilities are offered, those changes require no modification to instruction reduction, Tracking, Workbench locking or Coordinator. A new execution power or mechanical rule requires an explicit change to the financial interface and institutional rules.
+### B. 按任务范围读取专业权威文档
+禁止无差别通读全部文档，按实际影响面确定阅读深度：
 
-## 1. Mandatory Entry Style & Pre-Delivery Self-Check
+| 任务类型 | 必读专业文档与代码入口 |
+| :--- | :--- |
+| **金融制度 / 认知模型** | [RULEBOOK.md](RULEBOOK.md)、[PROJECT_BASELINE.md](PROJECT_BASELINE.md)、[RESEARCH_INDEX.md](RESEARCH_INDEX.md)、[ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md)，以及当前生效的 Plan（`deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json`）、Prompt（`deploy/player_dossier/initial_prompt.json`）与 `CognitivePlugin`（`deploy/cognitive/active.json`、`tools/cognitive/`） |
+| **工程架构 / 代码修改** | [ARCHITECTURE.md](ARCHITECTURE.md)、[RULEBOOK.md](RULEBOOK.md)、[VALIDATION.md](VALIDATION.md)，以及实际涉及的模块与测试 |
+| **生产 / 部署 / 运维** | [ARCHITECTURE.md](ARCHITECTURE.md)、[RULEBOOK.md](RULEBOOK.md)、[PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md)、[VALIDATION.md](VALIDATION.md)，以及当前实际运行包与主机状态 |
+| **研究 / 历史数据** | [PROJECT_BASELINE.md](PROJECT_BASELINE.md)、[RESEARCH_INDEX.md](RESEARCH_INDEX.md) 及对应数据规范（如 `deploy/research_archive/DATA_DICTIONARY.md`） |
+| **Workbench V3 前端** | 本文件第 9 节前端安全门禁、[deploy/astra_workbench_v3/README.md](deploy/astra_workbench_v3/README.md)，以及相关只读 API 与 `astra-workbench` 零执行控制权边界 |
 
-Before starting any task in `xxproject-v2`, read and follow [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) (v1.4) and global `Ponytail 5` (`full`). Workspace rules and explicit user constraints override defaults.
+### C. 文档与事实冲突处理
+领域权威优先序：
+1. 平台安全规则最高优先。
+2. 用户最新明确任务授权决定当前工作范围。
+3. 金融语义以 [RULEBOOK.md](RULEBOOK.md) 及用户明确批准的变更为准。
+4. 现行运行架构以 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
+5. 真实生产状态以最新可核实的主机事实与部署记录（及 [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) 核实记录）为准。
+6. 验收与回归要求以 [VALIDATION.md](VALIDATION.md) 为准。
+7. Agent 工作流程与工程治理原则以本文件 [AGENTS.md](AGENTS.md) 为准。
+8. Astra 专属工作风格与 AI 牌手表达规范以 [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) 为准。
 
-**Engineering Four Principles ([ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md))**:
-1. **End-to-End Flow First**: Work backward from the usable user workflow; every hard gate must name the exact failure it prevents, while display/formatting issues log diagnostics without halting valid steps.
-2. **Single Source of Truth, Single Entrypoint**: Merge duplicate validators and recovery paths so all layers consume the authoritative state.
-3. **Localized Fault Handling**: Preserve already-valid results on partial failure and resume from existing state without re-running succeeded steps.
-4. **Verify via Real Entrypoints and Boundaries**: Exercise actual CLI/HTTP/process boundaries with isolated test outputs, stating honestly how far execution reached and what still requires live production confirmation.
+> **冲突处理铁律**：专业文档与实际代码或生产状态冲突时，**不得静默选择其中一方**；必须识别差异、核实事实并修订过时文档。历史设计稿、旧 Agent 回执及未被接受的方案不具有现行架构权威。
 
-**Mandatory 3-Sentence Pre-Delivery Check**:
-1. What specific failure occurs if this restriction is deleted?
-2. Does a failure here erase previously valid results?
-3. How far can the user/downstream system proceed right now?
+## 3. 文档权威地图
 
-## 2. Core V2 Engineering Doctrine
+| 文档 / 规则 | 权威职责边界 |
+| :--- | :--- |
+| [AGENTS.md](AGENTS.md) | 唯一项目级 Agent 规则入口：开工读序、权威关系、工程原则、复杂度与多 Agent 协作、安全门禁与停止规则 |
+| `Ponytail 5`（外部全局） | 通用编码克制、YAGNI、最小充分改动与代码评审（外部规则，不复制进仓库） |
+| [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) | Astra 模型输出风格、AI 牌手业务规范、连续牌局两阶段标准与三句自审定义 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 现行运行架构、模块边界、调用关系、Single Source of Truth 与 Linux 多 UID 权限边界 |
+| [RULEBOOK.md](RULEBOOK.md) | 用户批准的金融制度、逆向期权数学、AI 牌手准入/持有规则与确定性执行不变量 |
+| [PROJECT_BASELINE.md](PROJECT_BASELINE.md) | 项目使命、第一性原理、`State → Decision → Path → Outcome` 与三角色边界 |
+| [RESEARCH_INDEX.md](RESEARCH_INDEX.md) | 已验证科学结论、已证伪路径（禁止重引）与未验证前瞻假设边界 |
+| [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) | `xx-eu` 已核实主机事实、运行包、systemd 拓扑、权限、静默窗口切流与回滚协议 |
+| [VALIDATION.md](VALIDATION.md) | 正式业务验收、永久事故反例、架构 Harness、压测工具与自然周期观察标准 |
+| [README.md](README.md) | 项目简介、文档索引与常用验证命令（不重复完整规则） |
+| `.agents/rules/core_style.md` / `CLAUDE.md` | Harness 原生薄指针，仅引导读取本文件，不承载独立规则 |
 
-**全局理解，因果定界，最小充分实施，业务闭环验收。**
+## 4. 核心工程原则
 
-**表达自由，语义确定，一次冻结，执行严格。** Keep cognitive Prompt content and version independent of the execution protocol. Admit only the minimum unambiguous financial semantics at the verdict boundary and preserve the exact request and original reply. No format gate without a concrete financial or integrity purpose. After an immutable verdict is committed, downstream consumers verify identity, integrity and execution eligibility using the stored semantics. They must never run the current semantic parser over an accepted reply. See [ARCHITECTURE.md](ARCHITECTURE.md) for the authoritative path.
-*(Global Understanding · Causal Bounding · Minimal Sufficient Implementation · End-to-End Business Closure)*
+**总纲：全局理解，因果定界，最小充分实施，业务闭环验收。**
 
-- **Independent Multi-Model Falsification**: Complex changes require independent diff/runtime review constructed from counterexamples rather than trusting implementer self-checks.
-- **Same-Root-Cause Closure**: When fixing a defect (e.g., `D-1/D-2`, plan identity, real-fill protection), trace and close every caller and consumer sharing the same assumption—not just the single failing test case.
-- **Preserve Working Flows**: Never break historical immutable objects (`daily_r16@2`, `daily_r16@3`), active financial boundaries (`entry_armed`, `max_qty_btc`, real funds & margin checks, `180s` TTL, `85%` TP, M1/P5 independence), or read-only Workbench invariants when fixing adjacent bugs.
-- **Permanent Regression Assets**: Real production incidents and counterexamples are distilled into sanitized fixtures (`tests/fixtures/`) and non-relaxed automated tests (`tests/`), never left solely in ephemeral scratch logs.
+**工程通用四原则（项目级权威定义）：**
+1. **以完整流程可用为先**：从用户目标倒推必要步骤。每道硬门槛必须说清防止的具体错误；仅影响格式、展示或辅助判断的问题记录诊断并放行有效主流程。
+2. **同一事实只维护一处，同一规则只设一个负责入口**：各层复用权威结果。发现多处维护同一事实、重做同一判断或重复恢复路径时，优先合并和删除。
+3. **局部故障就地处理**：保留已经取得的有效结果，明确受影响环节与可继续步骤；恢复时从已有结果接续，禁止重做已成功步骤。
+4. **用真实入口和实际边界验收**：走真实 CLI / HTTP / 进程与权限边界（可隔离测试产物），诚实说明实际走到哪一步及尚需线上实证之处。
 
-## 3. Research vs. Production Boundary
+**根因治理**：修复缺陷时必须追踪所有共享同一假设的调用方与消费方，在共同源头一次收束，不得只打补丁应付单个失败用例。
 
-- Maintain the `Stage A (Market Science) → Stage B (Decision Science)` firewall recorded in [PROJECT_BASELINE.md](PROJECT_BASELINE.md) and [RESEARCH_INDEX.md](RESEARCH_INDEX.md).
-- Series A–D historical Dev research closed as `NO_DEMONSTRATED_INCREMENT`; **never** promote unverified statistical hypotheses, risk-pressure ratios, or prompt patches into live execution or AI player rules without explicit authorization and prospective post-freeze out-of-sample validation.
+**外部 `Ponytail 5` 协同**：涉及代码编写、修复、重构或评审时，如当前 Harness 提供全局 `Ponytail 5`（如 Antigravity 全局规则或 Codex `ponytail` skill），按默认 `full` 执行；若与本项目规则或用户最新明确指令冲突，以本文件、专业权威文档和用户明确指令为准。
 
-## 4. Release & Frontend Safety Gates
+## 5. 架构必要性与复杂度治理
 
-- **Authoritative Repository**: Use this clean V2 repository (`https://github.com/x18055868223-png/xxproject-v2`, founding/production release `8cce39fbeaa772a11b1a77a4722813eea8e18e3a`, tag `v2.0.0-8cce39fb`) as the sole official code, baseline documentation, and Release source. V1 (`https://github.com/x18055868223-png/xxproject`) remains a read-only historical archive (never used as an active release source); `signal-audit-deploy` is a static mirror only.
-- **Signal Core Read-Only Gate**: `demo/最新交付物/neutral_regulation_demo_fmz.py` must maintain `"read_only_demo": True` and coherent `demo_version` across git release tag, FMZ artifact, and packaged `RELEASE_MANIFEST.json`.
-- **Frontend Visual Gate**: For any `deploy/astra_workbench_v3/` UI change, do not commit to release branches, push, tag, or deploy until the local Workbench page is visually inspected in the browser AND the user explicitly confirms `当前本地页面可推送`.
-- **Execution Safety**: Never deploy during `15:50 UTC – 08:05 UTC` active deal/settlement windows or while `exec_store.sqlite` holds open positions, orders, or active commands. Never check secrets, `.env` runtime credentials, databases, or host keys into git.
+所有代码与配置变更必须守护 V2.2 五项架构不变量（由 `pytest -q tests/test_architecture_invariants.py` 强制校验，完整结构见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
+1. **执行闭包零 Workbench / `LockedCandidateStore` / 旧 Dossier 耦合**：执行层只消费经 `astra_decision_seal_v1.py` 验签的 `decision.json`。
+2. **M1 常驻 Coordinator 进程内且非阻塞**：有界超时异步拉取，不依赖慢 HTTP / LLM 或外部定时器，不阻塞 TP / M1 / `NAKED_SHORT_BREACH`。
+3. **仅类型化 Tool-Call 指令**：初始裁决（`financial-instruction@2` `deliver_verdict`）与 P5 复核（`hold-instruction@1` `deliver_hold_verdict`）共用 `astra_llm_transport_v1.py`，禁止新增自由文本解析器或平行仲裁器。
+4. **Deribit 前后台冷却隔离**：后台采集一律使用 `lane="background"`，正式发牌/复核/报价使用 `lane="foreground"`。
+5. **认知自由与市场准入边界**：FHS 先验、贝叶斯更新、EV 模型与 Prompt 变更仅在 `tools/cognitive/` 与 `deploy/cognitive/` 内实现 `CognitivePlugin`，不得侵入传输/封签/执行层；`p0_strict@1` 与 `MARKET_SINGLE_SIDE_ONLY` 证据封装于 `tools/astra_market_snapshot_v1.py`。
+
+**复杂度收束纪律**：删除优于新增，复用优于重写；严禁引入未被要求的抽象层、平行规则文档或重复 SSOT；不得破坏历史不可变对象（`daily_r16@2`、`daily_r16@3` 等）与已验证的主链路行为。
+
+## 6. 多 Agent 协作规则
+
+- **主 Agent 所有权**：主 Agent 负责需求定界、总体计划、共享接口、冲突裁决、最终集成与最终答复。
+- **子 Agent 强制规则透传**：并非所有 Harness 的子 Agent / Worker 都会自动继承父会话上下文或全局规则；启动任何子 Agent 或 Worker 时，父 Agent **必须在委派说明中明确要求**其先读取根目录 `AGENTS.md` 与任务对应的专业文档，并写明目标、文件所有权、禁止触碰范围与验收条件。
+- **互不重叠与防打断**：仅在文件所有权完全不重叠时允许并行修改；严禁两个 Agent 同时修改同一文件；已有主交易链或发布治理任务在运行时不得打断或并行修改其文件；严禁覆盖其他工作区或本地未提交研究原型。
+- **独立核验**：主 Agent 必须检查子 Agent 返回的真实证据与 diff，不得盲信自检结论。
+
+## 7. 金融与工程责任边界
+
+- **表达自由，语义确定，一次冻结，执行严格**：认知 Prompt 内容与版本独立于执行协议；仅在裁决边界准入最小无歧义金融语义并原样保留请求与原始回执；封签提交后下游只验签并消费已存语义，禁止对已接受回执重跑现行语义解析器。
+- **工程不得擅改金融语义**：未经用户明确批准，任何工程改动不得修改 [RULEBOOK.md](RULEBOOK.md) 定义的金融边界（`180s` TTL、`max_qty_btc = 0.1 BTC`、`max_active_episodes = 1`、`85%` TP、`EP` 先于 `ES`、严格价外准入、M1 机械规则、P5 双重证据门禁、`NAKED_SHORT_BREACH` 等）。新增执行权能或机械规则必须走独立批准的金融接口与制度变更。
+- **研究与生产防火墙（`Stage A → Stage B`）**：严格遵守 [PROJECT_BASELINE.md](PROJECT_BASELINE.md) 与 [RESEARCH_INDEX.md](RESEARCH_INDEX.md)。历史 A–D 系列开发研究已结案为 `NO_DEMONSTRATED_INCREMENT`；未经明确授权与冻结后前瞻性样本外验证，**严禁**将未验证统计假设、风险压力比或 Prompt 补丁注入生产执行或 AI 牌手规则。
+
+## 8. Harness 与反证要求
+
+- **独立反证**：复杂改动与核心链路收束需通过基于反例的独立 diff / 运行态审查，不只依赖实现者自检。
+- **永久回归资产**：真实生产事故与关键反例必须沉淀为脱敏夹具（`tests/fixtures/`）与不放松断言的自动化测试（`tests/`），严禁只留在临时日志中。
+- **验证诚实原则**：按 [VALIDATION.md](VALIDATION.md) 运行最小充分验证；未执行、因环境跳过（如 Windows 上跳过 Linux POSIX ACL 测试）或本机未安装而未实测的 Harness 必须明确声明，不得宣称通过。
+
+## 9. 发布与生产安全边界
+
+- **信号核心只读门禁**：`demo/最新交付物/neutral_regulation_demo_fmz.py` 必须保持 `"read_only_demo": True`，且 `demo_version` 与发布清单保持一致。
+- **Workbench V3 前端视觉门禁**：`deploy/astra_workbench_v3/` 任何 UI 修改在本地浏览器视觉检查完成且获用户明确确认 **`当前本地页面可推送`** 前，禁止提交发布分支、推送、打 Tag 或部署；严格保持 `astra-workbench` 只读与零执行控制权边界。
+- **切流窗口与持仓安全**：生产切流仅允许在静默窗口（`08:35 UTC – 15:50 UTC`，避开 `07:50–08:35 UTC` 结算与 `15:50–16:35 UTC` 发牌窗口）且 `exec_store.sqlite` 无持仓、无未完结订单、无待处理指令时通过单一发布器执行（详见 [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md)）。
+- **零凭据入仓**：严禁将密钥、`.env` 凭据、运行态数据库、个人绝对路径或主机私钥提交进 Git。
+
+## 10. 交付前自审及停止规则
+
+- **交付前必答三句**（定义归属 [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md)）：
+  1. 删掉这道限制会出什么具体错误？
+  2. 这一处失败会不会抹掉前面已经有效的结果？
+  3. 使用者现在能走到哪一步？
+- **最小全局对齐**：检查改动能否接入直接上下游，补齐授权范围内必要缺口，尚未接通处如实标注。
+- **停止规则**：当任务授权范围内的目标已达成、最小充分验证已通过、修改范围干净且完成交付前自审时，**立即停止**，不再自行扩展治理体系、额外抽象或未授权重构。遇到未授权的金融规则变更、安全门禁未满足或事实冲突无法单方裁定时，立即停下并明确报告阻塞点。

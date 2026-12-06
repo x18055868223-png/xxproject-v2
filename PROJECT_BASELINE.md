@@ -1,8 +1,10 @@
 # PROJECT_BASELINE — First-Principles Mission & Cognitive Baseline
 
-## V2.1.0 qualification status
+## Historical Milestone: V2.1.0 Qualification Status
 
-Production V2.0.5 uses `daily_r16@7`. The V2.1 candidate uses `daily_r16@8`, `financial-instruction@2` and `player_initial_system@1.6-underwriting`. It moves initial financial selection out of free-text JSON extraction into one request-bound typed tool and deterministic local admission. VALIDATION.md records the independently reviewed comparison, prospective real calls and isolated migration. The candidate commit and package identify the tested runtime. Host pointers and a deployment receipt establish actual cutover.
+*(Historical note — superseded as active architecture by V2.2 `daily_r16@8` / `financial-instruction@2` / `hold-instruction@1` direct sealed admission; see [ARCHITECTURE.md](ARCHITECTURE.md), [RULEBOOK.md](RULEBOOK.md), and [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) for current active baselines and verified live `xx-eu` host pointers.)*
+
+At the V2.1.0 qualification boundary, prior production V2.0.5 used `daily_r16@7`, while V2.1 introduced `daily_r16@8`, `financial-instruction@2`, and `player_initial_system@1.6-underwriting`, moving initial financial selection out of free-text JSON extraction into one request-bound typed tool and deterministic local admission. [VALIDATION.md](VALIDATION.md) retains the independently reviewed comparison, prospective real calls, and isolated migration record. Host pointers and deployment receipts always establish actual cutover.
 
 > **The market sets the price, the workbench observes local state, the AI player makes conditional underwriting choices under explicit rules and quantitative guards, the execution coordinator enforces mechanical boundaries, the capital owner bounds exposure, and the venue settles final cashflows.**
 
@@ -13,7 +15,7 @@ Production V2.0.5 uses `daily_r16@7`. The V2.1 candidate uses `daily_r16@8`, `fi
 1. **Local Market Dynamics Observatory**: Synchronously captures structural levels, intraday price paths, spot orderflow, and executable two-leg option books at frozen timestamps without look-ahead.
 2. **Conditional Underwriting Selection System**: Evaluates finite-horizon vertical credit spreads (short ~16-hour next-08:00-UTC BTC options—covering Deribit `day`, Friday `week`, and month-end `month` listings—hedged by a fixed USD-width protective wing) and participates selectively only when structural conditions support holding short-strike risk.
 
-The V2.0.4 release established `daily_r16@7` and `financial-verdict@1`. The V2.0.5 source baseline uses the same Plan and external interface, with atomic verdict admission described in [ARCHITECTURE.md](ARCHITECTURE.md). See [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) for release and host verification.
+*(Historical V2.0.4–V2.0.5 note: V2.0.4 established `daily_r16@7` and `financial-verdict@1`, and V2.0.5 added atomic verdict admission before V2.1/V2.2 moved to `daily_r16@8` and typed tool-call instructions `financial-instruction@2` / `hold-instruction@1`.)* See [ARCHITECTURE.md](ARCHITECTURE.md) and [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) for active V2.2 paths and host verification.
 
 ## 2. Paradigm: State-Conditioned Decision Factors (`State → Decision → Path → Outcome`)
 
@@ -23,7 +25,7 @@ The V2.0.4 release established `daily_r16@7` and `financial-verdict@1`. The V2.0
   - **Stage A (Market Science)**: Research workspaces evaluate full-coverage distributions, counterfactuals, and error decomposition offline.
   - **Stage B (Decision Science)**: Only hypotheses validated under out-of-sample decision-utility criteria are distilled into minimal, deterministic facts or explicit rules for production. Unvalidated research signals never inject directly into production prompts or modify live capital exposure.
 
-Future FHS and Bayesian updates belong in the research-to-cognition path. Evaluate each proposal offline under Stage A and qualify it prospectively under Stage B before admitting it as a timestamped market input or as Prompt reasoning. Change cognitive instructions in `deploy/player_dossier/initial_prompt.json`, keeping the exact request receipt and `financial-verdict@1` semantics. Changes confined to cognition require no changes to the verdict parser, Dossier, Tracking, Workbench lock, Coordinator, or deployment protocol. A proposal that changes trading authority or mechanical obligations requires a separate approved financial contract change.
+Future FHS and Bayesian updates belong in the research-to-cognition path. Evaluate each proposal offline under Stage A and qualify it prospectively under Stage B before admitting it as a timestamped market input or as Prompt/plugin reasoning. In active V2.2, cognitive plugins and prompts live strictly under `tools/cognitive/` and `deploy/cognitive/active.json` (`deploy/player_dossier/initial_prompt.json`), preserving exact request receipts and `financial-instruction@2` / `hold-instruction@1` semantics. Changes confined to cognition require no changes to sealing, transport, or Coordinator execution modules. A proposal that changes trading authority or mechanical obligations requires a separate approved financial contract change in [RULEBOOK.md](RULEBOOK.md).
 
 ## 3. Three Structural Asymmetries & Objective Criteria
 
@@ -40,7 +42,7 @@ $$\Delta V_f = E[U(\pi_f)] - E[U(\pi_0)] > 0, \qquad E_P[\Pi_{\text{net}} \mid \
 | :--- | :--- | :--- | :--- |
 | **Game Designer / Capital Owner** | Human Operator | Defines game rules, lot size (`max_qty_btc`), account funding, and live authorization (`entry_armed`) | Must not override individual trades via ad-hoc PnL reactions |
 | **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, independent `M1` mechanical invalidation, gated `P5` revoke authorization, and naked-short emergency exits, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
-| **AI Player** | Frozen Production LLM (`A_BASE` / `daily_r16@7`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically, outputs `Accept / Reject / Unknown`, freezes acceptance conditions, and re-evaluates `Hold / Revoke` using the same standard | Must not predict direction, invent pricing models, emit numeric scores, or abstain defensively out of risk aversion |
+| **AI Player** | Frozen Production LLM (`A_BASE` / active `daily_r16@8`; historical `daily_r16@7`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically, outputs `Accept / Reject / Unknown`, freezes acceptance conditions, and re-evaluates `Hold / Revoke` using the same standard | Must not predict direction, invent pricing models, emit numeric scores, or abstain defensively out of risk aversion |
 
 Deterministic code—never LLM text—owns lot sizing, real funds/margin enforcement, TTL expiry, TP calculation, independent `M1` mechanical invalidation, `P5` post-ES touch/evidence authorization gating, and naked-short emergency protection (`NAKED_SHORT_BREACH`).
 
