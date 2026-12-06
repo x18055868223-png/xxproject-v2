@@ -410,12 +410,15 @@ def _fetch_incremental_market_context_detailed(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Read-only fetch of qualified post-ES market context (flow/gamma/rv24) with workbench diagnostics."""
     base = (workbench_url or "").strip().rstrip("/")
-    eff_now = int(now_ms if now_ms is not None else time.time() * 1000)
+
+    def _eval_now() -> int:
+        return int(now_ms if now_ms is not None else time.time() * 1000)
+
     if not base or base.lower() in {"none", "off"}:
         items, diag = qualify_p5_incremental_evidence_with_diag(
             None,
             es_fill_at_ms=es_fill_at_ms,
-            now_ms=eff_now,
+            now_ms=_eval_now(),
             expiry_ms=expiry_ms,
             workbench_ok=False,
             workbench_error="workbench_disabled",
@@ -427,7 +430,7 @@ def _fetch_incremental_market_context_detailed(
         items, diag = qualify_p5_incremental_evidence_with_diag(
             view,
             es_fill_at_ms=es_fill_at_ms,
-            now_ms=eff_now,
+            now_ms=_eval_now(),
             expiry_ms=expiry_ms,
             workbench_ok=True,
             workbench_error=None,
@@ -439,7 +442,7 @@ def _fetch_incremental_market_context_detailed(
         items, diag = qualify_p5_incremental_evidence_with_diag(
             None,
             es_fill_at_ms=es_fill_at_ms,
-            now_ms=eff_now,
+            now_ms=_eval_now(),
             expiry_ms=expiry_ms,
             workbench_ok=False,
             workbench_error=err,
@@ -691,6 +694,7 @@ def _review_active_episode_locked(
         isinstance(evidence_diag, Mapping)
         and evidence_diag.get("prequalified") is True
         and evidence_diag.get("es_fill_at_ms") == es_fill_ms
+        and evidence_diag.get("now_ms") == now_ms
         and isinstance(qualified_evidence, Sequence)
         and not isinstance(qualified_evidence, (str, bytes, bytearray))
     ):
@@ -709,7 +713,7 @@ def _review_active_episode_locked(
         )
         merged_diag = dict(computed_diag)
         if isinstance(evidence_diag, Mapping):
-            if not qualified_items and isinstance(evidence_diag.get("channels"), Mapping) and evidence_diag["channels"]:
+            if not merged_diag.get("channels") and isinstance(evidence_diag.get("channels"), Mapping) and evidence_diag["channels"]:
                 merged_diag["channels"] = dict(evidence_diag["channels"])
             if not qualified_items and evidence_diag.get("reason"):
                 merged_diag["reason"] = str(evidence_diag["reason"])
@@ -1306,7 +1310,6 @@ def main(argv: list[str] | None = None) -> int:
         args.workbench_url,
         es_fill_at_ms=es_fill_ref_ms,
         expiry_ms=ep.expiry_ms,
-        now_ms=fetch_now_ms,
         token=wb_token,
         timeout_s=15.0,
     )

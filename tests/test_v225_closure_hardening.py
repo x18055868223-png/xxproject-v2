@@ -799,6 +799,85 @@ def test_v225_hold_reviewer_invariants(
     capsys.readouterr()
     assert "2d" in seen_ranges
 
+    # D) P1-1: post-HTTP clock refresh avoids spurious future_or_invalid_workbench_updated_at_ms,
+    #    and prequalified=True with mismatched review_cutoff_ms triggers re-qualification
+    t_es = ep.m1_entry_at_ms or (now_ms - 5_000)
+    t_http_base = (now_ms + 400_000) // 1000 * 1000
+    fake_clock_s = {"t": t_http_base / 1000.0}
+    with monkeypatch.context() as mc:
+        mc.setattr(hold_reviewer.time, "time", lambda: fake_clock_s["t"])
+        wb_stamp_mode = {"delta_ms": 1_000}
+
+        def _fake_wb_get(_url, **_kw):
+            fake_clock_s["t"] += 2.0
+            return {
+                "updated_at_ms": t_http_base + wb_stamp_mode["delta_ms"],
+                "market_context": {
+                    "market_facts": {
+                        "volume_price": {
+                            "micro_flow": {
+                                "fast_4h": {
+                                    "data_ready": True,
+                                    "bar_complete": True,
+                                    "cvd_unit": "BTC",
+                                    "symbol": "BTCUSDT",
+                                    "source": "binance_spot_aggtrades",
+                                    "cvd_sum": -12.5,
+                                    "momentum_return_pct": -0.45,
+                                    "window_start_ms": t_es - 14_400_000 + 5_000,
+                                    "end_ts_ms": t_es + 1_000,
+                                    "available_at_ms": t_es + 1_000,
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+
+        mc.setattr(hold_reviewer, "_http_get_json", _fake_wb_get)
+        items_ok, diag_ok = hold_reviewer._fetch_incremental_market_context_detailed(
+            "http://127.0.0.1:9", es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
+        )
+        assert [it["ref_id"] for it in items_ok] == ["E_FLOW_4H"]
+        assert diag_ok["now_ms"] == t_http_base + 2_000
+
+        fake_clock_s["t"] = (t_http_base + 10_000) / 1000.0
+        wb_stamp_mode["delta_ms"] = 15_000
+        items_fut, diag_fut = hold_reviewer._fetch_incremental_market_context_detailed(
+            "http://127.0.0.1:9", es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
+        )
+        assert items_fut == [] and diag_fut["reason"] == "future_or_invalid_workbench_updated_at_ms"
+
+    t_border = t_es + evidence_qual.DEFAULT_FLOW_MAX_AGE_MS
+    border_item = {
+        "ref_id": "E_FLOW_4H",
+        "channel": "spot_flow",
+        "source": "binance_spot_aggtrades",
+        "asof_ms": t_es + 1_000,
+        "available_at_ms": t_es + 1_000,
+        "summary": "borderline flow item",
+    }
+    border_diag = {
+        "prequalified": True,
+        "es_fill_at_ms": t_es,
+        "now_ms": t_border,
+        "channels": {"E_FLOW_4H": {"status": "OBSERVED_ALIGNED", "post_es": True}},
+    }
+    with _responses_server(_hold_sse_response("REVOKE", c_ids=["C1"], c_basis="flow negative [E_FLOW_4H]")) as (ep_url, _):
+        res_stale = hold_reviewer.review_active_episode(
+            episode=ep,
+            hand_dir=hand_dir,
+            index_points=[(t_border + 2_000, D("58000"))],
+            llm_config={"endpoint": ep_url, "model": "gpt-test", "api_key": "k"},
+            spot_usd=D("58000"),
+            qualified_evidence=[border_item],
+            evidence_diag=border_diag,
+            clock=lambda: t_border + 3_000,
+        )
+    assert res_stale["status"] == "AI_REVOKE_UNVERIFIED"
+    ev_doc_stale = json.loads((hand_dir / "reviews" / res_stale["review_id"] / "evidence.json").read_text(encoding="utf-8"))
+    assert ev_doc_stale["evidence_status"] == "EVIDENCE_UNAVAILABLE"
+
 
 # ---------------------------------------------------------------------------
 # 4. Maintenance SSOT, Settle & Tracking/Workbench Audit Visibility
