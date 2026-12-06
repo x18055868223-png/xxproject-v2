@@ -93,6 +93,8 @@ def _freeze_evidence_only_hand(
                 "hand_id": hand_id,
                 "expiry_ms": expiry_ms,
                 "verdict_seal": seal.VERDICT_SEAL,
+                "evidence_input_sha256": meta["input_sha256"],
+                "evidence_source_sha256": meta["source_sha256"],
                 "plan": {"plan_id": "v22-deal", "verdict_interface": instruction.INTERFACE},
             }
         )
@@ -229,13 +231,23 @@ def test_e2e_v22_deal_to_hold_review_dual_proof_revoke_and_settlement(tmp_path: 
             assert ep is not None and ep.matched_qty_btc == D("0.1")
             es_ts = ep.m1_entry_at_ms or ep.entry_closed_at_ms or venue.server_time_ms
 
-            # 1) HOLD verdict via deliver_hold_verdict -> remains TP_MANAGED
+            # 1) HOLD verdict with qualified post-ES evidence via deliver_hold_verdict -> AI_HOLD, remains TP_MANAGED
             r_hold = hold_reviewer.review_active_episode(
                 episode=ep,
                 hand_dir=hand_dir,
                 index_points=[(es_ts + 60_000, 61_500)],
                 llm_config=llm_cfg,
                 spot_usd=D("61500"),
+                qualified_evidence=[
+                    {
+                        "ref_id": "E_FLOW_4H",
+                        "channel": "spot_flow",
+                        "source": "binance_spot_aggtrades",
+                        "asof_ms": es_ts + 60_000,
+                        "available_at_ms": es_ts + 61_000,
+                        "summary": "fast_4h BTCUSDT cvd=+120.00 BTC ret=+0.50%",
+                    }
+                ],
                 clock=lambda: es_ts + 65_000,
             )
             assert r_hold["status"] == "AI_HOLD"
@@ -377,10 +389,11 @@ def test_deal_runner_crash_recovery_ntp_and_delivery_unknown_fence(tmp_path: Pat
     )
     call_dir = hand_rec / "api_calls" / "att_001_crash"
     call_dir.mkdir(parents=True, exist_ok=True)
+    rec_meta = json.loads((hand_rec / "evidence" / "identity.json").read_text(encoding="utf-8"))
     req_stub = {
         "verdict_seal": seal.VERDICT_SEAL,
         "model": "gpt-test",
-        "packet_hash": seal.encode({"a": 1}).decode(),
+        "packet_hash": rec_meta["input_sha256"],
         "endpoint": "http://127.0.0.1:9999/v1/responses",
         "metadata": {"initial_context": {"hand_id": "hand_rec"}},
     }
@@ -571,6 +584,7 @@ def test_signal_producer_legacy_cooldown_parse_failed_recovery_and_hold_status_c
         json.dumps(
             {
                 "generated_at_ms": now_ms,
+                "facts_asof_ms": now_ms,
                 "stale": False,
                 "health": "OK",
                 "subaccount_id": "sub-1",
@@ -639,6 +653,7 @@ def test_hold_reviewer_freshness_guard_and_deribit_fetch_failure_event(
     )
     base_doc = {
         "generated_at_ms": now_ms,
+        "facts_asof_ms": now_ms,
         "stale": False,
         "health": "OK",
         "subaccount_id": "sub-1",

@@ -188,6 +188,52 @@ def classify_p5_revoke_for_episode(
             and bool(p5_contract.revoke_exec_episode_id)
             and p5_contract.revoke_exec_episode_id == episode.episode_id
         ):
+            actual_post_es = (
+                episode.matched_qty_btc > ZERO
+                or (episode.m1_entry_at_ms is not None and episode.m1_entry_at_ms > 0)
+                or (
+                    episode.entry_closed_at_ms is not None
+                    and episode.entry_closed_at_ms > 0
+                    and not (episode.entry_closure_reason or "").startswith("ABORTED_ZERO_FILL")
+                )
+            )
+            if not actual_post_es:
+                return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+            actual_es_ms = (
+                episode.m1_entry_at_ms
+                if (episode.m1_entry_at_ms is not None and episode.m1_entry_at_ms > 0)
+                else episode.entry_closed_at_ms
+            )
+            es_fill_ms = p5_contract.revoke_es_fill_at_ms
+            tw_ts = p5_contract.revoke_touch_ts_ms
+            tw_px = p5_contract.revoke_touch_price_usd
+            if p5_contract.direct_sealed or p5_contract.revoke_evidence_verified:
+                if not p5_contract.revoke_evidence_verified:
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if es_fill_ms is None or es_fill_ms <= 0:
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if actual_es_ms is not None and actual_es_ms > 0 and es_fill_ms != actual_es_ms:
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if (
+                    tw_ts is None
+                    or tw_ts <= 0
+                    or tw_ts < es_fill_ms
+                    or (actual_es_ms is not None and actual_es_ms > 0 and tw_ts < actual_es_ms)
+                    or tw_ts >= episode.expiry_ms
+                ):
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if tw_px is None or tw_px <= ZERO:
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if (tw_px > episode.short_strike_usd) if episode.side == "put" else (tw_px < episode.short_strike_usd):
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+            else:
+                if es_fill_ms is not None and tw_ts is not None and (tw_ts < es_fill_ms or tw_ts >= episode.expiry_ms):
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
+                if tw_px is not None and (
+                    tw_px <= ZERO
+                    or ((tw_px > episode.short_strike_usd) if episode.side == "put" else (tw_px < episode.short_strike_usd))
+                ):
+                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
             return ("EXIT", "AI_REVOKE")
         return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
 
@@ -389,7 +435,7 @@ def check_new_exposure_permission(
         if (
             live_spot_usd is not None
             and p5_contract.require_outside_at_t0
-            and (purpose == "ADMIT" or (purpose == "EP" and episode is not None and episode.entry_spot_usd is None))
+            and (purpose == "ADMIT" or (purpose == "EP" and episode is not None and episode.entry_started_at_ms is None))
         ):
             if live_spot_usd <= ZERO:
                 return ExposurePermission(False, "SPOT_INDEX_UNAVAILABLE", halt_entry=False)
@@ -867,6 +913,7 @@ def _aggregate_episode_fills(
     pre_close_short = ZERO
     pre_lx_qty = ZERO
     latest_ep_trade_ms: int | None = None
+    earliest_es_trade_ms: int | None = None
     for tid in sorted(user_trades):
         tr = user_trades[tid]
         purpose = trade_purpose_for_episode(tr, episode=episode, cmd_by_label=cmd_by_lbl, cmd_by_order_id=cmd_by_oid)
@@ -878,6 +925,9 @@ def _aggregate_episode_fills(
                 latest_ep_trade_ms = max(latest_ep_trade_ms or 0, ts_tr)
         elif purpose == "ES":
             pre_es_qty += q
+            ts_tr = int(tr.get("timestamp_ms") or 0)
+            if q > ZERO and ts_tr > 0:
+                earliest_es_trade_ms = ts_tr if earliest_es_trade_ms is None else min(earliest_es_trade_ms, ts_tr)
         elif purpose in {"TP", "RX"}:
             pre_close_short += q
         elif purpose == "LX":
@@ -957,6 +1007,7 @@ def _aggregate_episode_fills(
         "lx_fee": ZERO,
         "missing_tx_count": 0,
         "latest_ep_trade_ms": latest_ep_trade_ms,
+        "earliest_es_trade_ms": earliest_es_trade_ms,
     }
     for tid in sorted(set(user_trades) | set(tx_trade)):
         tr = user_trades.get(tid) or {}
@@ -1230,10 +1281,18 @@ def evaluate_step(
         and m1_entry_at_ms is None
         and es_filled > ZERO
     ):
-        filled_es_cmd_ms = max(
-            [c.updated_at_ms or c.created_at_ms for c in es_cmds if c.filled_amount > ZERO] + [0]
+        earliest_es_tr_ms = int(fills.get("earliest_es_trade_ms") or 0)
+        cmd_ts_cands = [
+            c.updated_at_ms or c.created_at_ms
+            for c in es_cmds
+            if c.filled_amount > ZERO and (c.updated_at_ms or c.created_at_ms) > 0
+        ]
+        filled_es_cmd_ms = min(cmd_ts_cands) if cmd_ts_cands else 0
+        m1_entry_at_ms = (
+            earliest_es_tr_ms
+            if earliest_es_tr_ms > 0
+            else (filled_es_cmd_ms if filled_es_cmd_ms > 0 else now_ms)
         )
-        m1_entry_at_ms = filled_es_cmd_ms if filled_es_cmd_ms > 0 else now_ms
         m1_entry_index_usd = facts.spot_usd if facts.spot_usd > ZERO else episode.entry_spot_usd
 
     # 4. P5 Alerts, Irreversible Exit Latch & Entry Halt triggers (Spec 2.2.2)
@@ -1244,6 +1303,10 @@ def evaluate_step(
             alerts.append("HOLD_REVIEW_LLM_UNAVAILABLE")
         else:
             alerts = [a for a in alerts if a != "HOLD_REVIEW_LLM_UNAVAILABLE"]
+        if p5_contract.hold_review_evidence_unavailable:
+            alerts.append("HOLD_REVIEW_EVIDENCE_UNAVAILABLE")
+        else:
+            alerts = [a for a in alerts if a != "HOLD_REVIEW_EVIDENCE_UNAVAILABLE"]
 
     revoke_kind, revoke_reason = classify_p5_revoke_for_episode(
         p5_contract,
@@ -1271,6 +1334,10 @@ def evaluate_step(
             exit_latched = True
             exit_latch_reason = "OPERATOR_EXIT_ALL"
             exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
+        elif naked_breach:
+            exit_latched = True
+            exit_latch_reason = "NAKED_SHORT_BREACH"
+            exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
         elif m1_active and own_short_remaining > ZERO:
             exit_latched = True
             exit_latch_reason = "M1_MECHANICAL"
@@ -1280,12 +1347,11 @@ def evaluate_step(
             exit_latch_reason = "AI_REVOKE"
             # Spec 1.2.3 & 3.2: anchor exit_started_at_ms strictly to local latching now_ms!
             exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
-        elif naked_breach:
-            exit_latched = True
+    else:
+        if operator_exit_all and exit_latch_reason != "OPERATOR_EXIT_ALL":
+            exit_latch_reason = "OPERATOR_EXIT_ALL"
+        elif naked_breach and exit_latch_reason != "OPERATOR_EXIT_ALL":
             exit_latch_reason = "NAKED_SHORT_BREACH"
-            exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
-    elif operator_exit_all and exit_latch_reason != "OPERATOR_EXIT_ALL":
-        exit_latch_reason = "OPERATOR_EXIT_ALL"
 
     entry_halted = (
         episode.entry_halted
@@ -1367,7 +1433,7 @@ def evaluate_step(
             slice_qty_btc=probe_slice,
             clock_skew_high=clock_skew_high,
             has_external_pos=has_external_pos,
-            live_spot_usd=facts.spot_usd if probe_purpose == "EP" and episode.entry_spot_usd is None else None,
+            live_spot_usd=facts.spot_usd if probe_purpose == "EP" and episode.entry_started_at_ms is None else None,
         )
         if not entry_perm.allowed and entry_perm.halt_entry:
             entry_halted = True

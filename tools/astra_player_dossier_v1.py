@@ -40,6 +40,8 @@ except ImportError:
 DAY, MINUTE = 86_400_000, 60_000
 RESEARCH = 'AI Player v1 / ARD closeout 2026-11-15'
 PARSER = 'public-excerpts@1'
+_LEGACY_V21_EXECUTION_ALLOWED = False
+RETIRED_V22_CLI_COMMANDS = frozenset({'tick', 'response', 'freeze', 'event', 'startup'})
 EVENTS = {'OBSERVATION', 'REVIEW_REQUIRED', 'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED',
           'CONDITION_UNKNOWN', 'AI_HOLD', 'AI_REVOKE', 'AI_HOLD_UNKNOWN',
           'HOLD_REVIEW_FAILED', 'HOLD_REVIEW_QUEUED', 'HOLD_REVIEW_SKIPPED',
@@ -1131,10 +1133,17 @@ class Dossiers:
 
     @staticmethod
     def reply_deadline(exp, meta):
-        if exp['sample'] in {'HISTORICAL_REPLAY', 'FIXTURE'}:
+        sample = exp.get('sample') or 'AD_HOC'
+        if sample in {'HISTORICAL_REPLAY', 'FIXTURE'}:
             return None
-        grace = exp['plan']['reply_grace_ms'] if exp['sample'] == 'SCHEDULED' else 20 * MINUTE
-        return min(exp['expiry_ms'], meta['hand_frozen_at_ms'] + grace)
+        plan_obj = exp.get('plan') if isinstance(exp.get('plan'), Mapping) else {}
+        grace = plan_obj.get('reply_grace_ms') if sample == 'SCHEDULED' else None
+        if type(grace) is not int or grace <= 0:
+            grace = 20 * MINUTE
+        frozen_at = meta.get('hand_frozen_at_ms')
+        if type(frozen_at) is not int:
+            return exp.get('expiry_ms')
+        return min(exp['expiry_ms'], frozen_at + grace)
 
     def select(self, hand):
         for path in attempts(hand):
@@ -1730,8 +1739,12 @@ class Dossiers:
             raise ValueError('management accounting requires a settlement price')
         hands, episodes = [], []
         for hand in sorted((folder / 'hands').glob('hand_*')):
-            exp = read(hand / 'expected.json')
-            if fixture != (exp['sample'] == 'FIXTURE') or not (hand / 'evidence').is_dir():
+            exp_path = hand / 'expected.json'
+            if not exp_path.is_file():
+                continue
+            exp = read(exp_path)
+            sample = exp.get('sample') or 'AD_HOC'
+            if fixture != (sample == 'FIXTURE') or not (hand / 'evidence').is_dir():
                 continue
             self.verify_evidence(hand)
             decision = self.select(hand)
@@ -1838,7 +1851,7 @@ class Dossiers:
                     lock_status = 'UNLINKED'
                     lock_reason = pending_reason
                 management_status = 'NOT_APPLICABLE'
-            hand_row = dict(hand_id=hand.name, sample=exp['sample'], decision=decision and decision['judgment']['action'],
+            hand_row = dict(hand_id=hand.name, sample=sample, decision=decision and decision['judgment']['action'],
                             chosen_side=chosen, sides=pair, lower_payout_side=better,
                             t0_net_credit_after_entry_fee_btc=t0_credit,
                             hold_to_expiry_shadow_net_btc=shadow_net,
@@ -1905,13 +1918,13 @@ class Dossiers:
         for folder in sorted((self.root / 'dossiers').glob('Deribit_BTC_*')):
             try:
                 hands = [read(p) for p in (folder / 'hands').glob('*/expected.json')]
-                if not hands or all(h['sample'] == 'FIXTURE' for h in hands):
+                if not hands or all((h.get('sample') or 'AD_HOC') == 'FIXTURE' for h in hands):
                     continue
                 expiry = hands[0]['expiry_ms']
                 has_dealt_evidence = any(
                     (folder / 'hands' / h['hand_id'] / 'evidence' / 'identity.json').is_file()
                     for h in hands
-                    if h.get('sample') != 'FIXTURE' and isinstance(h.get('hand_id'), str)
+                    if (h.get('sample') or 'AD_HOC') != 'FIXTURE' and isinstance(h.get('hand_id'), str)
                 )
                 existing_outcomes = [read(p) for p in (folder / 'outcomes').glob('outcome_*/outcome.json')]
                 already_settled = (
@@ -1940,7 +1953,10 @@ class Dossiers:
         front = [f'# {folder.name}', '', f'到期 {utc(expiry).isoformat()} · {status}', '']
         lines, counts, lock_counts, live_archived_hands, live_archived_revisions = [], {}, {}, [], {}
         for hand in hands:
-            exp = read(hand / 'expected.json')
+            exp_path = hand / 'expected.json'
+            if not exp_path.is_file():
+                continue
+            exp = read(exp_path)
             decision = self.select(hand)
             prefix = f'hands/{hand.name}'
             replies = attempts(hand)
@@ -1955,11 +1971,14 @@ class Dossiers:
                 unanswered = last_note
             state = (decision['judgment']['action'] if decision else read(replies[-1])['status'] if replies else
                      unanswered or last_note or 'EXPECTED')
-            sample = exp['sample']
+            sample = exp.get('sample') or 'AD_HOC'
             counts.setdefault(sample, {})[state] = counts.setdefault(sample, {}).get(state, 0) + 1
             lines.append(f'- {sample} · {state} · [计划身份]({prefix}/expected.json)')
-            if exp['plan']:
-                lines[-1] += f" · {utc(exp['scheduled_at_ms']).isoformat()} · {exp['plan']['plan_id']}"
+            plan_obj = exp.get('plan')
+            if isinstance(plan_obj, Mapping) and plan_obj:
+                sched_ts = exp.get('scheduled_at_ms')
+                sched_part = utc(sched_ts).isoformat() if type(sched_ts) is int else sample
+                lines[-1] += f" · {sched_part} · {plan_obj.get('plan_id') or 'plan'}"
             if (hand / 'evidence').exists():
                 self.verify_evidence(hand)
                 lines[-1] += f' · [原始牌面]({prefix}/evidence/input.md) · [身份与来源]({prefix}/evidence/identity.json)'
@@ -2763,7 +2782,7 @@ def parse(raw, annotation, *, available_sides=None, prompt_version=None, verdict
                 depends_on_ard=annotation.get('depends_on_ard', False))
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -2829,7 +2848,9 @@ def main():
     review.add_argument('--supersedes')
     review.add_argument('--reason')
     command('summary')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.command in RETIRED_V22_CLI_COMMANDS and not _LEGACY_V21_EXECUTION_ALLOWED:
+        parser.exit(2, f'V22_LEGACY_PATH_RETIRED: {args.command} is retired in V2.2\n')
     d = Dossiers(args.root, require_reply_provenance=os.environ.get('ASTRA_AI_SHADOW_EXPERIMENT') == '1')
     with writer(d.root, timeout_s=30.0):
         if args.command == 'tick':

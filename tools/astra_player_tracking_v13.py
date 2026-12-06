@@ -53,7 +53,7 @@ SHADOW_EXIT_SCHEMA = 'shadow_exit_snapshot@1'
 VALUATION_TIERS = ('EXECUTABLE_TWO_LEG_QUOTE', 'INDICATIVE_MARK_ONLY', 'UNPRICED')
 INDICATIVE_MARK_MAX_AGE_MS = 30_000
 PRE_REVOKE_REF_MAX_AGE_MS = 10 * 60_000
-RETIRED_V22_COMMANDS = frozenset({'auto-deal', 'prewarm', 'check-open', 'sync-open'})
+RETIRED_V22_COMMANDS = frozenset({'auto-deal', 'prewarm', 'check-open', 'sync-open', 'sync', 'link', 'revalidate-entry'})
 _LEGACY_V21_EXECUTION_ALLOWED = False
 
 
@@ -7905,8 +7905,10 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
     notes.sort(key=lambda p: p['recorded_at_ms'])
     tracking_read_error = rec_err or pend_err or req_err or blk_err or note_err
     deadline = dossier.Dossiers.reply_deadline(exp, frozen) if frozen else None
-    attempts = sorted((load(p) for p in (hand / 'responses').glob('*/attempt.json') if not p.parent.name.startswith('.')),
-                      key=lambda p: p['ordinal'])
+    attempts = sorted(
+        (load(p) for p in (hand / 'responses').glob('*/attempt.json') if not p.parent.name.startswith('.')),
+        key=lambda p: (p.get('ordinal') if isinstance(p.get('ordinal'), int) else 0, p.get('recorded_at_ms') or 0),
+    )
     last_note_state = notes[-1].get('state') if notes else None
     pre_deadline_window = (deadline is None or now < deadline)
     state = (
@@ -7950,6 +7952,14 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         and isinstance(pending_lock, dict) and pending_lock.get('state') == 'PENDING_LOCK'
         and isinstance(lock_deadline_ms, int) and now < lock_deadline_ms
     )
+    lkeys = live_hand_keys if live_hand_keys is not None else _active_or_filled_live_hand_keys(exec_status_path=exec_status_path)
+    in_live_exec = hand.name in lkeys or (hand.parent.parent.name, hand.name) in lkeys
+    plan_obj = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
+    is_direct_sealed = bool(
+        decision
+        and not receipt
+        and (exp.get('verdict_seal') == seal.VERDICT_SEAL or plan_obj.get('verdict_interface') == 'financial-instruction@2')
+    )
     lock_state = ('TRACKING' if tracker in (tracker_status or {}) else 'ARCHIVED' if archived_live_or_traj else 'TRACKER_UNAVAILABLE'
                   if tracker else 'LOCK_BLOCKED' if blocked
                   else 'PENDING_LOCK' if is_pending_active
@@ -7957,8 +7967,8 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
                   else 'LINK_UNVERIFIED' if any(n['state'] == 'LINK_UNVERIFIED' for n in notes)
                   else req['state'] if isinstance(req, dict) and req.get('state')
                   else 'LINK_UNVERIFIED' if tracking_read_error is not None
+                  else ('TRACKING' if in_live_exec else 'DIRECT_SEALED') if is_direct_sealed
                   else None)
-    plan_obj = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
     plan_id = plan_obj.get('plan_id') if isinstance(plan_obj.get('plan_id'), str) and plan_obj.get('plan_id').strip() else None
     sched_ms = exp.get('scheduled_at_ms') if type(exp.get('scheduled_at_ms')) is int else None
     era = (
@@ -7967,9 +7977,10 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         else 'v1'
     )
     initial_usage = _normalize_usage(((attempt or {}).get('configuration') or {}).get('usage'))
-    result = dict(dossier_id=exp['dossier_id'], hand_id=hand.name, sample=exp['sample'], state=state,
+    result = dict(dossier_id=exp['dossier_id'], hand_id=hand.name, sample=exp.get('sample') or 'AD_HOC', state=state,
                   expiry_ms=exp['expiry_ms'], frozen_at_ms=(frozen or {}).get('hand_frozen_at_ms'),
-                  scheduled_at_ms=exp['scheduled_at_ms'], plan_id=plan_id, era=era,
+                  scheduled_at_ms=exp.get('scheduled_at_ms'), plan_id=plan_id, era=era,
+                  direct_sealed=is_direct_sealed,
                   side=(decision or {}).get('judgment', {}).get('side'),
                   model=(decision or {}).get('model') or (attempts[-1].get('model') if attempts else None),
                   usage=initial_usage,
@@ -7992,13 +8003,13 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
     def _call_sort_ts(c_dir):
         r_doc = optional(c_dir / 'request.json') or {}
         d_doc = optional(c_dir / 'dispatch.json') or {}
-        return int(r_doc.get('requested_at_ms') or d_doc.get('requested_at_ms') or d_doc.get('started_at_ms') or 0)
+        return int(r_doc.get('requested_at_ms') or d_doc.get('requested_at_ms') or d_doc.get('started_at_ms') or d_doc.get('dispatched_at_ms') or 0)
 
     call = max(calls, key=_call_sort_ts, default=None)
     dispatch = optional(call / 'dispatch.json') if call else None
     sent = (optional(call / 'request.json') or (
         dict(
-            requested_at_ms=dispatch.get('requested_at_ms') or dispatch.get('started_at_ms'),
+            requested_at_ms=dispatch.get('requested_at_ms') or dispatch.get('started_at_ms') or dispatch.get('dispatched_at_ms'),
             model=dispatch.get('model'),
         )
         if isinstance(dispatch, dict)
@@ -8027,6 +8038,15 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         or (pending_lock or {}).get('last_failure_reason')
         or tracking_err_reason
     )
+    disp_start = (
+        dispatch.get('started_at_ms') or dispatch.get('dispatched_at_ms') or dispatch.get('recorded_at_ms')
+        if isinstance(dispatch, dict) else None
+    )
+    disp_timeout = (
+        dispatch.get('timeout_s')
+        if isinstance(dispatch, dict) and isinstance(dispatch.get('timeout_s'), (int, float))
+        else 360.0
+    )
     if not receipt and note.get('state') == 'DEAL_BLOCKED' and note.get('recorded_at_ms') == updated:
         stage = 'DEAL_BLOCKED'
     elif not decision and frozen and not attempts and (
@@ -8037,7 +8057,7 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
             stage = 'REPLY_SAVED'
         elif not sent:
             stage = 'DISPATCH_EXPIRED' if deadline and now >= deadline else 'AWAITING_DISPATCH'
-        elif (deadline and now >= deadline) or (dispatch and now >= dispatch['started_at_ms'] + dispatch['timeout_s'] * 1000):
+        elif (deadline and now >= deadline) or (isinstance(disp_start, int) and now >= disp_start + disp_timeout * 1000):
             stage = 'DELIVERY_UNKNOWN'
         else:
             stage = 'REQUEST_IN_PROGRESS' if dispatch else 'DELIVERY_UNKNOWN'
@@ -8046,8 +8066,11 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
     elif not decision and last.get('status') == 'VALID':
         stage = 'DECISION_PENDING'
     elif decision and stage == 'Accept':
-        handoff_cap = lock_deadline_ms if isinstance(lock_deadline_ms, int) else min(exp['expiry_ms'], decision['decided_at_ms'] + HANDOFF_MS)
-        stage = 'HANDOFF_EXPIRED' if now >= handoff_cap else 'HANDOFF_PENDING'
+        if is_direct_sealed:
+            stage = 'DIRECT_SEALED'
+        else:
+            handoff_cap = lock_deadline_ms if isinstance(lock_deadline_ms, int) else min(exp['expiry_ms'], decision['decided_at_ms'] + HANDOFF_MS)
+            stage = 'HANDOFF_EXPIRED' if now >= handoff_cap else 'HANDOFF_PENDING'
     result.update(stage=stage, last_update_ms=updated, reply_deadline_ms=deadline, stage_reason=reason)
     if sent and not result['model']:
         result['model'] = sent.get('model')
@@ -8078,8 +8101,7 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
             live_archive_out['two_stage_settlement'] = live_arch.get('two_stage_settlement')
         result['live_execution_archive'] = live_archive_out
     else:
-        lkeys = live_hand_keys if live_hand_keys is not None else _active_or_filled_live_hand_keys(exec_status_path=exec_status_path)
-        if hand.name in lkeys or (hand.parent.parent.name, hand.name) in lkeys:
+        if in_live_exec:
             pass
         else:
             arch_rej = _valid_admission_reject_archive(hand)
@@ -8119,19 +8141,32 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         return result
     if frozen:
         meta, raw, source = evidence(hand)
-        board = raw.decode('utf-8').split('## 本局牌面', 1)[1].split('## 读完后另写', 1)[0].strip()
+        raw_text = raw.decode('utf-8')
+        if '## 本局牌面' in raw_text:
+            board = raw_text.split('## 本局牌面', 1)[1].split('## 读完后另写', 1)[0].strip()
+        else:
+            board = raw_text.strip()
         proof = []
-        for case, card in zip(source['cases'], source['cards']):
-            side = card['side']
-            proof.append(dict(side=side, contract=contract_fields(dossier.player.bind(case, card, side)),
-                              case_id=case['case_id'], read_at_ms=card['read_at_ms'], index_usd=card['index_usd'],
-                              quote=quote_reference(dossier.player.values(case, 'L2.quote'))))
-        path = source['index_path']
+        for case, card in zip(source.get('cases') or (), source.get('cards') or ()):
+            side = (card or {}).get('side')
+            if side not in {'put', 'call'}:
+                continue
+            try:
+                bound_c = contract_fields(dossier.player.bind(case, card, side))
+            except Exception:
+                c_dict, _ = seal.extract_source_contract({'cases': [case], 'cards': [card]}, side)
+                bound_c = contract_fields(c_dict)
+            q_vals = dossier.player.values(case, 'L2.quote')
+            proof.append(dict(side=side, contract=bound_c,
+                              case_id=case.get('case_id'), read_at_ms=card.get('read_at_ms'), index_usd=card.get('index_usd'),
+                              quote=quote_reference(q_vals) if q_vals else None))
+        path = source.get('index_path') if isinstance(source.get('index_path'), dict) else {}
+        hist = source.get('history') if isinstance(source.get('history'), list) else []
         result.update(identity=meta, board=board, contracts=proof,
                       ard_line=next((line for line in board.splitlines() if line.startswith('**锚相对动态ARD')), None),
                       source=dict(name=source.get('source'), index_name=path.get('index_name'),
-                                  fetched_at_ms=path.get('fetched_at_ms'), points=len(path.get('points', [])),
-                                  pin_records=len(source['history'])))
+                                  fetched_at_ms=path.get('fetched_at_ms'), points=len(path.get('points') or []),
+                                  pin_records=len(hist)))
     ep = hand.parent.parent / 'episodes' / receipt['origin']['dossier_episode_id'] if receipt else None
     if ep is None and decision and frozen:
         for ep_meta_p in (hand.parent.parent / 'episodes').glob('episode_*/episode.json'):
@@ -8140,13 +8175,21 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
                 ep = ep_meta_p.parent
                 break
     sorted_events = []
-    if ep:
-        for ev_p in (ep / 'events').glob('*.json'):
+    seen_ev_ids = set()
+    event_dirs = []
+    if ep is not None and (ep / 'events').is_dir():
+        event_dirs.append(ep / 'events')
+    if (hand / 'events').is_dir():
+        event_dirs.append(hand / 'events')
+    for ev_dir in event_dirs:
+        for ev_p in ev_dir.glob('*.json'):
             ev_doc, ev_err = _optional_tolerant(ev_p)
             if (ev_err is None and isinstance(ev_doc, dict)
-                    and isinstance(ev_doc.get('recorded_at_ms'), int) and ev_doc.get('event_id')):
+                    and isinstance(ev_doc.get('recorded_at_ms'), int) and ev_doc.get('event_id')
+                    and ev_doc['event_id'] not in seen_ev_ids):
+                seen_ev_ids.add(ev_doc['event_id'])
                 sorted_events.append(ev_doc)
-        sorted_events.sort(key=lambda e: (e['recorded_at_ms'], e['event_id']))
+    sorted_events.sort(key=lambda e: (e['recorded_at_ms'], e['event_id']))
     _grid_obs_kinds = {'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED', 'CONDITION_UNKNOWN', 'OBSERVATION'}
     lifecycle_events = [e for e in sorted_events if e.get('kind') not in _grid_obs_kinds]
     trig_evs = [e for e in sorted_events if e.get('kind') == 'CONDITION_TRIGGERED']
@@ -8164,7 +8207,7 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         recent_map[ev_item['event_id']] = ev_item
     recent = sorted(recent_map.values(), key=lambda e: (e['recorded_at_ms'], e['event_id']))
     frozen_cond = optional(ep / 'condition.json') if ep else None
-    mgmt = _episode_management_data(ep, frozen_cond, sorted_events, include_reply=True) if ep else None
+    mgmt = _episode_management_data(ep, frozen_cond, sorted_events, include_reply=True) if (ep or sorted_events) else None
     revoke_cutoff_ms = None
     if mgmt is not None:
         sm_info = mgmt.get('shadow_management') or {}

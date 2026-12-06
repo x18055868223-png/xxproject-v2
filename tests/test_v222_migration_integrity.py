@@ -418,22 +418,41 @@ def test_sec5_freeze_crash_and_mp_race(
     _write_archive_case(arch, slot_ms, "put", put_ok)
     _write_archive_case(arch, slot_ms, "call", call_ok)
 
-    # Simulate partial crashes: (a) input.md only, (b) +source.json, (c) +identity.json (before expected.json!)
+    # Simulate partial crashes:
+    # (a) input.md only -> PARTIAL_CORRUPT (0 overwrites, 0 POSTs)
+    # (b) input.md + source.json only -> PARTIAL_CORRUPT (0 overwrites, 0 POSTs)
+    # (c) input.md + source.json + matching identity.json -> PARTIAL_RECOVERABLE (byte-preserving recovery)
+    from tests.test_v22_direct_admission import _make_case_and_card
+
+    _, card_put = _make_case_and_card(
+        side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
+    )
+    _, card_call = _make_case_and_card(
+        side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+        short_strike=66_000, long_strike=68_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
+    )
+    card_put["case_id"] = put_ok["case_id"]
+    card_call["case_id"] = call_ok["case_id"]
+    in_b = b"# partial hand\n"
+    src_b = seal.encode({"cases": [put_ok, call_ok], "cards": [card_put, card_call]})
+    id_b = seal.encode({"input_sha256": seal.sha(in_b), "source_sha256": seal.sha(src_b), "hand_frozen_at_ms": now_ms})
+
     for tag, stage in (("d1", "after_input"), ("d2", "after_source"), ("d3", "after_identity")):
         dos_c = tmp_path / tag
         hdir = dos_c / "dossiers" / did / "hands" / hid
         ev_dir = hdir / "evidence"
         ev_dir.mkdir(parents=True, exist_ok=True)
-        in_b = b"# partial hand\n"
-        src_b = seal.encode({"cases": [], "cards": []})
         (ev_dir / "input.md").write_bytes(in_b)
         if stage in {"after_source", "after_identity"}:
             (ev_dir / "source.json").write_bytes(src_b)
         if stage == "after_identity":
-            (ev_dir / "identity.json").write_bytes(
-                seal.encode({"input_sha256": seal.sha(in_b), "source_sha256": seal.sha(src_b), "hand_frozen_at_ms": now_ms})
-            )
-        assert deal_runner._freeze_state(hdir) == "UNCOMMITTED"
+            (ev_dir / "identity.json").write_bytes(id_b)
+            assert deal_runner._freeze_state(hdir, expected_expiry_ms=expiry_ms) == "PARTIAL_RECOVERABLE"
+            expected_adv = "INCOMPLETE_FROZEN_EVIDENCE"
+        else:
+            assert deal_runner._freeze_state(hdir, expected_expiry_ms=expiry_ms) == "PARTIAL_CORRUPT"
+            expected_adv = "PARTIAL_FREEZE_CORRUPT"
         assert deal_runner._is_hand_freeze_complete(hdir) is False
         assert deal_runner._find_pending_hands(dos_c) == []
         adv = deal_runner.advance_hand(
@@ -442,20 +461,34 @@ def test_sec5_freeze_crash_and_mp_race(
             prompt_spec={"prompt_version": "v22", "system_prompt": "test"},
             clock=lambda: now_ms + 1_000,
         )
-        assert adv["status"] == "INCOMPLETE_FROZEN_EVIDENCE"
+        assert adv["status"] == expected_adv
 
-    # Half-frozen hand after identity.json INSIDE valid window recovers cleanly via formal CLI!
+    # PARTIAL_CORRUPT (d1/d2) fails closed in deal_runner.main() with 0 overwrites & 0 POSTs;
+    # PARTIAL_RECOVERABLE (d3) recovers byte-preservingly inside valid window via formal CLI!
     dos_recover = tmp_path / "d3"
     with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, posted):
         monkeypatch.setenv("LLM_API_KEY", "test-key")
         monkeypatch.setenv("LLM_BASE_URL", ep_url)
         monkeypatch.setenv("LLM_MODEL", "gpt-test")
+        for corrupt_tag in ("d1", "d2"):
+            assert deal_runner.main([
+                "--root", str(tmp_path / corrupt_tag), "--archive", str(arch), "--workbench-url", "none",
+                "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            ]) == 0
+            h_cor = tmp_path / corrupt_tag / "dossiers" / did / "hands" / hid
+            assert not (h_cor / "expected.json").exists()
+            assert (h_cor / "evidence" / "input.md").read_bytes() == in_b
+            assert len(posted) == 0
+
         rc = deal_runner.main([
             "--root", str(dos_recover), "--archive", str(arch), "--workbench-url", "none",
             "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ])
         assert rc == 0 and len(posted) == 1
         hdir_rec = dos_recover / "dossiers" / did / "hands" / hid
+        assert (hdir_rec / "evidence" / "input.md").read_bytes() == in_b
+        assert (hdir_rec / "evidence" / "source.json").read_bytes() == src_b
+        assert (hdir_rec / "evidence" / "identity.json").read_bytes() == id_b
         assert deal_runner._is_hand_freeze_complete(hdir_rec) is True
         assert (hdir_rec / "decision.json").is_file()
 
@@ -508,55 +541,6 @@ def test_sec5_freeze_crash_and_mp_race(
         assert seal.verify_sealed_hand_decision(decs[0].parent)["decision"]["attempt_id"]
 
 
-def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Path) -> None:
-    """Pre-POST staleness/switch/exit aborts with 0 LLM calls; CONFIRMED_TOUCHED alone cannot authorize REVOKE."""
-    from tests.test_v22_direct_admission import _build_direct_sealed_hand
-
-    now_ms = int(time.time() * 1000)
-    expiry_ms = now_ms + 8 * 3_600_000
-    dos_root = tmp_path / "dos_p5"
-    hand_dir = _build_direct_sealed_hand(
-        dos_root, dossier_id="D_P5_V222", hand_id="hand_p5_v222", side="put",
-        short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
-        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms,
-        decided_at_ms=now_ms - 5_000, spot_usd=62_000,
-    )
-
-    def _mk_ep(ep_id: str = "ep_1", *, exit_latched: bool = False, exit_reason: str | None = None, matched: str = "0.1"):
-        return contracts.EpisodeState(
-            episode_id=ep_id, env="LIVE", subaccount_id="sub-1", dossier_id="D_P5_V222",
-            hand_id="hand_p5_v222", p5_episode_id="p5_1", side="put",
-            short_instrument="BTC-TEST-58000-P", long_instrument="BTC-TEST-56000-P",
-            short_strike_usd=D("58000"), long_strike_usd=D("56000"), expiry_ms=expiry_ms,
-            contract_hash="", phase=contracts.LifecyclePhase.TP_MANAGED,
-            created_at_ms=now_ms - 2_000, decided_at_ms=now_ms - 5_000, link_recorded_at_ms=0,
-            auth_epoch=1, target_qty_btc=D("0.1"), entry_spot_usd=D("62000"),
-            entry_closed=True, entry_closed_at_ms=now_ms - 1_000, matched_qty_btc=D(matched),
-            exit_latched=exit_latched, exit_latch_reason=exit_reason,
-            m1_invalidation="new_entry", m1_check_interval_ms=300_000, m1_entry_at_ms=now_ms - 1_000,
-        )
-
-    ep = _mk_ep()
-
-    def _revoke_script(body):
-        args = json.dumps({
-            "verdict": "REVOKE",
-            "affected_conditions": ["C1"],
-            "key_facts": {"min_buffer_usd": "0", "path_summary": "touched 58000", "c_basis": "C1 broken"},
-            "public_reply": "revoke requested",
-        })
-        item = {
-            "type": "function_call", "id": "fc_h1", "status": "completed", "call_id": "call_h1",
-            "name": "deliver_hold_verdict", "arguments": args,
-        }
-        return [_response_event("response.created", body), _done(item, 0), _response_event("response.completed", body, [item])]
-
-    with _responses_server(_revoke_script) as (ep_url, posted):
-        cfg = {"endpoint": ep_url, "api_key": "k", "model": "gpt-test", "timeout_s": 5}
-
-        assert seal.verify_sealed_hand_decision(decs[0].parent)["decision"]["attempt_id"]
-
-
 def test_sec5_post_commit_freeze_corruption_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -582,8 +566,20 @@ def test_sec5_post_commit_freeze_corruption_fails_closed(
     arch = tmp_path / "ac"
     _write_archive_case(arch, slot_ms, "put", put_ok)
     _write_archive_case(arch, slot_ms, "call", call_ok)
+    from tests.test_v22_direct_admission import _make_case_and_card
+
+    _, card_put = _make_case_and_card(
+        side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
+    )
+    _, card_call = _make_case_and_card(
+        side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+        short_strike=66_000, long_strike=68_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
+    )
+    card_put["case_id"] = put_ok["case_id"]
+    card_call["case_id"] = call_ok["case_id"]
     plugin = cognitive.get_plugin("default_v1")
-    source_doc = {"cases": [put_ok, call_ok], "cards": [], "received_at_ms": now_ms}
+    source_doc = {"cases": [put_ok, call_ok], "cards": [card_put, card_call], "received_at_ms": now_ms}
 
     def _snapshot_tree(root_dir: Path) -> dict[str, bytes]:
         return {

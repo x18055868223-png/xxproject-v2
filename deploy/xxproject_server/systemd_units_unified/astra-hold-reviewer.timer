@@ -3,7 +3,7 @@ Description=Run xxproject V2.2 P5 Hold Reviewer cadence
 
 [Timer]
 OnBootSec=90s
-OnUnitActiveSec=120s
+OnUnitInactiveSec=120s
 AccuracySec=10s
 
 [Install]

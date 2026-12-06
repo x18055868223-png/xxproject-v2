@@ -207,7 +207,7 @@ def reduce_response(response, catalog):
 def hold_schema():
     text = {"type": "string"}
     key_facts = _object(min_buffer_usd=text, path_summary=text, c_basis=text)
-    affected = {"type": "array", "items": text, "minItems": 1}
+    affected = {"type": "array", "items": text, "minItems": 0}
     return _object(
         verdict=_enum("HOLD", "REVOKE", "UNKNOWN"),
         affected_conditions=affected,
@@ -273,6 +273,8 @@ def reduce_hold_response(response):
             parsed = decode(argument)
             if not _matches(parsed, spec):
                 raise ValueError("hold instruction violates schema or lacks required content")
+            if parsed["verdict"] == "REVOKE" and not parsed["affected_conditions"]:
+                raise ValueError("REVOKE hold instruction requires non-empty affected_conditions")
             unique[canonical(parsed)] = parsed
         except (KeyError, TypeError, ValueError, RecursionError) as exc:
             raise DeliveryError("INVALID_HOLD_INSTRUCTION", str(exc)) from exc

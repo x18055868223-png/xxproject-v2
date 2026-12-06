@@ -1,8 +1,12 @@
 # Unified xxproject Server Release Package (`deploy/xxproject_server`)
 
-Single-commit authoritative release builder, verifier, atomic installer (23 unified `systemd` units), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
+Single-commit authoritative release builder, verifier, atomic installer (21 unified `systemd` units, plus optional `astra-execution-coordinator.service` when `--with-execution` is enabled), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
 
-`astra-player-check.timer` publishes fixed-grid conditions through a dedicated service. `astra-player-sync.timer` keeps the existing hold-review schedule. The two services share the immutable dossier and use separate writer locks. When upgrading or rolling back across the split, the installer stops both timer lanes before switching `current`. Rollbacks to the combined service use the current deployer to retire both dedicated check units.
+## V2.2 Systemd Units & Lifecycle
+- **Unified units (21)**: 3 persistent daemons (`gexmonitorapi.service`, `astra-signal-producer.service`, `astra-workbench-v20.service`) and 9 timer/oneshot pairs (`astra-deal-runner`, `astra-hold-reviewer`, `astra-dossier-maintenance`, `astra-player-settle`, `astra-research-archive`, `astra-map-data`, `astra-kpf-light`, `astra-log-retention`, `signal-audit-materialize`).
+- **Execution unit (optional `--with-execution`)**: `astra-execution-coordinator.service` + `astra-workbench-v20.service.d/60-exec-control.conf`.
+- **Retired V2.1 units**: `astra-player-{deal,prewarm,sync,check}.{service,timer}` are stopped, disabled, and removed on V2.2 upgrade (and restored only on V2.1 rollback, subject to unsettled-episode / `--force-active-rollback` safety guards).
+- **Window & hotfix guards**: live root switches refuse edits inside `07:50–08:35 UTC` and `15:50–16:35 UTC` or while `astra-deal-runner.service`, `astra-hold-reviewer.service`, `astra-player-deal.service`, or `astra-player-settle.service` is active unless `--allow-window-override` is passed; `--allow-active-episode-hotfix` is limited to same-generation OPEN-TP hotfixes and blocked across `V2.1 <-> V2.2` boundaries.
 
 ## Commands
 
@@ -17,7 +21,7 @@ Preflight, install, verify, and roll back (add `--root-prefix /tmp/rehearsal --n
 ```bash
 python3 deploy/xxproject_server/deploy_release.py preflight --package /tmp/xxproject-server.tar.gz
 python3 deploy/xxproject_server/deploy_release.py install --package /tmp/xxproject-server.tar.gz --apply-units
-python3 deploy/xxproject_server/deploy_release.py verify --expected-core-version 2.0.6
+python3 deploy/xxproject_server/deploy_release.py verify --expected-core-version 2.0.7
 python3 deploy/xxproject_server/deploy_release.py rollback --apply-units
 ```
 

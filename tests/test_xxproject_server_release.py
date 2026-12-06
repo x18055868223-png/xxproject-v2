@@ -1239,7 +1239,7 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
             unit = cmd[2]
             if unit == "astra-player-settle.timer":
                 return _FakeCompleted(f"{settle_status[0]}\n")
-            if unit in health_v1.V21_RETIRED_TIMERS:
+            if unit in health_v1.V21_RETIRED_TIMERS or unit in health_v1.V21_RETIRED_SERVICES:
                 return _FakeCompleted("inactive\n")
             return _FakeCompleted("active\n")
         if cmd[:2] == ["systemctl", "show"]:

@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import time
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError
@@ -274,47 +275,69 @@ def check_ntp_skew(
 ) -> dict[str, Any]:
     """Pure-stdlib SNTPv4 clock skew check returning `{ok, skew_ms, server_ms, rtt_ms, error}`."""
     pkt = b"\x1b" + 47 * b"\x00"
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(max(0.2, float(timeout_s)))
-    try:
-        t0_ms = int(time.time() * 1000)
-        sock.sendto(pkt, (host, int(port)))
-        resp, _ = sock.recvfrom(1024)
-        t1_ms = int(time.time() * 1000)
-        if len(resp) < 48:
-            return {"ok": False, "skew_ms": None, "server_ms": None, "rtt_ms": t1_ms - t0_ms, "error": "short_ntp_packet"}
-        tx_sec, tx_frac = struct.unpack("!2I", resp[40:48])
-        server_s = (tx_sec - _NTP_DELTA_1900_TO_1970) + (tx_frac / (1 << 32))
-        server_ms = int(round(server_s * 1000.0))
-        local_mid = (t0_ms + t1_ms) // 2
-        skew_ms = abs(server_ms - local_mid)
-        ok = skew_ms <= int(max_skew_ms)
-        return {
-            "ok": ok,
-            "skew_ms": skew_ms,
-            "server_ms": server_ms,
-            "rtt_ms": max(0, t1_ms - t0_ms),
-            "error": None if ok else f"ntp_skew_exceeded:{skew_ms}ms>{max_skew_ms}ms",
-        }
-    except OSError as exc:
-        return {"ok": False, "skew_ms": None, "server_ms": None, "rtt_ms": None, "error": f"ntp_unreachable:{exc}"}
-    finally:
-        sock.close()
+    last_exc: OSError | None = None
+    for _attempt in range(2):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(max(0.2, float(timeout_s)))
+        try:
+            t0_ms = int(time.time() * 1000)
+            sock.sendto(pkt, (host, int(port)))
+            resp, _ = sock.recvfrom(1024)
+            t1_ms = int(time.time() * 1000)
+            if len(resp) < 48:
+                return {"ok": False, "skew_ms": None, "server_ms": None, "rtt_ms": t1_ms - t0_ms, "error": "short_ntp_packet"}
+            tx_sec, tx_frac = struct.unpack("!2I", resp[40:48])
+            server_s = (tx_sec - _NTP_DELTA_1900_TO_1970) + (tx_frac / (1 << 32))
+            server_ms = int(round(server_s * 1000.0))
+            local_mid = (t0_ms + t1_ms) // 2
+            skew_ms = abs(server_ms - local_mid)
+            ok = skew_ms <= int(max_skew_ms)
+            return {
+                "ok": ok,
+                "skew_ms": skew_ms,
+                "server_ms": server_ms,
+                "rtt_ms": max(0, t1_ms - t0_ms),
+                "error": None if ok else f"ntp_skew_exceeded:{skew_ms}ms>{max_skew_ms}ms",
+            }
+        except OSError as exc:
+            last_exc = exc
+        finally:
+            sock.close()
+    if os.name == "posix":
+        try:
+            res = subprocess.run(
+                ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if res.returncode == 0 and res.stdout.strip().lower() == "yes":
+                return {
+                    "ok": True,
+                    "skew_ms": None,
+                    "server_ms": None,
+                    "rtt_ms": None,
+                    "error": None,
+                    "source": "timedatectl",
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"ok": False, "skew_ms": None, "server_ms": None, "rtt_ms": None, "error": f"ntp_unreachable:{last_exc}"}
 
 
 def load_llm_config_from_env() -> dict[str, Any]:
     """Read authoritative LLM endpoint/model/credentials from standard service env vars."""
     api_key = (
-        os.environ.get("ASTRA_WORKBENCH_LLM_API_KEY")
-        or os.environ.get("ASTRA_PLAYER_LLM_API_KEY")
+        os.environ.get("ASTRA_PLAYER_LLM_API_KEY")
         or os.environ.get("LLM_API_KEY")
+        or os.environ.get("ASTRA_WORKBENCH_LLM_API_KEY")
         or os.environ.get("OPENAI_API_KEY")
         or ""
     ).strip()
     endpoint = (
-        os.environ.get("ASTRA_WORKBENCH_LLM_ENDPOINT")
-        or os.environ.get("ASTRA_PLAYER_LLM_ENDPOINT")
+        os.environ.get("ASTRA_PLAYER_LLM_ENDPOINT")
         or os.environ.get("LLM_BASE_URL")
+        or os.environ.get("ASTRA_WORKBENCH_LLM_ENDPOINT")
         or os.environ.get("OPENAI_BASE_URL")
         or ""
     ).strip()

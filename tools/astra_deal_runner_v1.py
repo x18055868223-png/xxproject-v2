@@ -8,6 +8,7 @@ idempotency fences, and atomic sealing to `decision.json` (`financial-verdict-fr
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import datetime as dt
 import gzip
 import json
@@ -80,14 +81,17 @@ def _seal_attempt_and_decision(
     if plan_bytes is not None:
         _atomic_write_bytes(bundle_dir / "condition_plan.json", plan_bytes)
 
-    siblings = sorted(p for p in (hand_dir / "responses").glob("*/attempt.json") if not p.parent.name.startswith("."))
+    siblings = sorted(
+        p for p in (hand_dir / "responses").glob("*/attempt.json")
+        if not p.parent.name.startswith(".") and p.parent != bundle_dir
+    )
     req_ts = request_payload.get("requested_at_ms")
     eff_requested = int(req_ts) if isinstance(req_ts, int) and not isinstance(req_ts, bool) else int(decided_at_ms)
-    packet_hash = str(request_payload.get("packet_hash") or "")
-    if not packet_hash:
-        id_doc = _read_optional(hand_dir / "evidence" / "identity.json")
-        if isinstance(id_doc, Mapping):
-            packet_hash = str(id_doc.get("input_sha256") or "")
+    id_doc = _read_optional(hand_dir / "evidence" / "identity.json")
+    expected_input_sha = str(id_doc.get("input_sha256") or "") if isinstance(id_doc, Mapping) else ""
+    if "packet_hash" in request_payload and request_payload.get("packet_hash") != expected_input_sha:
+        raise ValueError("request packet_hash mismatches frozen evidence input_sha256")
+    packet_hash = str(request_payload.get("packet_hash") or expected_input_sha)
     attempt: dict[str, Any] = {
         "attempt_id": attempt_id,
         "ordinal": len(siblings) + 1,
@@ -162,42 +166,115 @@ def _reduce_and_seal_saved_reply(
     }
 
 
-def _freeze_state(hand_dir: Path) -> str:
-    """Classify committed freeze state: UNCOMMITTED, COMMITTED_VALID, or COMMITTED_CORRUPT."""
+def _validate_evidence_bundle(
+    hand_dir: Path,
+    *,
+    expected_expiry_ms: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes] | None:
+    ev_dir = hand_dir / "evidence"
+    input_path = ev_dir / "input.md"
+    source_path = ev_dir / "source.json"
+    id_path = ev_dir / "identity.json"
+    if not (input_path.is_file() and source_path.is_file() and id_path.is_file()):
+        return None
+    try:
+        input_bytes = input_path.read_bytes()
+        input_bytes.decode("utf-8")
+        source_bytes = source_path.read_bytes()
+        src_obj = json.loads(source_bytes.decode("utf-8"))
+        id_doc = json.loads(id_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return None
+    if not (isinstance(src_obj, dict) and isinstance(id_doc, dict)):
+        return None
+    frozen_at_ms = id_doc.get("hand_frozen_at_ms")
+    in_sha = id_doc.get("input_sha256")
+    src_sha = id_doc.get("source_sha256")
+    if (
+        type(frozen_at_ms) is not int
+        or frozen_at_ms <= 0
+        or not isinstance(in_sha, str)
+        or not in_sha
+        or not isinstance(src_sha, str)
+        or not src_sha
+        or not (seal.sha_matches(input_bytes, in_sha) and seal.sha_matches(source_bytes, src_sha))
+    ):
+        return None
+    cases = src_obj.get("cases")
+    cards = src_obj.get("cards")
+    if not isinstance(cases, list) or not isinstance(cards, list) or len(cases) != len(cards) or not cards:
+        return None
+    seen_sides: set[str] = set()
+    for card in cards:
+        if not isinstance(card, Mapping):
+            return None
+        side = str(card.get("side") or "").lower()
+        if side not in {"put", "call"} or side in seen_sides:
+            return None
+        seen_sides.add(side)
+        try:
+            contract, _ = seal.extract_source_contract(src_obj, side)
+        except ValueError:
+            return None
+        if expected_expiry_ms is not None and contract.get("expiry_ms") != expected_expiry_ms:
+            return None
+    if not seen_sides:
+        return None
+    return id_doc, src_obj, input_bytes, source_bytes
+
+
+def _freeze_state(hand_dir: Path, expected_expiry_ms: int | None = None) -> str:
+    """Classify freeze state: ABSENT_OR_EMPTY, PARTIAL_RECOVERABLE, PARTIAL_CORRUPT, COMMITTED_VALID, or COMMITTED_CORRUPT."""
     exp_path = hand_dir / "expected.json"
-    if not exp_path.exists():
-        return "UNCOMMITTED"
+    if not exp_path.exists() and not exp_path.is_symlink():
+        if not hand_dir.exists():
+            return "ABSENT_OR_EMPTY"
+        if not hand_dir.is_dir():
+            return "PARTIAL_CORRUPT"
+        lock_file = hand_dir / seal.HAND_LOCK_FILENAME
+        has_content = any(p != lock_file and not p.is_dir() for p in hand_dir.rglob("*"))
+        if any((hand_dir / n).exists() or (hand_dir / n).is_symlink() for n in ("api_calls", "responses", "decision.json")):
+            return "PARTIAL_CORRUPT"
+        if not has_content:
+            return "ABSENT_OR_EMPTY"
+        ev_dir = hand_dir / "evidence"
+        allowed_files = {lock_file, ev_dir / "input.md", ev_dir / "source.json", ev_dir / "identity.json"}
+        for p in hand_dir.rglob("*"):
+            if p.is_dir():
+                if p != ev_dir:
+                    return "PARTIAL_CORRUPT"
+            elif p not in allowed_files:
+                return "PARTIAL_CORRUPT"
+        if _validate_evidence_bundle(hand_dir, expected_expiry_ms=expected_expiry_ms) is None:
+            return "PARTIAL_CORRUPT"
+        return "PARTIAL_RECOVERABLE"
+
+    if not exp_path.is_file():
+        return "COMMITTED_CORRUPT"
     exp = _read_optional(exp_path)
-    if not isinstance(exp, dict) or exp.get("hand_id") != hand_dir.name:
+    if (
+        not isinstance(exp, dict)
+        or exp.get("hand_id") != hand_dir.name
+        or exp.get("dossier_id") != hand_dir.parent.parent.name
+    ):
         return "COMMITTED_CORRUPT"
     exp_ms = exp.get("expiry_ms")
     if type(exp_ms) is not int or exp_ms <= 0:
         return "COMMITTED_CORRUPT"
-    ev_dir = hand_dir / "evidence"
-    input_path = ev_dir / "input.md"
-    source_path = ev_dir / "source.json"
-    id_doc = _read_optional(ev_dir / "identity.json")
-    if not (input_path.is_file() and source_path.is_file() and isinstance(id_doc, dict)):
+    if expected_expiry_ms is not None and exp_ms != expected_expiry_ms:
         return "COMMITTED_CORRUPT"
-    in_sha = id_doc.get("input_sha256")
-    src_sha = id_doc.get("source_sha256")
-    if not (isinstance(in_sha, str) and in_sha and isinstance(src_sha, str) and src_sha):
+    if exp.get("verdict_seal") != seal.VERDICT_SEAL:
         return "COMMITTED_CORRUPT"
-    try:
-        input_bytes = input_path.read_bytes()
-        source_bytes = source_path.read_bytes()
-        src_obj = json.loads(source_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+    plan = exp.get("plan")
+    if not isinstance(plan, Mapping) or plan.get("verdict_interface") != instruction.INTERFACE:
         return "COMMITTED_CORRUPT"
-    if not isinstance(src_obj, dict):
+    bundle = _validate_evidence_bundle(hand_dir, expected_expiry_ms=exp_ms)
+    if bundle is None:
         return "COMMITTED_CORRUPT"
-    if not (seal.sha_matches(input_bytes, in_sha) and seal.sha_matches(source_bytes, src_sha)):
-        return "COMMITTED_CORRUPT"
-    exp_in_sha = exp.get("evidence_input_sha256")
-    if exp_in_sha is not None and exp_in_sha != in_sha:
-        return "COMMITTED_CORRUPT"
-    exp_src_sha = exp.get("evidence_source_sha256")
-    if exp_src_sha is not None and exp_src_sha != src_sha:
+    id_doc = bundle[0]
+    in_sha = id_doc["input_sha256"]
+    src_sha = id_doc["source_sha256"]
+    if exp.get("evidence_input_sha256") != in_sha or exp.get("evidence_source_sha256") != src_sha:
         return "COMMITTED_CORRUPT"
     return "COMMITTED_VALID"
 
@@ -221,17 +298,53 @@ def _frozen_evidence_dir_write(
 ) -> Path:
     """Write evidence contents then commit `expected.json` LAST so partial crashes never leave unrecoverable hands."""
     hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
-    fstate = _freeze_state(hand_dir)
+    fstate = _freeze_state(hand_dir, expected_expiry_ms=expiry_ms)
     if fstate == "COMMITTED_VALID":
         return hand_dir
     if fstate == "COMMITTED_CORRUPT":
         raise ValueError(f"FROZEN_EVIDENCE_CORRUPT:{hand_dir.name}")
+    if fstate == "PARTIAL_CORRUPT":
+        raise ValueError(f"PARTIAL_FREEZE_CORRUPT:{hand_dir.name}")
+
+    if isinstance(plan_doc, Mapping) and plan_doc.get("plan_id"):
+        plan_block: dict[str, Any] = dict(plan_doc)
+        plan_block.setdefault("verdict_interface", instruction.INTERFACE)
+    else:
+        plan_block = {
+            **(dict(plan_doc) if isinstance(plan_doc, Mapping) else {}),
+            "plan_id": str((plan_doc or {}).get("plan_id") or f"cog:{getattr(plugin, 'name', 'custom')}"),
+            "verdict_interface": str((plan_doc or {}).get("verdict_interface") or instruction.INTERFACE),
+        }
+
+    if fstate == "PARTIAL_RECOVERABLE":
+        id_doc = _read_json(hand_dir / "evidence" / "identity.json")
+        in_sha = str(id_doc["input_sha256"])
+        src_sha = str(id_doc["source_sha256"])
+        expected_doc: dict[str, Any] = {
+            "dossier_id": dossier_id,
+            "hand_id": hand_id,
+            "expiry_ms": int(expiry_ms),
+            "verdict_seal": seal.VERDICT_SEAL,
+            "evidence_input_sha256": in_sha,
+            "evidence_source_sha256": src_sha,
+            "plan": plan_block,
+        }
+        if slot_ms is not None:
+            expected_doc["sample"] = "SCHEDULED"
+            expected_doc["scheduled_at_ms"] = int(slot_ms)
+            expected_doc["reference"] = int(slot_ms)
+        else:
+            expected_doc["sample"] = "AD_HOC"
+        _atomic_write_bytes(hand_dir / "expected.json", seal.encode(expected_doc))
+        return hand_dir
+
     ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
     ev_dir = hand_dir / "evidence"
     ev_dir.mkdir(parents=True, exist_ok=True)
-    rendered = str(plugin.render_evidence(source, ctx))
-    input_bytes = rendered.encode("utf-8")
+    # Serialize frozen source BEFORE calling plugin.render_evidence(deepcopy(...)) so plugins cannot mutate contracts.
     source_bytes = seal.encode(dict(source))
+    rendered = str(plugin.render_evidence(deepcopy(dict(source)), ctx))
+    input_bytes = rendered.encode("utf-8")
     in_sha = seal.sha(input_bytes)
     src_sha = seal.sha(source_bytes)
     identity_doc = {
@@ -241,15 +354,7 @@ def _frozen_evidence_dir_write(
         "cognitive_plugin": getattr(plugin, "name", "custom"),
         "cognitive_version": getattr(plugin, "version", "v2.2"),
     }
-    plan_block: dict[str, Any] = {
-        "plan_id": str((plan_doc or {}).get("plan_id") or f"cog:{getattr(plugin, 'name', 'custom')}"),
-        "verdict_interface": str((plan_doc or {}).get("verdict_interface") or instruction.INTERFACE),
-    }
-    if isinstance(plan_doc, Mapping):
-        for k in ("candidate_round", "deal_grace_ms", "reply_grace_ms", "mechanical_contract_version"):
-            if plan_doc.get(k) is not None:
-                plan_block[k] = plan_doc[k]
-    expected_doc: dict[str, Any] = {
+    expected_doc = {
         "dossier_id": dossier_id,
         "hand_id": hand_id,
         "expiry_ms": int(expiry_ms),
@@ -261,6 +366,9 @@ def _frozen_evidence_dir_write(
     if slot_ms is not None:
         expected_doc["sample"] = "SCHEDULED"
         expected_doc["scheduled_at_ms"] = int(slot_ms)
+        expected_doc["reference"] = int(slot_ms)
+    else:
+        expected_doc["sample"] = "AD_HOC"
     # Content-before-commit order: expected.json lands LAST as the atomic visibility boundary.
     _atomic_write_bytes(ev_dir / "input.md", input_bytes)
     _atomic_write_bytes(ev_dir / "source.json", source_bytes)
@@ -285,13 +393,16 @@ def _due_scheduled_slots(schedule_doc: Mapping[str, Any] | None, now_ms: int) ->
     return out
 
 
-def _http_get_json(url: str, *, token: str = "", timeout_s: float = 5.0) -> Any:
-    headers = {"Accept": "application/json"}
+def _http_get_json(url: str, *, token: str = "", timeout_s: float = 15.0) -> Any:
+    headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = Request(url, headers=headers, method="GET")
     with urlopen(req, timeout=timeout_s) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read()
+        if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
 
 
 def _collect_scheduled_market_cases(
@@ -312,32 +423,42 @@ def _collect_scheduled_market_cases(
         if case_dir.is_dir():
             for side in ("put", "call"):
                 matches = sorted(case_dir.glob(f"{slot_dt:%H}_{side}_*.json.gz"))
-                if len(matches) == 1:
+                best_key: tuple[int, int, str] | None = None
+                best_case: dict[str, Any] | None = None
+                for match_path in matches:
                     try:
-                        with gzip.open(matches[0], "rt", encoding="utf-8") as fh:
+                        with gzip.open(match_path, "rt", encoding="utf-8") as fh:
                             loaded = json.loads(fh.read())
-                        if isinstance(loaded, dict):
-                            # Keep only cases that pass single-side strict qualification for this slot/expiry
-                            # so stale or wrong-expiry archive files never shadow fresh read-only Workbench cases.
-                            probe = market_snap.qualify_foreground_deal_pair(
-                                {side: loaded},
-                                absent_sides={("call" if side == "put" else "put"): {"status": "probe", "reason": "probe"}},
-                                target_expiry_ms=expiry_ms,
-                                slot_ms=slot_ms,
-                                now_ms=now_ms,
-                                allow_single_side=True,
-                                plan=plan_doc,
-                            )
-                            if probe.get("ready"):
-                                cases_by_side[side] = loaded
+                        if not isinstance(loaded, dict):
+                            continue
+                        # Keep only cases that pass single-side strict qualification for this slot/expiry
+                        # so stale or wrong-expiry archive files never shadow fresh read-only Workbench cases.
+                        probe = market_snap.qualify_foreground_deal_pair(
+                            {side: loaded},
+                            absent_sides={("call" if side == "put" else "put"): {"status": "probe", "reason": "probe"}},
+                            target_expiry_ms=expiry_ms,
+                            slot_ms=slot_ms,
+                            now_ms=now_ms,
+                            allow_single_side=True,
+                            plan=plan_doc,
+                        )
+                        if probe.get("ready"):
+                            built_ts = int((loaded.get("build") or {}).get("built_at_ms") or 0)
+                            asof_ts = int(loaded.get("asof_ms") or 0)
+                            cand_key = (built_ts, asof_ts, match_path.name)
+                            if best_key is None or cand_key > best_key:
+                                best_key = cand_key
+                                best_case = loaded
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
+                if best_case is not None:
+                    cases_by_side[side] = best_case
 
     absent_sides: dict[str, dict[str, Any]] = {}
     wb_base = (workbench_url or "").strip().rstrip("/")
     if wb_base and wb_base.lower() not in {"none", "off"} and len(cases_by_side) < 2:
         try:
-            view = _http_get_json(f"{wb_base}/api/workbench?view=full", timeout_s=5.0)
+            view = _http_get_json(f"{wb_base}/api/workbench", token=workbench_token, timeout_s=15.0)
             if isinstance(view, Mapping):
                 for row in view.get("candidates") or []:
                     if not isinstance(row, Mapping):
@@ -351,7 +472,7 @@ def _collect_scheduled_market_cases(
                         case_doc = _http_get_json(
                             f"{wb_base}/api/workbench/case-file/{quote(sid, safe='')}",
                             token=workbench_token,
-                            timeout_s=8.0,
+                            timeout_s=15.0,
                         )
                         if isinstance(case_doc, dict):
                             cases_by_side[side] = case_doc
@@ -431,6 +552,8 @@ def advance_hand(
     lock_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
     """Unified initial-deal, transient-retry, and crash-recovery progression for one frozen hand."""
+    if not hand_dir.is_dir():
+        return {"status": "INCOMPLETE_FROZEN_EVIDENCE", "hand_id": hand_dir.name}
     try:
         with seal.hand_exclusive_lock(hand_dir, timeout_s=lock_timeout_s):
             return _advance_hand_locked(
@@ -477,6 +600,8 @@ def _advance_hand_locked(
     fstate = _freeze_state(hand_dir)
     if fstate == "COMMITTED_CORRUPT":
         return {"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hand_dir.name}
+    if fstate == "PARTIAL_CORRUPT":
+        return {"status": "PARTIAL_FREEZE_CORRUPT", "hand_id": hand_dir.name}
     if fstate != "COMMITTED_VALID":
         return {"status": "INCOMPLETE_FROZEN_EVIDENCE", "hand_id": hand_dir.name}
 
@@ -487,6 +612,120 @@ def _advance_hand_locked(
     if not (isinstance(expected, dict) and isinstance(meta, dict) and isinstance(source, dict) and input_path.is_file()):
         return {"status": "HAND_EVIDENCE_MISSING", "hand_id": hand_dir.name}
 
+    # 2. Unprojected VALID attempt.json -> verify & project decision.json without altering ordinal/attempt.json
+    responses_dir = hand_dir / "responses"
+    if responses_dir.is_dir():
+        for att_path in sorted(p for p in responses_dir.glob("*/attempt.json") if not p.parent.name.startswith(".")):
+            att = _read_optional(att_path)
+            if not isinstance(att, dict) or att.get("status") != "VALID":
+                continue
+            bundle_dir = att_path.parent
+            raw_path = bundle_dir / "response.raw"
+            if not raw_path.is_file():
+                raise ValueError("sealed attempt missing response.raw")
+            seal.verify_frozen_verdict(hand_dir, att, raw_path.read_bytes())
+            decision = seal.decision_projection(att)
+            _atomic_write_bytes(hand_dir / "decision.json", seal.encode(decision))
+            return {
+                "status": "RECOVERED_DECISION_PROJECTION",
+                "hand_id": hand_dir.name,
+                "attempt_id": str(att.get("attempt_id") or bundle_dir.name),
+                "decision": decision,
+                "action": (att.get("judgment") or {}).get("action"),
+            }
+
+    # Build authoritative candidate contract pair from evidence/source.json
+    contract_pair: dict[str, dict[str, Any]] = {}
+    for side in ("put", "call"):
+        try:
+            c_dict, _ = seal.extract_source_contract(source, side)
+            contract_pair[side] = c_dict
+        except ValueError:
+            continue
+    if not contract_pair:
+        return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "NO_VALID_CONTRACT_PAIR"}
+
+    catalog = instruction.candidates(contract_pair, str(meta["input_sha256"]), hand_dir.name)
+    api_calls_dir = hand_dir / "api_calls"
+
+    # 3. Crash recovery / DELIVERY_UNKNOWN fence BEFORE DTE / reply_grace / retry_budget / NTP checks
+    rejected_attempts = 0
+    if api_calls_dir.is_dir():
+        for call_dir in sorted(p for p in api_calls_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            req_path = call_dir / "request.json"
+            reply_path = call_dir / "reply.json"
+            disp_path = call_dir / "dispatch.json"
+            partial_path = call_dir / "partial_reply.json"
+            not_sent_path = call_dir / "not_sent.json"
+            if reply_path.exists():
+                reply_doc = _read_optional(reply_path) if reply_path.is_file() else None
+                req_doc = _read_optional(req_path) if req_path.is_file() else None
+                if not (isinstance(reply_doc, dict) and isinstance(reply_doc.get("text"), str) and isinstance(req_doc, dict)):
+                    return {
+                        "status": "DELIVERY_UNKNOWN_FENCED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "reason": "corrupt_saved_reply_or_request",
+                    }
+                if "packet_hash" in req_doc and req_doc.get("packet_hash") != meta["input_sha256"]:
+                    return {
+                        "status": "DELIVERY_UNKNOWN_FENCED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "reason": "saved_request_packet_hash_mismatch",
+                    }
+                if "verdict_seal" not in req_doc:
+                    req_doc = {**req_doc, "verdict_seal": seal.VERDICT_SEAL}
+                elif req_doc.get("verdict_seal") != seal.VERDICT_SEAL:
+                    return {
+                        "status": "DELIVERY_UNKNOWN_FENCED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "reason": "invalid_request_verdict_seal",
+                    }
+                return _reduce_and_seal_saved_reply(
+                    hand_dir,
+                    attempt_id=call_dir.name,
+                    model=str(reply_doc.get("model") or req_doc.get("model") or ""),
+                    configuration_id=seal.identity("cfg", prompt_spec.get("prompt_version", "v22"), req_doc.get("model")),
+                    decided_at_ms=int(reply_doc.get("received_at_ms") or now_ms),
+                    recorded_at_ms=now_ms,
+                    request_payload=req_doc,
+                    raw_text=reply_doc["text"],
+                    catalog=catalog,
+                    status="RECOVERED_FROM_SAVED_REPLY",
+                )
+            if not_sent_path.is_file():
+                continue
+            disp = _read_optional(disp_path) if disp_path.is_file() else None
+            has_inflight_artifact = disp_path.exists() or req_path.exists() or partial_path.exists()
+            is_retryable_rejected = (
+                isinstance(disp, dict)
+                and disp.get("delivery_state") == "PROVIDER_REJECTED"
+                and not partial_path.exists()
+            )
+            if is_retryable_rejected:
+                rejected_attempts += 1
+            if not retry_unknown and has_inflight_artifact and not is_retryable_rejected:
+                reason = (
+                    str(disp.get("error") or disp.get("delivery_state") or "prior_delivery_unknown")
+                    if isinstance(disp, dict)
+                    else "inflight_or_corrupt_dispatch_request"
+                )
+                return {
+                    "status": "DELIVERY_UNKNOWN_FENCED",
+                    "hand_id": hand_dir.name,
+                    "attempt_id": call_dir.name,
+                    "reason": reason,
+                }
+    if rejected_attempts >= 3:
+        return {
+            "status": "DEAL_BLOCKED",
+            "hand_id": hand_dir.name,
+            "reason": "PROVIDER_REJECTED_RETRY_CAP_EXCEEDED",
+        }
+
+    # 4. Enforce DTE, reply_grace_ms, retry_budget_ms, NTP checks before live POST
     expiry_ms = int(expected.get("expiry_ms") or 0)
     if expiry_ms <= now_ms or (expiry_ms - now_ms) < MIN_DEAL_DTE_MS:
         return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "EXPIRY_OR_DTE_BELOW_30M"}
@@ -508,57 +747,8 @@ def _advance_hand_locked(
                 "reason": str(ntp_res.get("error") or "NTP_SKEW_HIGH"),
             }
 
-    # Build authoritative candidate contract pair from evidence/source.json
-    contract_pair: dict[str, dict[str, Any]] = {}
-    for side in ("put", "call"):
-        try:
-            c_dict, _ = seal.extract_source_contract(source, side)
-            contract_pair[side] = c_dict
-        except ValueError:
-            continue
-    if not contract_pair:
-        return {"status": "DEAL_BLOCKED", "hand_id": hand_dir.name, "reason": "NO_VALID_CONTRACT_PAIR"}
-
-    catalog = instruction.candidates(contract_pair, str(meta["input_sha256"]), hand_dir.name)
-    api_calls_dir = hand_dir / "api_calls"
     api_calls_dir.mkdir(parents=True, exist_ok=True)
-
-    # 2. Crash recovery / DELIVERY_UNKNOWN fence: scan existing api_calls first!
-    for call_dir in sorted(p for p in api_calls_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
-        req_doc = _read_optional(call_dir / "request.json")
-        reply_doc = _read_optional(call_dir / "reply.json")
-        if isinstance(req_doc, dict) and isinstance(reply_doc, dict) and isinstance(reply_doc.get("text"), str):
-            return _reduce_and_seal_saved_reply(
-                hand_dir,
-                attempt_id=call_dir.name,
-                model=str(reply_doc.get("model") or req_doc.get("model") or ""),
-                configuration_id=seal.identity("cfg", prompt_spec.get("prompt_version", "v22"), req_doc.get("model")),
-                decided_at_ms=int(reply_doc.get("received_at_ms") or now_ms),
-                recorded_at_ms=now_ms,
-                request_payload=req_doc,
-                raw_text=reply_doc["text"],
-                catalog=catalog,
-                status="RECOVERED_FROM_SAVED_REPLY",
-            )
-        disp = _read_optional(call_dir / "dispatch.json")
-        if not retry_unknown and not (call_dir / "not_sent.json").is_file() and reply_doc is None:
-            if isinstance(disp, dict):
-                if disp.get("delivery_state") not in {"PROVIDER_REJECTED"}:
-                    return {
-                        "status": "DELIVERY_UNKNOWN_FENCED",
-                        "hand_id": hand_dir.name,
-                        "attempt_id": call_dir.name,
-                        "reason": str(disp.get("error") or "prior_delivery_unknown"),
-                    }
-            elif isinstance(req_doc, dict):
-                return {
-                    "status": "DELIVERY_UNKNOWN_FENCED",
-                    "hand_id": hand_dir.name,
-                    "attempt_id": call_dir.name,
-                    "reason": "inflight_or_incomplete_dispatch_request",
-                }
-
-    # 3. Single live provider request via unified transport
+    # 5. Single live provider request via unified transport
     existing_calls = [p for p in api_calls_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
     attempt_id = f"att_{len(existing_calls) + 1:03d}_{now_ms}"
     call_dir = api_calls_dir / attempt_id
@@ -618,8 +808,15 @@ def _advance_hand_locked(
     except Exception as exc:
         err_code = getattr(exc, "code", None)
         http_status = getattr(exc, "code", None) if isinstance(getattr(exc, "code", None), int) else None
-        is_rejected = http_status is not None and 400 <= http_status < 500 and http_status != 408
-        delivery_state = "PROVIDER_REJECTED" if is_rejected else "DELIVERY_UNKNOWN"
+        if http_status in {400, 401, 403}:
+            delivery_state = "PROVIDER_PERMANENT_REJECTED"
+            res_status = "PROVIDER_PERMANENT_REJECTED"
+        elif http_status is not None and 400 <= http_status < 500 and http_status != 408:
+            delivery_state = "PROVIDER_REJECTED"
+            res_status = "RETRYABLE_FAILURE"
+        else:
+            delivery_state = "DELIVERY_UNKNOWN"
+            res_status = "DELIVERY_UNKNOWN"
         _atomic_write_bytes(
             call_dir / "dispatch.json",
             seal.encode(
@@ -632,7 +829,7 @@ def _advance_hand_locked(
             ),
         )
         return {
-            "status": "RETRYABLE_FAILURE" if delivery_state == "PROVIDER_REJECTED" else delivery_state,
+            "status": res_status,
             "hand_id": hand_dir.name,
             "attempt_id": attempt_id,
             "delivery_state": delivery_state,
@@ -671,18 +868,27 @@ def freeze_and_advance_hand(
     retry_budget_ms: int = DEFAULT_DEAL_RETRY_BUDGET_MS,
     slot_ms: int | None = None,
     plan_doc: Mapping[str, Any] | None = None,
+    include_cognitive_notes: bool | None = None,
+    prompt_file: str | Path | None = None,
     lock_timeout_s: float = 0.0,
 ) -> dict[str, Any]:
-    """Freeze evidence via any CognitivePlugin and advance directly to sealed decision.json under one lock."""
+    """Freeze evidence via any CognitivePlugin and advance directly to sealed decision.json under one per-hand lock."""
     now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     hand_dir = dossier_root / "dossiers" / dossier_id / "hands" / hand_id
-    ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
+    ctx: dict[str, Any] = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
+    if prompt_file:
+        ctx["prompt_file"] = str(prompt_file)
     prompt_spec = {
         "prompt_version": str(getattr(plugin, "version", "v2.2")),
         "system_prompt": str(plugin.system_prompt(ctx)),
     }
+    eff_notes = (
+        bool(include_cognitive_notes)
+        if include_cognitive_notes is not None
+        else bool(getattr(plugin, "include_cognitive_notes", False))
+    )
     try:
-        with seal.hand_exclusive_lock(dossier_root, timeout_s=lock_timeout_s):
+        with seal.hand_exclusive_lock(hand_dir, timeout_s=lock_timeout_s):
             _frozen_evidence_dir_write(
                 dossier_root,
                 dossier_id=dossier_id,
@@ -694,23 +900,25 @@ def freeze_and_advance_hand(
                 slot_ms=slot_ms,
                 plan_doc=plan_doc,
             )
+            return _advance_hand_locked(
+                hand_dir,
+                llm_config=llm_config,
+                prompt_spec=prompt_spec,
+                clock=clock,
+                ntp_checker=ntp_checker,
+                check_ntp=check_ntp,
+                retry_budget_ms=retry_budget_ms,
+                include_cognitive_notes=eff_notes,
+            )
     except BlockingIOError:
         return {"status": "HAND_LOCKED_BUSY", "hand_id": hand_dir.name}
     except ValueError as exc:
-        if str(exc).startswith("FROZEN_EVIDENCE_CORRUPT"):
+        msg = str(exc)
+        if msg.startswith("FROZEN_EVIDENCE_CORRUPT"):
             return {"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hand_dir.name}
+        if msg.startswith("PARTIAL_FREEZE_CORRUPT"):
+            return {"status": "PARTIAL_FREEZE_CORRUPT", "hand_id": hand_dir.name}
         raise
-    return advance_hand(
-        hand_dir,
-        llm_config=llm_config,
-        prompt_spec=prompt_spec,
-        clock=clock,
-        ntp_checker=ntp_checker,
-        check_ntp=check_ntp,
-        retry_budget_ms=retry_budget_ms,
-        include_cognitive_notes=bool(getattr(plugin, "include_cognitive_notes", False)),
-        lock_timeout_s=lock_timeout_s,
-    )
 
 
 def _find_pending_hands(root: Path) -> list[Path]:
@@ -749,23 +957,56 @@ def main(argv: list[str] | None = None) -> int:
 
     plugin_name = "default_v1"
     include_notes = False
+    prompt_file: str | None = None
     if args.cognitive_spec:
         spec_path = Path(args.cognitive_spec)
-        if spec_path.is_file():
+        if not spec_path.is_file():
+            print(json.dumps({"status": "INVALID_COGNITIVE_SPEC", "path": str(spec_path)}, ensure_ascii=False))
+            return 1
+        try:
             spec = cognitive.load_cognitive_spec(spec_path)
-            plugin_name = str(spec.get("plugin") or plugin_name)
-            include_notes = bool(spec.get("include_cognitive_notes", False))
-    plugin = cognitive.get_plugin(plugin_name)
+            if not isinstance(spec, Mapping):
+                raise ValueError("cognitive spec must be a JSON object")
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"status": "INVALID_COGNITIVE_SPEC", "path": str(spec_path), "error": str(exc)}, ensure_ascii=False))
+            return 1
+        plugin_name = str(spec.get("plugin") or plugin_name)
+        include_notes = bool(spec.get("include_cognitive_notes", False))
+        raw_pf = spec.get("prompt_file")
+        if isinstance(raw_pf, str) and raw_pf.strip():
+            prompt_file = raw_pf.strip()
+    try:
+        plugin = cognitive.get_plugin(plugin_name)
+    except KeyError as exc:
+        print(json.dumps({"status": "INVALID_COGNITIVE_SPEC", "plugin": plugin_name, "error": str(exc)}, ensure_ascii=False))
+        return 1
     include_notes = include_notes or bool(getattr(plugin, "include_cognitive_notes", False))
 
     root_path = Path(args.root)
     plan_arg = args.plan or args.schedule
-    plan_doc = _read_optional(Path(plan_arg)) if plan_arg else None
+    plan_doc: dict[str, Any] | None = None
+    if plan_arg:
+        plan_path = Path(plan_arg)
+        if not plan_path.is_file():
+            print(json.dumps({"status": "INVALID_PLAN", "path": str(plan_path)}, ensure_ascii=False))
+            return 1
+        try:
+            loaded_plan = _read_json(plan_path)
+            if not isinstance(loaded_plan, dict) or any(
+                type(loaded_plan.get(k)) is not int or loaded_plan[k] <= 0
+                for k in ("effective_at_ms", "expiry_offset_ms", "deal_grace_ms")
+            ):
+                raise ValueError("plan missing positive schedule integers")
+            plan_doc = loaded_plan
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"status": "INVALID_PLAN", "path": str(plan_path), "error": str(exc)}, ensure_ascii=False))
+            return 1
     now_ms = int(time.time() * 1000)
     due_slots = _due_scheduled_slots(plan_doc, now_ms) if not args.hand_dir else []
     targets = [Path(args.hand_dir)] if args.hand_dir else _find_pending_hands(root_path)
     corrupt_results: list[dict[str, Any]] = []
     scheduled_new: list[tuple[int, int, str, str, Path]] = []
+    scheduled_recover: list[tuple[int, int, str, str, Path]] = []
     for slot_ms, expiry_ms in due_slots:
         exp_dt = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc)
         did = f"Deribit_BTC_{exp_dt:%Y%m%dT%H%M%SZ}"
@@ -773,10 +1014,14 @@ def main(argv: list[str] | None = None) -> int:
         hdir = root_path / "dossiers" / did / "hands" / hid
         if (hdir / "decision.json").is_file():
             continue
-        fstate = _freeze_state(hdir)
+        fstate = _freeze_state(hdir, expected_expiry_ms=expiry_ms)
         if fstate == "COMMITTED_CORRUPT":
             corrupt_results.append({"status": "FROZEN_EVIDENCE_CORRUPT", "hand_id": hid, "dossier_id": did})
-        elif fstate == "UNCOMMITTED":
+        elif fstate == "PARTIAL_CORRUPT":
+            corrupt_results.append({"status": "PARTIAL_FREEZE_CORRUPT", "hand_id": hid, "dossier_id": did})
+        elif fstate == "PARTIAL_RECOVERABLE":
+            scheduled_recover.append((slot_ms, expiry_ms, did, hid, hdir))
+        elif fstate == "ABSENT_OR_EMPTY":
             scheduled_new.append((slot_ms, expiry_ms, did, hid, hdir))
     if args.dry_run:
         print(json.dumps({
@@ -785,11 +1030,12 @@ def main(argv: list[str] | None = None) -> int:
             "plan_id": (plan_doc or {}).get("plan_id") if isinstance(plan_doc, Mapping) else None,
             "schedule_version": (plan_doc or {}).get("version") if isinstance(plan_doc, Mapping) else None,
             "pending_hands": [str(p) for p in targets],
-            "due_scheduled_hands": [str(row[4]) for row in scheduled_new],
+            "due_scheduled_hands": [str(row[4]) for row in scheduled_new + scheduled_recover],
+            "recoverable_hands": [str(row[4]) for row in scheduled_recover],
             "corrupt_hands": [r["hand_id"] for r in corrupt_results],
         }, ensure_ascii=False))
         return 0
-    if not targets and not scheduled_new:
+    if not targets and not scheduled_new and not scheduled_recover:
         if corrupt_results:
             print(json.dumps({"status": "FROZEN_EVIDENCE_CORRUPT", "results": corrupt_results}, ensure_ascii=False))
             return 0
@@ -801,9 +1047,49 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "LLM_UNCONFIGURED", "pending_hands": [p.name for p in targets]}, ensure_ascii=False))
         return 1
 
+    def _prompt_spec_for(did: str, hid: str, exp_ms: Any) -> dict[str, str]:
+        ctx: dict[str, Any] = {
+            "dossier_id": did,
+            "hand_id": hid,
+            "expiry_ms": exp_ms,
+            "now_ms": now_ms,
+        }
+        if prompt_file:
+            ctx["prompt_file"] = prompt_file
+        return {
+            "prompt_version": str(getattr(plugin, "version", "v2.2")),
+            "system_prompt": str(plugin.system_prompt(ctx)),
+        }
+
     wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
     archive_root = Path(args.archive) if args.archive else None
     results = list(corrupt_results)
+    for slot_ms, expiry_ms, did, hid, hdir in scheduled_recover:
+        try:
+            with seal.hand_exclusive_lock(hdir, timeout_s=5.0):
+                _frozen_evidence_dir_write(
+                    root_path,
+                    dossier_id=did,
+                    hand_id=hid,
+                    expiry_ms=expiry_ms,
+                    source={},
+                    plugin=plugin,
+                    now_ms=now_ms,
+                    slot_ms=slot_ms,
+                    plan_doc=plan_doc,
+                )
+                results.append(
+                    _advance_hand_locked(
+                        hdir,
+                        llm_config=llm_config,
+                        prompt_spec=_prompt_spec_for(did, hid, expiry_ms),
+                        check_ntp=bool(args.check_ntp),
+                        retry_budget_ms=int(args.retry_budget_ms),
+                        include_cognitive_notes=include_notes,
+                    )
+                )
+        except Exception as exc:
+            results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
     for slot_ms, expiry_ms, did, hid, hdir in scheduled_new:
         try:
             src_doc = _collect_scheduled_market_cases(
@@ -831,22 +1117,23 @@ def main(argv: list[str] | None = None) -> int:
                     retry_budget_ms=int(args.retry_budget_ms),
                     slot_ms=slot_ms,
                     plan_doc=plan_doc,
+                    include_cognitive_notes=include_notes,
+                    prompt_file=prompt_file,
                     lock_timeout_s=5.0,
                 )
             )
         except Exception as exc:
             results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
-    prompt_spec = {
-        "prompt_version": str(getattr(plugin, "version", "v2.2")),
-        "system_prompt": str(plugin.system_prompt({})),
-    }
     for hand_dir in targets:
         try:
+            exp_doc = _read_optional(hand_dir / "expected.json") or {}
+            did = str(exp_doc.get("dossier_id") or hand_dir.parent.parent.name)
+            exp_ms = exp_doc.get("expiry_ms")
             results.append(
                 advance_hand(
                     hand_dir,
                     llm_config=llm_config,
-                    prompt_spec=prompt_spec,
+                    prompt_spec=_prompt_spec_for(did, hand_dir.name, exp_ms),
                     check_ntp=bool(args.check_ntp),
                     retry_budget_ms=int(args.retry_budget_ms),
                     include_cognitive_notes=include_notes,

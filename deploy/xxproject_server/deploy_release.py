@@ -92,8 +92,15 @@ MANAGED_TIMERS = (
 
 WINDOW_GUARD_UNITS = (
     "astra-deal-runner.service",
+    "astra-hold-reviewer.service",
     "astra-player-deal.service",
     "astra-player-settle.service",
+)
+
+PLAN_PINNED_UNIT_RELS = (
+    "deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service",
+    "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
+    "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",
 )
 
 
@@ -422,10 +429,7 @@ def _resolve_active_player_plan(
                 )
     eff_units: dict[str, str] = dict(unit_texts or {})
     if not eff_units and release_dir is not None:
-        for urel in (
-            "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
-            "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",
-        ):
+        for urel in PLAN_PINNED_UNIT_RELS:
             upath = release_dir / urel
             if upath.is_file():
                 eff_units[urel] = upath.read_text(encoding="utf-8", errors="replace")
@@ -534,8 +538,26 @@ def _run_import_smoke(release_dir: Path) -> None:
         mod for mod in OPTIONAL_EXEC_IMPORT_MODULES if (tools_dir / f"{mod}.py").is_file()
     ]
     script = "; ".join(f"import {mod}" for mod in modules)
+    active_spec = release_dir / "deploy" / "cognitive" / "active.json"
+    is_v22 = (tools_dir / "astra_deal_runner_v1.py").is_file() or (tools_dir / "cognitive").is_dir() or active_spec.is_file()
+    cmd_args = [sys.executable, "-c"]
+    if is_v22:
+        if not active_spec.is_file():
+            raise RuntimeError(f"IMPORT_SMOKE_FAILED: missing cognitive spec {active_spec}")
+        script += (
+            "; import importlib, pathlib, sys, cognitive; "
+            "spec = cognitive.load_cognitive_spec(pathlib.Path(sys.argv[1])); "
+            "pname = str(spec.get('plugin') or '').strip(); "
+            "assert pname, 'missing cognitive plugin name'; "
+            "[importlib.import_module(f'cognitive.{py.stem}') for py in sorted(pathlib.Path('cognitive').glob('*.py')) if py.stem != '__init__']; "
+            "plugin = cognitive.get_plugin(pname); "
+            "assert getattr(plugin, 'name', None) == pname"
+        )
+        cmd_args.extend([script, str(active_spec)])
+    else:
+        cmd_args.append(script)
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        cmd_args,
         cwd=str(tools_dir),
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(tools_dir)},
         capture_output=True,
@@ -631,10 +653,7 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
                         tar_tools_files[rel] = raw
                     if rel == "tools/astra_player_dossier_v1.py":
                         dossier_src_text = raw.decode("utf-8", errors="replace")
-                    elif rel in {
-                        "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
-                        "deploy/xxproject_server/systemd_units_unified/astra-player-deal.service",
-                    }:
+                    elif rel in PLAN_PINNED_UNIT_RELS:
                         tar_unit_texts[rel] = raw.decode("utf-8", errors="replace")
                     elif rel.startswith("deploy/player_dossier/plan.daily_r16.") and rel.endswith(".json"):
                         p_obj = json.loads(raw.decode("utf-8-sig"))
@@ -1069,7 +1088,8 @@ def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefi
         cur = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         active_state = cur.stdout.strip()
         unit_file = units_dir / timer
-        is_monotonic = unit_file.is_file() and ("OnUnitInactiveSec=" in unit_file.read_text(encoding="utf-8"))
+        timer_txt = unit_file.read_text(encoding="utf-8") if unit_file.is_file() else ""
+        is_monotonic = ("OnUnitInactiveSec=" in timer_txt) or ("OnUnitActiveSec=" in timer_txt)
         if active_state != "active":
             subprocess.run(["systemctl", "start", timer], check=True)
         elif is_monotonic:
@@ -1236,7 +1256,6 @@ def _install_systemd_units(
             initializing_execution=execution_enabled and not (unit_dst_dir / coord_unit_src.name).exists(),
         )
     # Retire units not shipped by the target release (V2.1 units on forward upgrade, V2.2 units on rollback).
-    check_timer, _ = PLAYER_CHECK_UNITS
     retired_candidates: list[str] = []
     for unit in (*V21_RETIRED_UNITS, *V22_ONLY_UNITS):
         if unit not in retired_candidates:
@@ -1245,8 +1264,8 @@ def _install_systemd_units(
         dst_u = unit_dst_dir / unit
         if not (unit_src_dir / unit).is_file() and dst_u.is_file():
             if not no_systemd and _is_system_root(prefix):
-                subprocess.run(["systemctl", "stop", unit], check=False)
-                subprocess.run(["systemctl", "disable", unit], check=(unit == check_timer))
+                subprocess.run(["systemctl", "stop", unit], check=True)
+                subprocess.run(["systemctl", "disable", unit], check=unit.endswith(".timer"))
             dst_u.unlink(missing_ok=True)
     for src in sorted(unit_src_dir.iterdir()):
         if src.is_file() and src.suffix in {".service", ".timer"}:
@@ -1256,7 +1275,16 @@ def _install_systemd_units(
                 for dropin_file in sorted(p for p in dropin_dir.iterdir() if p.is_file()):
                     if exec_active and (
                         (src.name == "astra-workbench-v20.service" and dropin_file.name in {"60-exec-control.conf", "90-live-production.conf"})
-                        or (src.name in {"astra-player-sync.service", "astra-player-deal.service", "astra-player-check.service"} and dropin_file.name == "90-live-production.conf")
+                        or (
+                            src.name in {
+                                "astra-deal-runner.service",
+                                "astra-hold-reviewer.service",
+                                "astra-player-sync.service",
+                                "astra-player-deal.service",
+                                "astra-player-check.service",
+                            }
+                            and dropin_file.name == "90-live-production.conf"
+                        )
                     ):
                         continue
                     backup_dir = app_root / "unit_backups" / release_id / f"{src.name}.d"
@@ -1493,6 +1521,22 @@ def _inspect_unsettled_episodes(db_path: Path) -> list[dict[str, Any]]:
         conn.close()
 
 
+def _is_v22_release(release_dir: Path) -> bool:
+    return (release_dir / "tools" / "astra_deal_runner_v1.py").is_file()
+
+
+def _host_is_v22(prefix: Path, app_root: Path) -> bool | None:
+    cur_dir = _resolve_active_release_dir(app_root, "current")
+    if cur_dir is not None:
+        return _is_v22_release(cur_dir)
+    unit_dst_dir = prefix / "etc" / "systemd" / "system"
+    if (unit_dst_dir / "astra-deal-runner.service").is_file():
+        return True
+    if any((unit_dst_dir / u).is_file() for u in V21_RETIRED_UNITS):
+        return False
+    return None
+
+
 def _check_cross_gen_rollback_safety(
     prefix: Path,
     target_dir: Path,
@@ -1500,8 +1544,7 @@ def _check_cross_gen_rollback_safety(
     force_active_rollback: bool = False,
 ) -> dict[str, Any] | None:
     """Block rolling back from V2.2+ to pre-V2.2 when unsettled/unknown DB state exists unless forced."""
-    is_pre_v22_target = not (target_dir / "tools" / "astra_deal_runner_v1.py").is_file()
-    if not is_pre_v22_target:
+    if _is_v22_release(target_dir):
         return None
     db_path = prefix / "var" / "lib" / "xxproject" / "execution" / "exec_store.sqlite"
     if not db_path.is_file():
@@ -1700,6 +1743,14 @@ def cmd_install(
                 _safe_extract_tar(pkg, stage_dir)
             _chmod_release_tree(stage_dir)
             manifest = _verify_release_dir(stage_dir)
+            if allow_active_episode_hotfix:
+                host_v22 = _host_is_v22(prefix, app_root)
+                target_v22 = _is_v22_release(stage_dir)
+                if host_v22 is not None and host_v22 != target_v22:
+                    raise RuntimeError(
+                        "UNSAFE_CROSS_GEN_HOTFIX_REJECTED: cannot use --allow-active-episode-hotfix "
+                        f"across generation boundary ({'V2.2' if host_v22 else 'V2.1'} -> {'V2.2' if target_v22 else 'V2.1'})"
+                    )
             _run_import_smoke(stage_dir)
             stage_plans = {
                 pf.name: json.loads(pf.read_text(encoding="utf-8-sig"))
@@ -1917,9 +1968,10 @@ def cmd_rollback(
             "etc_configs_preserved": True,
             "ok": True,
         }
-        if isinstance(cross_gen_guard, dict) and cross_gen_guard.get("forced") is True:
+        if force_active_rollback:
             receipt["force_active_rollback"] = True
-            receipt["forced_unsettled_episodes"] = cross_gen_guard.get("unsettled_episodes") or []
+            if isinstance(cross_gen_guard, dict) and cross_gen_guard.get("unsettled_episodes"):
+                receipt["forced_unsettled_episodes"] = cross_gen_guard["unsettled_episodes"]
         _append_receipt(app_root, receipt)
         return receipt
 

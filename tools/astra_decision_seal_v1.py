@@ -6,7 +6,7 @@ imports workbench, shadow-tracking, research-archive, or LLM review modules.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
@@ -47,6 +47,17 @@ CONTRACT_FIELDS = (
 )
 VALID_M1_INVALIDATIONS = frozenset({"new_entry", "entry_not_returned"})
 HAND_LOCK_FILENAME = ".writer.lock"
+P5_CHANNEL_MAX_AGE_MS = {
+    "spot_flow": 3_600_000,
+    "pin_structure": 1_200_000,
+    "rv24_background": 5_400_000,
+}
+P5_PIN_SOURCE = "deribit_public/get_book_summary_by_currency"
+P5_RV_SOURCE = "deribit_public/get_tradingview_chart_data"
+P5_REF_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:-]{1,47}$")
+_C_ID_RE = re.compile(r"\bC\d+\b", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_INVALID_PROVENANCE_TOKENS = frozenset({"unknown", "none", "null", "n/a", "na", "unset"})
 
 _SEAL_CACHE_LOCK = threading.Lock()
 _SEAL_CACHE: dict[tuple[str, tuple[tuple[str, int, int], ...]], dict[str, Any]] = {}
@@ -225,6 +236,8 @@ def verify_frozen_verdict(
         )
         or not sha_matches((evidence / "input.md").read_bytes(), meta.get("input_sha256"))
         or not sha_matches((evidence / "source.json").read_bytes(), meta.get("source_sha256"))
+        or (attempt.get("input_sha256") and attempt.get("input_sha256") != meta.get("input_sha256"))
+        or ("packet_hash" in request and request.get("packet_hash") != meta.get("input_sha256"))
     ):
         raise ValueError("frozen verdict evidence mismatch")
     path = bundle / "condition_plan.json"
@@ -403,6 +416,10 @@ def verify_sealed_hand_decision(
             raise ValueError(f"invalid condition_plan check_interval_ms: {check_interval!r}")
         side = str(judgment.get("side") or "").lower()
         contract, c_ref = extract_source_contract(source, side)
+        expected = _read_json(hand / "expected.json")
+        exp_expiry = expected.get("expiry_ms")
+        if type(exp_expiry) is int and exp_expiry > 0 and contract.get("expiry_ms") != exp_expiry:
+            raise ValueError("sealed contract expiry_ms mismatch with expected.json")
         cond_sha = sha((bundle / "condition_plan.json").read_bytes())
 
     result = {
@@ -455,4 +472,239 @@ def verify_linked_condition_matches_sealed(cond: Mapping[str, Any], sealed: Mapp
             raise ValueError("frozen execution conditions differ from sealed responsibility at T0")
     elif ard_basis:
         raise ValueError("frozen execution conditions differ from sealed responsibility at T0")
+
+
+def extract_frozen_c_ids(raw_conditions: Any) -> tuple[str, set[str]]:
+    """Extract canonical frozen C-clause text and valid C-clause IDs (C1, C2, ...)."""
+    if isinstance(raw_conditions, str):
+        stripped = raw_conditions.strip()
+        cond_list = [stripped] if stripped and stripped.upper() != "NOT_RECORDED" else []
+    elif isinstance(raw_conditions, Sequence) and not isinstance(raw_conditions, (bytes, bytearray)):
+        cond_list = [
+            s for s in (str(x).strip() for x in raw_conditions)
+            if s and s.upper() != "NOT_RECORDED"
+        ]
+    else:
+        cond_list = []
+    if not cond_list:
+        return "", set()
+    c_text = "\n".join(cond_list)
+    explicit = {m.upper() for m in _C_ID_RE.findall(c_text)}
+    if explicit:
+        return c_text, explicit
+    return c_text, {f"C{i + 1}" for i in range(len(cond_list))}
+
+
+def p5_revoke_evidence_digest(auth_fields: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 digest over P5 revoke authorization & qualified evidence."""
+    payload = {
+        "dossier_id": auth_fields.get("dossier_id"),
+        "hand_id": auth_fields.get("hand_id"),
+        "p5_episode_id": auth_fields.get("p5_episode_id"),
+        "exec_episode_id": auth_fields.get("exec_episode_id"),
+        "review_id": auth_fields.get("review_id"),
+        "input_sha256": auth_fields.get("input_sha256"),
+        "condition_sha256": auth_fields.get("condition_sha256"),
+        "scope": auth_fields.get("scope"),
+        "path": auth_fields.get("path"),
+        "c_ids": auth_fields.get("c_ids"),
+        "es_fill_at_ms": auth_fields.get("es_fill_at_ms"),
+        "review_cutoff_ms": auth_fields.get("review_cutoff_ms"),
+        "touch_status": auth_fields.get("touch_status"),
+        "touch_witness": auth_fields.get("touch_witness"),
+        "qualified_evidence_refs": auth_fields.get("qualified_evidence_refs"),
+        "qualified_evidence": auth_fields.get("qualified_evidence"),
+    }
+    return sha(encode(payload))
+
+
+def verify_p5_revoke_evidence(
+    auth: Mapping[str, Any],
+    rbody: Mapping[str, Any],
+    *,
+    side: str,
+    short_strike_usd: Decimal | int | float | str,
+    expiry_ms: int,
+    frozen_c_ids: set[str] | frozenset[str] | Sequence[str],
+    hand_dir: Path | None = None,
+    actual_es_fill_ms: int | None = None,
+    event_ts_ms: int | None = None,
+    require_independent_evidence: bool = True,
+) -> tuple[bool, str]:
+    """Independently verify P5 revoke authorization, touch witness, qualified post-ES evidence, and review artifacts."""
+    if not isinstance(auth, Mapping) or not isinstance(rbody, Mapping):
+        return False, "invalid_revoke_mapping"
+    norm_side = str(side or "").strip().lower()
+    if norm_side not in {"put", "call"}:
+        return False, "invalid_contract_side"
+    k_s = _opt_decimal(short_strike_usd)
+    if k_s is None or k_s <= 0 or type(expiry_ms) is not int or expiry_ms <= 0:
+        return False, "invalid_contract_parameters"
+
+    eff_indep = bool(require_independent_evidence or "qualified_evidence" in auth or "evidence_sha256" in auth)
+    in_sha = auth.get("input_sha256")
+    if eff_indep:
+        if not isinstance(in_sha, str) or not _HEX64_RE.match(in_sha):
+            return False, "invalid_input_sha256"
+        if rbody.get("input_sha256") and rbody.get("input_sha256") != in_sha:
+            return False, "input_sha256_mismatch"
+
+    raw_c_ids = auth.get("c_ids")
+    if not isinstance(raw_c_ids, list) or not raw_c_ids or any(not isinstance(x, str) or not x.strip() for x in raw_c_ids):
+        return False, "missing_c_ids"
+    c_ids_norm = [x.strip().upper() for x in raw_c_ids]
+    frozen_norm = {str(x).strip().upper() for x in (frozen_c_ids or ()) if str(x).strip()}
+    if eff_indep and not frozen_norm:
+        return False, "frozen_c_ids_empty"
+    if frozen_norm and not set(c_ids_norm).issubset(frozen_norm):
+        return False, "c_ids_not_in_frozen_c"
+
+    raw_aff = rbody.get("affected_conditions")
+    if eff_indep or raw_aff is not None:
+        if not isinstance(raw_aff, list) or not raw_aff or any(not isinstance(x, str) or not x.strip() for x in raw_aff):
+            return False, "affected_conditions_missing"
+        aff_norm = [x.strip().upper() for x in raw_aff]
+        if set(aff_norm) != set(c_ids_norm):
+            return False, "affected_conditions_c_ids_mismatch"
+
+    scope = str(auth.get("scope") or "")
+    if scope not in {"POST_ES_POSITION", "PRE_ES_ENTRY"}:
+        return False, "unsupported_revoke_scope"
+
+    if scope == "POST_ES_POSITION":
+        if auth.get("touch_status") != "CONFIRMED_TOUCHED":
+            return False, "touch_status_not_confirmed"
+        tw = auth.get("touch_witness")
+        if not isinstance(tw, Mapping):
+            return False, "missing_touch_witness"
+        tw_ts = tw.get("timestamp_ms")
+        tw_px = _opt_decimal(tw.get("price_usd"))
+        if type(tw_ts) is not int or tw_ts <= 0 or tw_px is None or tw_px <= 0:
+            return False, "invalid_touch_witness"
+        if (tw_px > k_s) if norm_side == "put" else (tw_px < k_s):
+            return False, "touch_witness_not_breaching_short_strike"
+        es_fill_ms = auth.get("es_fill_at_ms")
+        if type(es_fill_ms) is not int or es_fill_ms <= 0:
+            return False, "invalid_es_fill_at_ms"
+        if actual_es_fill_ms is not None and (type(actual_es_fill_ms) is not int or actual_es_fill_ms <= 0 or es_fill_ms != actual_es_fill_ms):
+            return False, "es_fill_at_ms_mismatch"
+        if tw_ts < es_fill_ms or tw_ts >= expiry_ms:
+            return False, "touch_witness_timestamp_out_of_bounds"
+
+        has_cutoff = "review_cutoff_ms" in auth
+        cutoff_ms = auth.get("review_cutoff_ms")
+        if eff_indep or has_cutoff:
+            if type(cutoff_ms) is not int or cutoff_ms <= 0:
+                return False, "invalid_review_cutoff_ms"
+            if tw_ts > cutoff_ms:
+                return False, "touch_witness_after_review_cutoff"
+            if event_ts_ms is not None and (type(event_ts_ms) is not int or event_ts_ms <= 0 or cutoff_ms > event_ts_ms):
+                return False, "review_cutoff_after_event_ts"
+        elif event_ts_ms is not None and (type(event_ts_ms) is not int or event_ts_ms <= 0 or tw_ts > event_ts_ms):
+            return False, "touch_witness_after_event_ts"
+
+        if eff_indep:
+            q_refs = auth.get("qualified_evidence_refs")
+            if (
+                not isinstance(q_refs, list)
+                or not q_refs
+                or any(not isinstance(r, str) or not P5_REF_ID_RE.match(r) for r in q_refs)
+                or len(set(q_refs)) != len(q_refs)
+            ):
+                return False, "invalid_qualified_evidence_refs"
+            q_items = auth.get("qualified_evidence")
+            if not isinstance(q_items, list) or not q_items or any(not isinstance(it, Mapping) for it in q_items):
+                return False, "missing_qualified_evidence"
+            item_refs = [it.get("ref_id") for it in q_items]
+            if (
+                any(not isinstance(r, str) or not P5_REF_ID_RE.match(r) for r in item_refs)
+                or len(set(item_refs)) != len(item_refs)
+                or set(item_refs) != set(q_refs)
+            ):
+                return False, "qualified_evidence_ref_mismatch"
+
+            for it in q_items:
+                ch = it.get("channel")
+                if not isinstance(ch, str) or ch not in P5_CHANNEL_MAX_AGE_MS:
+                    return False, "invalid_evidence_channel"
+                src = it.get("source")
+                if not isinstance(src, str) or not src.strip() or src.strip().lower() in _INVALID_PROVENANCE_TOKENS:
+                    return False, "invalid_evidence_source"
+                if ch == "pin_structure":
+                    if src != P5_PIN_SOURCE or it.get("expiry_ms") != expiry_ms:
+                        return False, "pin_evidence_source_or_expiry_mismatch"
+                elif ch == "rv24_background":
+                    if src != P5_RV_SOURCE:
+                        return False, "rv_evidence_source_mismatch"
+                elif it.get("expiry_ms") is not None and it.get("expiry_ms") != expiry_ms:
+                    return False, "evidence_expiry_mismatch"
+
+                if (
+                    it.get("stale") is True
+                    or it.get("degraded") is True
+                    or it.get("bar_complete") is False
+                    or it.get("cached_fallback") is True
+                    or it.get("compat_backfill_applied") is True
+                ):
+                    return False, "evidence_marked_stale_or_degraded"
+                if "bar_complete" in it and it.get("bar_complete") is not True:
+                    return False, "evidence_bar_incomplete"
+                summ = it.get("summary")
+                if not isinstance(summ, str) or not summ.strip():
+                    return False, "missing_evidence_summary"
+
+                asof_ms = it.get("asof_ms")
+                avail_ms = it.get("available_at_ms")
+                if type(asof_ms) is not int or asof_ms <= 0 or type(avail_ms) is not int or avail_ms <= 0:
+                    return False, "invalid_evidence_clocks"
+                if not (es_fill_ms < asof_ms <= avail_ms <= cutoff_ms) or asof_ms >= expiry_ms:
+                    return False, "evidence_clock_order_violation"
+                if (cutoff_ms - asof_ms) > P5_CHANNEL_MAX_AGE_MS[ch]:
+                    return False, "evidence_stale_for_channel"
+
+            kf = rbody.get("key_facts")
+            c_basis = kf.get("c_basis") if isinstance(kf, Mapping) else None
+            if not isinstance(c_basis, str) or not c_basis.strip():
+                return False, "missing_key_facts_c_basis"
+            for ref_id in q_refs:
+                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(ref_id)}(?![A-Za-z0-9_])", c_basis):
+                    return False, f"c_basis_missing_ref:{ref_id}"
+
+            ev_sha = auth.get("evidence_sha256")
+            if not isinstance(ev_sha, str) or ev_sha != p5_revoke_evidence_digest(auth):
+                return False, "evidence_sha256_mismatch"
+
+            if hand_dir is not None:
+                try:
+                    safe_rev = key(str(auth.get("review_id") or ""))
+                except ValueError:
+                    return False, "invalid_review_id"
+                if auth.get("auth_context_ref") != f"reviews/{safe_rev}":
+                    return False, "invalid_auth_context_ref"
+                rev_dir = Path(hand_dir) / "reviews" / safe_rev
+                if not rev_dir.is_dir():
+                    return False, "missing_review_dir"
+                in_path = rev_dir / "input.md"
+                raw_path = rev_dir / "response.raw"
+                ev_path = rev_dir / "evidence.json"
+                if not in_path.is_file() or not raw_path.is_file() or not ev_path.is_file():
+                    return False, "missing_review_artifacts"
+                try:
+                    if not sha_matches(in_path.read_bytes(), in_sha):
+                        return False, "review_input_sha_mismatch"
+                    if not raw_path.read_bytes().strip():
+                        return False, "empty_review_response_raw"
+                    ev_doc = _read_json(ev_path)
+                except (OSError, ValueError, UnicodeDecodeError):
+                    return False, "corrupt_review_artifacts"
+                if not isinstance(ev_doc, Mapping):
+                    return False, "corrupt_review_evidence_json"
+                if (
+                    ev_doc.get("evidence_sha256") != ev_sha
+                    or ev_doc.get("qualified_evidence") != q_items
+                    or ev_doc.get("touch_witness") != tw
+                ):
+                    return False, "review_evidence_json_mismatch"
+
+    return True, "ok"
 

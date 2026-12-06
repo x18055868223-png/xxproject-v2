@@ -978,6 +978,14 @@ class P5DecisionContract:
     m1_invalidation: str | None = None
     m1_check_interval_ms: int = 300_000
     require_outside_at_t0: bool = True
+    revoke_es_fill_at_ms: int | None = None
+    revoke_touch_ts_ms: int | None = None
+    revoke_touch_price_usd: Decimal | None = None
+    revoke_evidence_verified: bool = False
+    hold_review_evidence_unavailable: bool = False
+    last_p5_review_kind: str | None = None
+    last_p5_review_at_ms: int | None = None
+    last_p5_fail_stage: str | None = None
 
 
 @dataclass(frozen=True)

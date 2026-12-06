@@ -22,6 +22,20 @@ class DefaultCognitivePlugin:
         self._prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
 
     def system_prompt(self, context: Mapping[str, Any]) -> str:
+        ctx_pf = context.get("prompt_file") if isinstance(context, Mapping) else None
+        if ctx_pf:
+            raw_pf = str(ctx_pf).strip()
+            pf = Path(raw_pf)
+            if not pf.is_absolute() and not pf.is_file():
+                repo_pf = Path(__file__).resolve().parents[2] / pf
+                if repo_pf.is_file():
+                    pf = repo_pf
+            if not pf.is_file():
+                raise FileNotFoundError(f"prompt_file not found: {raw_pf}")
+            doc = json.loads(pf.read_bytes().decode("utf-8"))
+            if isinstance(doc, Mapping) and doc.get("system_prompt"):
+                return str(doc["system_prompt"])
+            raise ValueError(f"prompt_file missing system_prompt: {raw_pf}")
         if self._prompt_path.is_file():
             doc = json.loads(self._prompt_path.read_bytes().decode("utf-8"))
             if isinstance(doc, Mapping) and doc.get("system_prompt"):
@@ -34,6 +48,18 @@ class DefaultCognitivePlugin:
         cases = source.get("cases") or []
         cards = source.get("cards") or []
         lines = [f"# Hand Evidence ({context.get('dossier_id', '')} / {context.get('hand_id', '')})", ""]
+        readiness = source.get("readiness_status")
+        absent_sides = source.get("absent_sides")
+        if readiness == "MARKET_SINGLE_SIDE_ONLY" or (isinstance(absent_sides, Mapping) and absent_sides):
+            lines.append(f"readiness_status: {readiness or 'MARKET_SINGLE_SIDE_ONLY'}")
+            if isinstance(absent_sides, Mapping):
+                for abs_side, proof in sorted(absent_sides.items()):
+                    if isinstance(proof, Mapping):
+                        reason = proof.get("reason") or proof.get("status") or "absent"
+                        lines.append(f"## {str(abs_side).upper()} ABSENT ({proof.get('status', 'gap')}): {reason}")
+                    else:
+                        lines.append(f"## {str(abs_side).upper()} ABSENT: {proof}")
+            lines.append("")
         for case, card in zip(cases, cards):
             side = str((card or {}).get("side") or "").upper()
             c_key = (card or {}).get("contract_key") or ""

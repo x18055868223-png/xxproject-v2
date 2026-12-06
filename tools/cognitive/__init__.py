@@ -6,6 +6,7 @@ sealing, SSE transport, or deal-runner infrastructure.
 """
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 from typing import Any, Mapping, Protocol, runtime_checkable
@@ -31,8 +32,15 @@ def register_plugin(plugin: CognitivePlugin) -> CognitivePlugin:
 
 
 def get_plugin(name: str = "default_v1") -> CognitivePlugin:
-    if not _REGISTRY:
+    if "default_v1" not in _REGISTRY:
         from . import default_v1  # noqa: F401
+    if name not in _REGISTRY and isinstance(name, str) and name.isidentifier():
+        mod_name = f"{__name__}.{name}"
+        try:
+            importlib.import_module(mod_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != mod_name:
+                raise
     if name not in _REGISTRY:
         raise KeyError(f"unknown cognitive plugin: {name!r}")
     return _REGISTRY[name]

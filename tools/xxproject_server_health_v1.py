@@ -473,11 +473,22 @@ V22_ONLY_TIMERS = (
     "astra-hold-reviewer.timer",
     "astra-dossier-maintenance.timer",
 )
+V22_ONLY_SERVICES = (
+    "astra-deal-runner.service",
+    "astra-hold-reviewer.service",
+    "astra-dossier-maintenance.service",
+)
 V21_RETIRED_TIMERS = (
     "astra-player-deal.timer",
     "astra-player-prewarm.timer",
     "astra-player-sync.timer",
     "astra-player-check.timer",
+)
+V21_RETIRED_SERVICES = (
+    "astra-player-deal.service",
+    "astra-player-prewarm.service",
+    "astra-player-sync.service",
+    "astra-player-check.service",
 )
 V21_MANAGED_TIMERS = (
     "astra-research-archive.timer",
@@ -504,13 +515,18 @@ def _check_systemd_units(
         expected_release is None
         or (expected_release / "tools" / "astra_deal_runner_v1.py").is_file()
     )
+    unit_etc_dir = systemd_dir or Path("/etc/systemd/system")
     expected_timers = MANAGED_TIMERS if is_v22 else V21_MANAGED_TIMERS
     forbidden_timers = V21_RETIRED_TIMERS if is_v22 else V22_ONLY_TIMERS
+    expected_oneshots = V22_ONLY_SERVICES if is_v22 else ()
+    forbidden_services = V21_RETIRED_SERVICES if is_v22 else V22_ONLY_SERVICES
     daemons: dict[str, Any] = {}
     timers: dict[str, str] = {}
+    oneshot_services: dict[str, str] = {}
+    retired_services: dict[str, str] = {}
     failures: list[str] = []
     daemon_list = list(MANAGED_DAEMON_SERVICES)
-    if include_execution or Path("/etc/systemd/system/astra-execution-coordinator.service").exists():
+    if include_execution or (unit_etc_dir / "astra-execution-coordinator.service").exists():
         if "astra-execution-coordinator.service" not in daemon_list:
             daemon_list.append("astra-execution-coordinator.service")
     for unit in daemon_list:
@@ -547,7 +563,6 @@ def _check_systemd_units(
                     else f"daemon_release_mismatch:{unit}"
                 )
         daemons[unit] = {"status": status, "pid": pid, "cwd": cwd_str, "cwd_ok": cwd_ok}
-    unit_etc_dir = systemd_dir or Path("/etc/systemd/system")
     for timer in expected_timers:
         res = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
@@ -564,12 +579,30 @@ def _check_systemd_units(
             failures.append(f"retired_timer_still_active:{timer}:{status}")
         if unit_etc_dir.is_dir() and (unit_etc_dir / timer).is_file():
             failures.append(f"retired_timer_unit_present:{timer}")
+    for svc in expected_oneshots:
+        res = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True, check=False)
+        status = res.stdout.strip() or "unknown"
+        oneshot_services[svc] = status
+        if status == "failed":
+            failures.append(f"oneshot_service_failed:{svc}:{status}")
+        if unit_etc_dir.is_dir() and not (unit_etc_dir / svc).is_file():
+            failures.append(f"oneshot_service_missing:{svc}")
+    for svc in forbidden_services:
+        res = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True, check=False)
+        status = res.stdout.strip() or "unknown"
+        retired_services[svc] = status
+        if status in {"active", "activating"}:
+            failures.append(f"retired_service_still_active:{svc}:{status}")
+        if unit_etc_dir.is_dir() and (unit_etc_dir / svc).is_file():
+            failures.append(f"retired_service_unit_present:{svc}")
     return {
         "ok": not failures,
         "generation": "v2.2" if is_v22 else "v2.1",
         "failures": failures,
         "daemons": daemons,
         "timers": timers,
+        "oneshot_services": oneshot_services,
+        "retired_services": retired_services,
     }
 
 

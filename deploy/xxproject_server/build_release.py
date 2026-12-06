@@ -130,30 +130,43 @@ def _normalize_lf(raw: bytes) -> bytes:
     return raw.replace(b"\r\n", b"\n")
 
 
+def _enqueue_ast_tool_imports(
+    py_path: Path,
+    all_py: dict[str, Path],
+    seen: set[str],
+    queue: list[str],
+) -> None:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name.split(".")[-1]
+                if name in all_py and name not in seen:
+                    queue.append(name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                name = node.module.split(".")[-1]
+                if name in all_py and name not in seen:
+                    queue.append(name)
+            for alias in node.names:
+                if alias.name in all_py and alias.name not in seen:
+                    queue.append(alias.name)
+
+
 def _compute_tool_closure(tools_dir: Path) -> list[Path]:
     all_py = {p.stem: p for p in tools_dir.glob("*.py")}
     seen: set[str] = set()
     queue = list(ENTRYPOINT_ROOTS)
+    cog_dir = tools_dir / "cognitive"
+    if cog_dir.is_dir():
+        for cog_py in sorted(cog_dir.glob("*.py")):
+            _enqueue_ast_tool_imports(cog_py, all_py, seen, queue)
     while queue:
         cur = queue.pop(0)
         if cur in seen or cur not in all_py:
             continue
         seen.add(cur)
-        tree = ast.parse(all_py[cur].read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    name = alias.name.split(".")[-1]
-                    if name in all_py and name not in seen:
-                        queue.append(name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    name = node.module.split(".")[-1]
-                    if name in all_py and name not in seen:
-                        queue.append(name)
-                for alias in node.names:
-                    if alias.name in all_py and alias.name not in seen:
-                        queue.append(alias.name)
+        _enqueue_ast_tool_imports(all_py[cur], all_py, seen, queue)
     files = [all_py[name] for name in sorted(seen)]
     for extra in EXTRA_TOOLS:
         cand = tools_dir / extra
@@ -339,6 +352,45 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
     compatibility = json.loads(check)
     if not compatibility["ok"]:
         raise ValueError(f"PLAYER_PLAN_INCOMPATIBLE: {compatibility['detail']}")
+
+    cog_spec_rel = "deploy/cognitive/active.json"
+    if cog_spec_rel not in content:
+        raise ValueError(f"COGNITIVE_SPEC_MISSING: {cog_spec_rel}")
+    try:
+        cog_spec = json.loads(content[cog_spec_rel].decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"COGNITIVE_SPEC_INVALID_JSON: {exc}") from exc
+    if not isinstance(cog_spec, dict):
+        raise ValueError("COGNITIVE_SPEC_INVALID: expected JSON object")
+    cog_plugin = cog_spec.get("plugin")
+    if not isinstance(cog_plugin, str) or not cog_plugin.strip():
+        raise ValueError("COGNITIVE_PLUGIN_MISSING")
+    cog_plugin = cog_plugin.strip()
+    cog_check = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import importlib, pathlib, sys, cognitive\n"
+                "name = sys.argv[1]\n"
+                "for py in sorted(pathlib.Path('cognitive').glob('*.py')):\n"
+                "    if py.stem != '__init__':\n"
+                "        importlib.import_module(f'cognitive.{py.stem}')\n"
+                "p = cognitive.get_plugin(name)\n"
+                "assert getattr(p, 'name', None) == name\n"
+            ),
+            cog_plugin,
+        ],
+        cwd=root / "tools",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if cog_check.returncode != 0:
+        raise ValueError(
+            f"COGNITIVE_PLUGIN_UNRESOLVABLE: {cog_plugin!r}: {cog_check.stderr.strip() or cog_check.stdout.strip()}"
+        )
 
     if "deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service" in content:
         for unit in V21_RETIRED_UNITS:

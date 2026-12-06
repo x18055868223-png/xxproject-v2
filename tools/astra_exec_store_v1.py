@@ -1268,10 +1268,10 @@ class ExecutionStore:
                     operator_exit_all=?, rx_quote_samples=?, rx_cash_wall_10009=?,
                     short_liability_cleared=?, inventory_cleared=?, cashflow_settled=?,
                     terminal_outcome=?, alerts_json=?,
-                    m1_entry_at_ms=COALESCE(?, m1_entry_at_ms),
-                    m1_entry_index_usd=COALESCE(?, m1_entry_index_usd),
+                    m1_entry_at_ms=COALESCE(m1_entry_at_ms, ?),
+                    m1_entry_index_usd=COALESCE(m1_entry_index_usd, ?),
                     m1_last_checked_at_ms=COALESCE(?, m1_last_checked_at_ms),
-                    m1_triggered_at_ms=COALESCE(?, m1_triggered_at_ms),
+                    m1_triggered_at_ms=COALESCE(m1_triggered_at_ms, ?),
                     updated_at_ms=?
                 WHERE episode_id=?
                 """,
@@ -1336,7 +1336,7 @@ class ExecutionStore:
                 """
                 UPDATE episodes SET
                     m1_last_checked_at_ms=COALESCE(?, m1_last_checked_at_ms),
-                    m1_triggered_at_ms=COALESCE(?, m1_triggered_at_ms),
+                    m1_triggered_at_ms=COALESCE(m1_triggered_at_ms, ?),
                     updated_at_ms=?
                 WHERE episode_id=?
                 """,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -34,31 +35,31 @@ HOLD_SYSTEM_PROMPT = (
     "你是中性回路实盘持仓复核 AI。只可调用 deliver_hold_verdict 输出 HOLD、REVOKE 或 UNKNOWN，"
     "严禁改选 Put/Call；REVOKE 必须同时具备真实短腿已触及证据与已检定合格的入场后 C 条款破坏事实，"
     "且 affected_conditions 须引用冻结 C 条款编号、c_basis 须明确引用合格证据 ref_id。"
+    "当 Qualified Post-ES Incremental Evidence 为 UNAVAILABLE 时，禁止在 HOLD 中声称已确认 C 条款成立，"
+    "应如实说明缺少合格入场后 C 证据或输出 UNKNOWN。"
 )
 # Aligned with ExecutionCoordinator ExecConfig.status_stale_age_ms (45s: covers 5s active / 30s+15s idle flush cadence).
 DEFAULT_MAX_STATUS_AGE_MS = contracts.ExecConfig().status_stale_age_ms
-_P5_CHANNEL_MAX_AGE_MS = {
-    "spot_flow": evidence_qual.DEFAULT_FLOW_MAX_AGE_MS,
-    "pin_structure": evidence_qual.DEFAULT_PIN_MAX_AGE_MS,
-    "rv24_background": evidence_qual.DEFAULT_RV_BAR_MAX_AGE_MS,
-}
-_P5_REF_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:-]{1,47}$")
-_C_ID_RE = re.compile(r"\bC\d+\b", re.IGNORECASE)
+_P5_CHANNEL_MAX_AGE_MS = seal.P5_CHANNEL_MAX_AGE_MS
+_P5_REF_ID_RE = seal.P5_REF_ID_RE
 
 
 class StaleExecStatusError(ValueError):
     """Raised when Coordinator `public_status.json` fails timestamp freshness validation."""
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
-    data = seal.encode(dict(payload))
     with tmp.open("wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    _atomic_write_bytes(path, seal.encode(dict(payload)))
 
 
 def _record_hold_review_failure(
@@ -137,54 +138,64 @@ def evaluate_post_es_touch(
 
 
 def _position_scope(episode: contracts.EpisodeState) -> str:
-    post_es = episode.matched_qty_btc > contracts.ZERO or episode.entry_closed
-    return "POST_ES_POSITION" if (post_es and episode.matched_qty_btc > contracts.ZERO) else "PRE_ES_ENTRY"
+    has_es = (
+        episode.matched_qty_btc > contracts.ZERO
+        or (episode.m1_entry_at_ms is not None and episode.m1_entry_at_ms > 0)
+        or getattr(episode, "es_filled_btc", contracts.ZERO) > contracts.ZERO
+    )
+    return "POST_ES_POSITION" if has_es else "PRE_ES_ENTRY"
 
 
-def _extract_frozen_c_ids(raw_conditions: Any) -> tuple[str, set[str]]:
-    """Extract canonical frozen C-clause text and valid C-clause IDs (C1, C2, ...)."""
-    if isinstance(raw_conditions, str):
-        stripped = raw_conditions.strip()
-        cond_list = [stripped] if stripped and stripped.upper() != "NOT_RECORDED" else []
-    elif isinstance(raw_conditions, Sequence) and not isinstance(raw_conditions, (bytes, bytearray)):
-        cond_list = [
-            s for s in (str(x).strip() for x in raw_conditions)
-            if s and s.upper() != "NOT_RECORDED"
-        ]
-    else:
-        cond_list = []
-    if not cond_list:
-        return "", set()
-    c_text = "\n".join(cond_list)
-    explicit = {m.upper() for m in _C_ID_RE.findall(c_text)}
-    if explicit:
-        return c_text, explicit
-    return c_text, {f"C{i + 1}" for i in range(len(cond_list))}
+_extract_frozen_c_ids = seal.extract_frozen_c_ids
 
 
-def qualify_p5_incremental_evidence(
+def qualify_p5_incremental_evidence_with_diag(
     raw_source: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None,
     *,
     es_fill_at_ms: int | None,
     now_ms: int,
     expiry_ms: int | None = None,
-) -> list[dict[str, Any]]:
-    """Qualify post-ES incremental evidence using evidence_qual@1; raw strings never qualify."""
+    workbench_ok: bool | None = None,
+    workbench_error: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Qualify post-ES incremental evidence using evidence_qual@1 and return structured diagnostics."""
+    diag: dict[str, Any] = {
+        "es_fill_at_ms": es_fill_at_ms,
+        "now_ms": int(now_ms) if isinstance(now_ms, int) else None,
+        "channels": {},
+    }
+    if workbench_ok is not None:
+        diag["workbench_ok"] = bool(workbench_ok)
+    if workbench_error:
+        diag["workbench_error"] = str(workbench_error)
+
     if raw_source is None or isinstance(raw_source, (str, bytes, bytearray)):
-        return []
+        diag["reason"] = str(workbench_error or "no_qualified_evidence_source")
+        diag["qualified_count"] = 0
+        return [], diag
     if not evidence_qual.is_clock(now_ms):
-        return []
+        diag["reason"] = "invalid_now_ms"
+        diag["qualified_count"] = 0
+        return [], diag
+    if not evidence_qual.is_clock(es_fill_at_ms):
+        diag["reason"] = "es_fill_timestamp_unavailable"
+        diag["qualified_count"] = 0
+        return [], diag
 
     def _post_es(ts_ms: Any) -> bool:
-        return evidence_qual.is_clock(ts_ms) and (
-            not evidence_qual.is_clock(es_fill_at_ms) or int(ts_ms) > int(es_fill_at_ms)
+        return (
+            evidence_qual.is_clock(es_fill_at_ms)
+            and evidence_qual.is_clock(ts_ms)
+            and int(ts_ms) > int(es_fill_at_ms)
         )
 
     out: list[dict[str, Any]] = []
     if isinstance(raw_source, Mapping):
         raw_updated = raw_source.get("updated_at_ms")
         if raw_updated is not None and (not evidence_qual.is_clock(raw_updated) or int(raw_updated) > int(now_ms)):
-            return []
+            diag["reason"] = "future_or_invalid_workbench_updated_at_ms"
+            diag["qualified_count"] = 0
+            return [], diag
 
         m_ctx = raw_source.get("market_context") if isinstance(raw_source.get("market_context"), Mapping) else {}
         m_facts = m_ctx.get("market_facts") if isinstance(m_ctx.get("market_facts"), Mapping) else {}
@@ -204,7 +215,13 @@ def qualify_p5_incremental_evidence(
                     extra_scopes=(vp, micro),
                     window_name=win_key,
                 )
-                if q.get("status") == evidence_qual.QUAL_ALIGNED and _post_es(q.get("end_ms")):
+                post_ok = q.get("status") == evidence_qual.QUAL_ALIGNED and _post_es(q.get("end_ms"))
+                diag["channels"][ref_id] = {
+                    "status": q.get("status"),
+                    "reason_codes": list(q.get("reason_codes") or []),
+                    "post_es": bool(post_ok),
+                }
+                if post_ok:
                     avail_ms = q.get("available_at_ms") or q["end_ms"]
                     out.append(
                         {
@@ -243,7 +260,13 @@ def qualify_p5_incremental_evidence(
                 cutoff_ms=now_ms,
                 max_age_ms=evidence_qual.DEFAULT_PIN_MAX_AGE_MS,
             )
-            if pq.get("status") == evidence_qual.QUAL_ALIGNED and _post_es(pq.get("computed_at_ms")):
+            post_ok = pq.get("status") == evidence_qual.QUAL_ALIGNED and _post_es(pq.get("computed_at_ms"))
+            diag["channels"]["E_GAMMA_PIN"] = {
+                "status": pq.get("status"),
+                "reason_codes": list(pq.get("reason_codes") or []),
+                "post_es": bool(post_ok),
+            }
+            if post_ok:
                 em = evidence_qual.finite_num(lev.get("expected_move_usd"))
                 iv = evidence_qual.finite_num(lev.get("atm_iv_pct"))
                 extra_parts = [f"pin={pq['pin']:.0f}"]
@@ -256,18 +279,27 @@ def qualify_p5_incremental_evidence(
                         "ref_id": "E_GAMMA_PIN",
                         "channel": "pin_structure",
                         "source": str(pq["pin_source"]),
+                        "expiry_ms": int(pq["expiry_ms"]),
                         "asof_ms": int(pq["computed_at_ms"]),
                         "available_at_ms": int(pq.get("available_at_ms") or pq["computed_at_ms"]),
                         "summary": f"{' '.join(extra_parts)} (computed_at_ms={pq['computed_at_ms']})",
                     }
                 )
+        else:
+            diag["channels"]["E_GAMMA_PIN"] = {"status": "UNKNOWN", "reason_codes": ["pin_expiry_missing"], "post_es": False}
 
         rq = evidence_qual.qualify_expiry_realized_vol(eg.get("realized_vol"), cutoff_ms=now_ms)
-        if (
+        rv_post_ok = (
             rq.get("status") == evidence_qual.QUAL_ALIGNED
             and rq.get("reconstructed_offline") is not True
             and _post_es(rq.get("last_bar_end_ms"))
-        ):
+        )
+        diag["channels"]["E_RV24"] = {
+            "status": rq.get("status"),
+            "reason_codes": list(rq.get("reason_codes") or []),
+            "post_es": bool(rv_post_ok),
+        }
+        if rv_post_ok:
             out.append(
                 {
                     "ref_id": "E_RV24",
@@ -278,11 +310,17 @@ def qualify_p5_incremental_evidence(
                     "summary": f"rv24={rq['rv_24h_pct']:.1f}% (last_bar_end_ms={rq['last_bar_end_ms']})",
                 }
             )
-        return out
+        diag["qualified_count"] = len(out)
+        if not out:
+            diag["reason"] = str(workbench_error or "no_post_es_qualified_evidence")
+        return out, diag
 
     if not isinstance(raw_source, Sequence):
-        return []
+        diag["reason"] = str(workbench_error or "invalid_evidence_source")
+        diag["qualified_count"] = 0
+        return [], diag
     seen_refs: set[str] = set()
+    rejected: list[dict[str, str]] = []
     for item in raw_source:
         if not isinstance(item, Mapping):
             continue
@@ -301,30 +339,122 @@ def qualify_p5_incremental_evidence(
             or summary is None
             or item.get("stale") is True
             or item.get("degraded") is True
-            or item.get("bar_complete") is False
+            or item.get("cached_fallback") is True
+            or item.get("compat_backfill_applied") is True
+            or ("bar_complete" in item and item.get("bar_complete") is not True)
             or not _post_es(asof_ms)
             or int(asof_ms) > int(now_ms)
             or (int(now_ms) - int(asof_ms)) > _P5_CHANNEL_MAX_AGE_MS[channel]
         ):
+            rejected.append({"ref_id": str(ref_id or "?"), "reason": "unqualified_or_stale_item"})
+            continue
+        if channel == "pin_structure":
+            if source != evidence_qual.PIN_SOURCE or not evidence_qual.is_clock(expiry_ms) or item.get("expiry_ms") != int(expiry_ms):
+                rejected.append({"ref_id": ref_id, "reason": "pin_source_or_expiry_mismatch"})
+                continue
+        elif channel == "rv24_background":
+            if source != evidence_qual.RV_SOURCE:
+                rejected.append({"ref_id": ref_id, "reason": "rv_source_mismatch"})
+                continue
+        elif item.get("expiry_ms") is not None and evidence_qual.is_clock(expiry_ms) and item.get("expiry_ms") != int(expiry_ms):
+            rejected.append({"ref_id": ref_id, "reason": "expiry_mismatch"})
             continue
         if avail_ms is not None and (
             not evidence_qual.is_clock(avail_ms)
             or int(avail_ms) < int(asof_ms)
             or int(avail_ms) > int(now_ms)
         ):
+            rejected.append({"ref_id": ref_id, "reason": "invalid_available_at_ms"})
             continue
         seen_refs.add(ref_id)
-        out.append(
-            {
-                "ref_id": ref_id,
-                "channel": channel,
-                "source": str(source),
-                "asof_ms": int(asof_ms),
-                "available_at_ms": int(avail_ms if avail_ms is not None else asof_ms),
-                "summary": summary,
-            }
+        entry: dict[str, Any] = {
+            "ref_id": ref_id,
+            "channel": channel,
+            "source": str(source),
+            "asof_ms": int(asof_ms),
+            "available_at_ms": int(avail_ms if avail_ms is not None else asof_ms),
+            "summary": summary,
+        }
+        if channel == "pin_structure":
+            entry["expiry_ms"] = int(expiry_ms)  # type: ignore[arg-type]
+        elif item.get("expiry_ms") is not None:
+            entry["expiry_ms"] = int(item["expiry_ms"])
+        out.append(entry)
+    if rejected:
+        diag["rejected"] = rejected
+    diag["qualified_count"] = len(out)
+    if not out:
+        diag["reason"] = str(workbench_error or ("all_items_rejected" if rejected else "no_post_es_qualified_evidence"))
+    return out, diag
+
+
+def qualify_p5_incremental_evidence(
+    raw_source: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None,
+    *,
+    es_fill_at_ms: int | None,
+    now_ms: int,
+    expiry_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Qualify post-ES incremental evidence using evidence_qual@1; raw strings never qualify."""
+    items, _ = qualify_p5_incremental_evidence_with_diag(
+        raw_source,
+        es_fill_at_ms=es_fill_at_ms,
+        now_ms=now_ms,
+        expiry_ms=expiry_ms,
+    )
+    return items
+
+
+def _fetch_incremental_market_context_detailed(
+    workbench_url: str | None,
+    *,
+    es_fill_at_ms: int | None = None,
+    expiry_ms: int | None = None,
+    now_ms: int | None = None,
+    token: str = "",
+    timeout_s: float = 15.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read-only fetch of qualified post-ES market context (flow/gamma/rv24) with workbench diagnostics."""
+    base = (workbench_url or "").strip().rstrip("/")
+    eff_now = int(now_ms if now_ms is not None else time.time() * 1000)
+    if not base or base.lower() in {"none", "off"}:
+        return qualify_p5_incremental_evidence_with_diag(
+            None,
+            es_fill_at_ms=es_fill_at_ms,
+            now_ms=eff_now,
+            expiry_ms=expiry_ms,
+            workbench_ok=False,
+            workbench_error="workbench_disabled",
         )
-    return out
+    try:
+        headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = Request(f"{base}/api/workbench", headers=headers, method="GET")
+        with urlopen(req, timeout=timeout_s) as resp:
+            raw_bytes = resp.read()
+            encoding = str(resp.headers.get("Content-Encoding") or "").lower()
+        if encoding == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+            raw_bytes = gzip.decompress(raw_bytes)
+        view = json.loads(raw_bytes.decode("utf-8"))
+        return qualify_p5_incremental_evidence_with_diag(
+            view,
+            es_fill_at_ms=es_fill_at_ms,
+            now_ms=eff_now,
+            expiry_ms=expiry_ms,
+            workbench_ok=True,
+            workbench_error=None,
+        )
+    except Exception as exc:
+        err = f"{type(exc).__name__}:{exc}"[:240]
+        return qualify_p5_incremental_evidence_with_diag(
+            None,
+            es_fill_at_ms=es_fill_at_ms,
+            now_ms=eff_now,
+            expiry_ms=expiry_ms,
+            workbench_ok=False,
+            workbench_error=err,
+        )
 
 
 def _fetch_incremental_market_context(
@@ -334,28 +464,18 @@ def _fetch_incremental_market_context(
     expiry_ms: int | None = None,
     now_ms: int | None = None,
     token: str = "",
-    timeout_s: float = 3.0,
+    timeout_s: float = 15.0,
 ) -> list[dict[str, Any]]:
     """Read-only fetch of qualified post-ES market context (flow/gamma/rv24) beyond raw spot touch."""
-    base = (workbench_url or "").strip().rstrip("/")
-    if not base or base.lower() in {"none", "off"}:
-        return []
-    try:
-        headers = {"Accept": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = Request(f"{base}/api/workbench?view=full", headers=headers, method="GET")
-        with urlopen(req, timeout=timeout_s) as resp:
-            view = json.loads(resp.read().decode("utf-8"))
-        eff_now = int(now_ms if now_ms is not None else time.time() * 1000)
-        return qualify_p5_incremental_evidence(
-            view,
-            es_fill_at_ms=es_fill_at_ms,
-            now_ms=eff_now,
-            expiry_ms=expiry_ms,
-        )
-    except Exception:
-        return []
+    items, _ = _fetch_incremental_market_context_detailed(
+        workbench_url,
+        es_fill_at_ms=es_fill_at_ms,
+        expiry_ms=expiry_ms,
+        now_ms=now_ms,
+        token=token,
+        timeout_s=timeout_s,
+    )
+    return items
 
 
 def review_active_episode(
@@ -366,15 +486,50 @@ def review_active_episode(
     llm_config: Mapping[str, Any],
     spot_usd: Decimal,
     qualified_evidence: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    evidence_diag: Mapping[str, Any] | None = None,
     extra_evidence_summary: str = "",
     clock: Callable[[], int] | None = None,
     recheck_episode: Callable[[], contracts.EpisodeState | None] | None = None,
 ) -> dict[str, Any]:
     """Run one typed P5 hold review for an active episode and write its P5 hand event."""
-    now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     if episode.cashflow_settled or episode.exit_latched:
         return {"status": "SKIPPED_TERMINAL", "episode_id": episode.episode_id}
+    lock_cm = seal.hand_exclusive_lock(hand_dir / "reviews", timeout_s=0.0)
+    try:
+        lock_cm.__enter__()
+    except BlockingIOError:
+        return {"status": "HOLD_REVIEW_BUSY", "episode_id": episode.episode_id, "hand_id": hand_dir.name}
+    try:
+        return _review_active_episode_locked(
+            episode=episode,
+            hand_dir=hand_dir,
+            index_points=index_points,
+            llm_config=llm_config,
+            spot_usd=spot_usd,
+            qualified_evidence=qualified_evidence,
+            evidence_diag=evidence_diag,
+            extra_evidence_summary=extra_evidence_summary,
+            clock=clock,
+            recheck_episode=recheck_episode,
+        )
+    finally:
+        lock_cm.__exit__(None, None, None)
 
+
+def _review_active_episode_locked(
+    *,
+    episode: contracts.EpisodeState,
+    hand_dir: Path,
+    index_points: Sequence[tuple[int, float | Decimal]],
+    llm_config: Mapping[str, Any],
+    spot_usd: Decimal,
+    qualified_evidence: Sequence[Mapping[str, Any]] | Mapping[str, Any] | None = None,
+    evidence_diag: Mapping[str, Any] | None = None,
+    extra_evidence_summary: str = "",
+    clock: Callable[[], int] | None = None,
+    recheck_episode: Callable[[], contracts.EpisodeState | None] | None = None,
+) -> dict[str, Any]:
+    now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     review_id = seal.identity("rev", episode.episode_id, hand_dir.name, now_ms)
     try:
         sealed = seal.verify_sealed_hand_decision(hand_dir, expected_dossier_id=episode.dossier_id)
@@ -388,7 +543,7 @@ def review_active_episode(
             now_ms=now_ms,
         )
     cond_plan = sealed["condition_plan"] or {}
-    c_text, frozen_c_ids = _extract_frozen_c_ids(cond_plan.get("accepted_conditions"))
+    c_text, frozen_c_ids = seal.extract_frozen_c_ids(cond_plan.get("accepted_conditions"))
     cond_sha = str(sealed["condition_sha256"])
 
     es_fill_ms = episode.m1_entry_at_ms or episode.entry_closed_at_ms
@@ -421,8 +576,9 @@ def review_active_episode(
     else:
         touch_eval = {"status": "PRE_ES_UNFILLED", "qualified": False}
 
-    # Pre-POST applicability & freshness guard: re-verify live status right before invoking the model.
-    if recheck_episode is not None:
+    def _run_live_recheck(stage_on_change: str) -> dict[str, Any] | None:
+        if recheck_episode is None:
+            return None
         recheck_now = int((clock or (lambda: time.time_ns() // 1_000_000))())
         try:
             latest_ep = recheck_episode()
@@ -440,7 +596,7 @@ def review_active_episode(
                 hand_dir,
                 episode=episode,
                 review_id=review_id,
-                stage="pre_post_status_changed",
+                stage=stage_on_change,
                 exc=exc,
                 now_ms=recheck_now,
             )
@@ -470,17 +626,36 @@ def review_active_episode(
                 hand_dir,
                 episode=episode,
                 review_id=review_id,
-                stage="pre_post_status_changed",
+                stage=stage_on_change,
                 exc=ValueError(reason),
                 now_ms=recheck_now,
             )
+        return None
 
-    qualified_items = qualify_p5_incremental_evidence(
+    # Pre-POST applicability & freshness guard: re-verify live status right before invoking the model.
+    pre_fail = _run_live_recheck("pre_post_status_changed")
+    if pre_fail is not None:
+        return pre_fail
+
+    wb_ok_arg = evidence_diag.get("workbench_ok") if isinstance(evidence_diag, Mapping) else None
+    wb_err_arg = str(evidence_diag.get("workbench_error") or "") if isinstance(evidence_diag, Mapping) else None
+    qualified_items, computed_diag = qualify_p5_incremental_evidence_with_diag(
         qualified_evidence,
         es_fill_at_ms=es_fill_ms,
         now_ms=now_ms,
         expiry_ms=episode.expiry_ms,
+        workbench_ok=wb_ok_arg,
+        workbench_error=wb_err_arg or None,
     )
+    merged_diag = dict(computed_diag)
+    if isinstance(evidence_diag, Mapping):
+        if not qualified_items and isinstance(evidence_diag.get("channels"), Mapping) and evidence_diag["channels"]:
+            merged_diag["channels"] = dict(evidence_diag["channels"])
+        if not qualified_items and evidence_diag.get("reason"):
+            merged_diag["reason"] = str(evidence_diag["reason"])
+    has_qualified = bool(qualified_items)
+    evidence_status = "QUALIFIED" if has_qualified else "EVIDENCE_UNAVAILABLE"
+    all_qualified_refs = [it["ref_id"] for it in qualified_items]
     clean_extra_ev = str(extra_evidence_summary or "").strip()
     if qualified_items:
         manifest_lines = [
@@ -503,11 +678,13 @@ def review_active_episode(
         f"Qualified Post-ES Incremental Evidence:\n{inc_facts_text}\n"
         f"{obs_note}"
     )
-    input_sha = seal.sha(prompt_body.encode("utf-8"))
+    input_bytes = prompt_body.encode("utf-8")
+    input_sha = seal.sha(input_bytes)
     endpoint = instruction.responses_endpoint(str(llm_config["endpoint"]))
     request_payload = {
         "verdict_interface": instruction.HOLD_INTERFACE,
         "review_id": review_id,
+        "review_cutoff_ms": now_ms,
         "model": str(llm_config["model"]),
         "endpoint": endpoint,
         "parameters": {
@@ -524,6 +701,7 @@ def review_active_episode(
     request_payload["body_sha256"] = transport.digest(wire_body)
 
     ev_dir = hand_dir / "events"
+    rev_dir = hand_dir / "reviews" / seal.key(review_id)
     try:
         reply = instruction.post_response(
             request_payload,
@@ -532,6 +710,7 @@ def review_active_episode(
             idle_timeout=float(llm_config.get("idle_timeout_s", transport.DEFAULT_IDLE_TIMEOUT_S)),
             receipt_clock=clock or (lambda: time.time_ns() // 1_000_000),
         )
+        raw_reply_bytes = str(reply.get("text") or "").encode("utf-8")
         verdict, detail = instruction.reduce_hold_response(instruction.unwrap_terminal_response(reply["text"]))
     except Exception as exc:
         return _record_hold_review_failure(
@@ -543,38 +722,109 @@ def review_active_episode(
             now_ms=int((clock or (lambda: time.time_ns() // 1_000_000))()),
         )
 
-    fin_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
+    fin_ms = max(now_ms, int((clock or (lambda: time.time_ns() // 1_000_000))()))
+    common_ev_meta = {
+        "input_sha256": input_sha,
+        "new_qualified_data_present": has_qualified,
+        "evidence_status": evidence_status,
+        "qualified_evidence_refs": all_qualified_refs,
+        "evidence_diag": merged_diag,
+    }
+
+    def _persist_review_and_event(
+        ev_id: str,
+        ev_payload: Mapping[str, Any],
+        *,
+        ev_refs: list[str],
+        ev_items: list[dict[str, Any]],
+        ev_sha: str | None = None,
+    ) -> None:
+        evidence_doc = {
+            "schema": "p5_hold_review_evidence@1",
+            "review_id": review_id,
+            "dossier_id": episode.dossier_id,
+            "hand_id": hand_dir.name,
+            "p5_episode_id": episode.p5_episode_id,
+            "exec_episode_id": episode.episode_id,
+            "position_scope": position_scope,
+            "verdict": verdict,
+            "input_sha256": input_sha,
+            "condition_sha256": cond_sha,
+            "es_fill_at_ms": es_fill_ms,
+            "review_cutoff_ms": now_ms,
+            "decided_at_ms": fin_ms,
+            "touch_status": touch_eval.get("status"),
+            "touch_witness": touch_eval.get("witness_point"),
+            "new_qualified_data_present": has_qualified,
+            "evidence_status": evidence_status,
+            "qualified_evidence_refs": ev_refs,
+            "qualified_evidence": ev_items,
+            "evidence_diag": merged_diag,
+            "evidence_sha256": ev_sha,
+        }
+        with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
+            _atomic_write_bytes(rev_dir / "input.md", input_bytes)
+            _atomic_write_json(rev_dir / "request.json", request_payload)
+            _atomic_write_bytes(rev_dir / "response.raw", raw_reply_bytes)
+            _atomic_write_json(rev_dir / "evidence.json", evidence_doc)
+            _atomic_write_json(ev_dir / f"{ev_id}.json", ev_payload)
+
     if verdict == "HOLD":
         ev_id = f"hold_{review_id}_{fin_ms}"
-        with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
-            _atomic_write_json(
-                ev_dir / f"{ev_id}.json",
-                {
-                    "event_id": ev_id,
-                    "kind": "AI_HOLD",
-                    "episode_id": episode.p5_episode_id,
-                    "decided_at_ms": fin_ms,
-                    "recorded_at_ms": fin_ms,
-                    "body": {"review_id": review_id, "verdict": "HOLD", **detail},
+        hold_verified = not (position_scope == "POST_ES_POSITION" and not has_qualified)
+        _persist_review_and_event(
+            ev_id,
+            {
+                "event_id": ev_id,
+                "kind": "AI_HOLD",
+                "episode_id": episode.p5_episode_id,
+                "decided_at_ms": fin_ms,
+                "recorded_at_ms": fin_ms,
+                "body": {
+                    "review_id": review_id,
+                    "verdict": "HOLD",
+                    **common_ev_meta,
+                    "hold_verified": hold_verified,
+                    **detail,
                 },
-            )
-        return {"status": "AI_HOLD", "review_id": review_id, "verdict": "HOLD"}
+            },
+            ev_refs=all_qualified_refs,
+            ev_items=qualified_items,
+        )
+        return {
+            "status": "AI_HOLD" if hold_verified else "AI_HOLD_UNVERIFIED_EVIDENCE",
+            "review_id": review_id,
+            "verdict": "HOLD",
+            "hold_verified": hold_verified,
+            "evidence_status": evidence_status,
+        }
 
     if verdict == "UNKNOWN":
         ev_id = f"unknown_{review_id}_{fin_ms}"
-        with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
-            _atomic_write_json(
-                ev_dir / f"{ev_id}.json",
-                {
-                    "event_id": ev_id,
-                    "kind": "AI_HOLD_UNKNOWN",
-                    "episode_id": episode.p5_episode_id,
-                    "decided_at_ms": fin_ms,
-                    "recorded_at_ms": fin_ms,
-                    "body": {"review_id": review_id, "verdict": "UNKNOWN", **detail},
-                },
-            )
-        return {"status": "AI_HOLD_UNKNOWN", "review_id": review_id, "verdict": "UNKNOWN"}
+        _persist_review_and_event(
+            ev_id,
+            {
+                "event_id": ev_id,
+                "kind": "AI_HOLD_UNKNOWN",
+                "episode_id": episode.p5_episode_id,
+                "decided_at_ms": fin_ms,
+                "recorded_at_ms": fin_ms,
+                "body": {"review_id": review_id, "verdict": "UNKNOWN", **common_ev_meta, **detail},
+            },
+            ev_refs=all_qualified_refs,
+            ev_items=qualified_items,
+        )
+        return {
+            "status": "AI_HOLD_UNKNOWN",
+            "review_id": review_id,
+            "verdict": "UNKNOWN",
+            "evidence_status": evidence_status,
+        }
+
+    # Post-LLM applicability & freshness guard before writing AI_REVOKE.
+    post_fail = _run_live_recheck("post_llm_status_changed")
+    if post_fail is not None:
+        return post_fail
 
     # REVOKE: strict dual-proof + qualified post-ES evidence + frozen-C clause binding
     ev_id = f"revoke_{review_id}_{fin_ms}"
@@ -586,46 +836,62 @@ def review_active_episode(
         for item in qualified_items
         if re.search(rf"(?<![A-Za-z0-9_]){re.escape(item['ref_id'])}(?![A-Za-z0-9_])", c_basis_text)
     ]
+    cited_items = [it for it in qualified_items if it["ref_id"] in cited_refs]
+    tw = touch_eval.get("witness_point") if isinstance(touch_eval.get("witness_point"), Mapping) else None
+    tw_ts = tw.get("timestamp_ms") if isinstance(tw, Mapping) else None
+    touch_pre_expiry = isinstance(tw_ts, int) and 0 < tw_ts < int(episode.expiry_ms) and tw_ts <= now_ms
     common_body = {
         "review_id": review_id,
-        "input_sha256": input_sha,
+        **common_ev_meta,
         "affected_conditions": affected_upper or detail["affected_conditions"],
         "public_reply": detail["public_reply"],
         "key_facts": detail["key_facts"],
     }
+    ev_refs_persisted = all_qualified_refs
+    ev_items_persisted = qualified_items
+    ev_sha_persisted: str | None = None
     if (
         position_scope == "POST_ES_POSITION"
         and touch_eval.get("status") == "CONFIRMED_TOUCHED"
+        and touch_pre_expiry
         and bool(qualified_items)
         and c_ids_valid
         and bool(c_basis_text)
         and bool(cited_refs)
+        and isinstance(es_fill_ms, int)
+        and es_fill_ms > 0
     ):
+        auth_obj: dict[str, Any] = {
+            "version": "live_revoke_auth@1",
+            "authorized": True,
+            "dossier_id": episode.dossier_id,
+            "hand_id": hand_dir.name,
+            "p5_episode_id": episode.p5_episode_id,
+            "review_id": review_id,
+            "input_sha256": input_sha,
+            "condition_sha256": cond_sha,
+            "c_ids": affected_upper,
+            "auth_context_ref": f"reviews/{seal.key(review_id)}",
+            "scope": "POST_ES_POSITION",
+            "path": "POST_ES_DISCRETIONARY",
+            "exec_episode_id": episode.episode_id,
+            "es_fill_at_ms": es_fill_ms,
+            "review_cutoff_ms": now_ms,
+            "touch_status": "CONFIRMED_TOUCHED",
+            "touch_witness": touch_eval["witness_point"],
+            "qualified_evidence_refs": cited_refs,
+            "qualified_evidence": cited_items,
+        }
+        ev_sha_persisted = seal.p5_revoke_evidence_digest(auth_obj)
+        auth_obj["evidence_sha256"] = ev_sha_persisted
+        ev_refs_persisted = cited_refs
+        ev_items_persisted = cited_items
         body = {
             **common_body,
             "shadow_action": "REVOKE_DISCRETIONARY",
             "protocol_status": "DISCRETIONARY_REVOKE",
             "discretionary_revoke_attribution": "VERIFIED",
-            "revoke_authorization": {
-                "version": "live_revoke_auth@1",
-                "authorized": True,
-                "dossier_id": episode.dossier_id,
-                "hand_id": hand_dir.name,
-                "p5_episode_id": episode.p5_episode_id,
-                "review_id": review_id,
-                "input_sha256": input_sha,
-                "condition_sha256": cond_sha,
-                "c_ids": affected_upper,
-                "auth_context_ref": f"reviews/{review_id}",
-                "scope": "POST_ES_POSITION",
-                "path": "POST_ES_DISCRETIONARY",
-                "exec_episode_id": episode.episode_id,
-                "es_fill_at_ms": es_fill_ms,
-                "touch_status": "CONFIRMED_TOUCHED",
-                "touch_witness": touch_eval["witness_point"],
-                "qualified_evidence_refs": cited_refs,
-                "qualified_evidence": [it for it in qualified_items if it["ref_id"] in cited_refs],
-            },
+            "revoke_authorization": auth_obj,
         }
         auth_status = "AI_REVOKE_AUTHORIZED"
     elif position_scope == "PRE_ES_ENTRY" and c_ids_valid:
@@ -644,7 +910,7 @@ def review_active_episode(
                 "input_sha256": input_sha,
                 "condition_sha256": cond_sha,
                 "c_ids": affected_upper,
-                "auth_context_ref": f"reviews/{review_id}",
+                "auth_context_ref": f"reviews/{seal.key(review_id)}",
                 "scope": "PRE_ES_ENTRY",
                 "path": "PRE_ES_ENTRY",
                 "exec_episode_id": episode.episode_id,
@@ -653,7 +919,7 @@ def review_active_episode(
         auth_status = "AI_REVOKE_PRE_ES_HALT"
     else:
         if position_scope == "POST_ES_POSITION":
-            if touch_eval.get("status") != "CONFIRMED_TOUCHED":
+            if touch_eval.get("status") != "CONFIRMED_TOUCHED" or not touch_pre_expiry:
                 unver_reason = "short_strike_touch_unconfirmed"
             elif not qualified_items:
                 unver_reason = "missing_qualified_c_clause_evidence"
@@ -673,19 +939,21 @@ def review_active_episode(
         }
         auth_status = "AI_REVOKE_UNVERIFIED"
 
-    with seal.hand_exclusive_lock(hand_dir, timeout_s=5.0):
-        _atomic_write_json(
-            ev_dir / f"{ev_id}.json",
-            {
-                "event_id": ev_id,
-                "kind": "AI_REVOKE",
-                "episode_id": episode.p5_episode_id,
-                "decided_at_ms": fin_ms,
-                "recorded_at_ms": fin_ms,
-                "observed_at_ms": fin_ms,
-                "body": body,
-            },
-        )
+    _persist_review_and_event(
+        ev_id,
+        {
+            "event_id": ev_id,
+            "kind": "AI_REVOKE",
+            "episode_id": episode.p5_episode_id,
+            "decided_at_ms": fin_ms,
+            "recorded_at_ms": fin_ms,
+            "observed_at_ms": fin_ms,
+            "body": body,
+        },
+        ev_refs=ev_refs_persisted,
+        ev_items=ev_items_persisted,
+        ev_sha=ev_sha_persisted,
+    )
     return {"status": auth_status, "review_id": review_id, "verdict": "REVOKE"}
 
 
@@ -699,18 +967,26 @@ def _episode_from_public_status(
     doc = json.loads(status_path.read_bytes().decode("utf-8"))
     if not isinstance(doc, Mapping):
         raise StaleExecStatusError("public_status_not_mapping")
-    gen_ms = doc.get("generated_at_ms")
-    if type(gen_ms) is not int or gen_ms <= 0:
-        raise StaleExecStatusError("missing_or_invalid_generated_at_ms")
-    if doc.get("stale") is True or str(doc.get("health") or "").upper() == "STALE":
+    if str(doc.get("health") or "").upper() == "STALE":
         raise StaleExecStatusError("status_marked_stale")
     ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
-    age_ms = ref_now - gen_ms
-    if age_ms < -5_000:
-        raise StaleExecStatusError(f"future_status_timestamp:age_ms={age_ms}")
-    limit_ms = max(1, int(max_age_ms))
-    if age_ms > limit_ms:
-        raise StaleExecStatusError(f"status_expired:age_ms={age_ms}>max_age_ms={limit_ms}")
+    doc_limit = doc.get("stale_after_ms")
+    caller_limit = max(1, int(max_age_ms))
+    eff_limit = (
+        min(caller_limit, int(doc_limit))
+        if (type(doc_limit) is int and doc_limit > 0)
+        else caller_limit
+    )
+    fresh = contracts.evaluate_exec_status_freshness(
+        doc,
+        now_ms=ref_now,
+        default_stale_after_ms=DEFAULT_MAX_STATUS_AGE_MS,
+        max_age_ms=eff_limit,
+        max_facts_age_ms=eff_limit,
+        require_active_facts=True,
+    )
+    if not fresh["ok"]:
+        raise StaleExecStatusError(str(fresh.get("reason") or "stale_exec_status"))
     active = doc.get("active_episode")
     if not isinstance(active, Mapping):
         return None
@@ -718,7 +994,9 @@ def _episode_from_public_status(
     m1 = active.get("m1_status") if isinstance(active.get("m1_status"), Mapping) else {}
     tp = active.get("tp") if isinstance(active.get("tp"), Mapping) else {}
     raw_interval = m1.get("check_interval_ms")
-    return contracts.EpisodeState(
+    matched_qty = D(str(active.get("matched_qty_btc") or "0"))
+    es_filled = D(str(active.get("es_filled_btc") or "0"))
+    ep_obj = contracts.EpisodeState(
         episode_id=str(active["episode_id"]),
         env=str(active.get("env") or ""),
         subaccount_id=str(doc.get("subaccount_id") or ""),
@@ -745,7 +1023,7 @@ def _episode_from_public_status(
         entry_closed=bool(active.get("entry_closed", False)),
         entry_closed_at_ms=active.get("entry_closed_at_ms"),
         entry_closure_reason=active.get("entry_closure_reason"),
-        matched_qty_btc=D(str(active.get("matched_qty_btc") or "0")),
+        matched_qty_btc=matched_qty,
         matched_net_credit_btc=D(str(active.get("matched_net_credit_btc") or "0")),
         unmatched_prot_qty_btc=D(str(active.get("unmatched_prot_qty_btc") or "0")),
         unmatched_prot_cost_btc=D(str(active.get("unmatched_prot_cost_btc") or "0")),
@@ -765,6 +1043,9 @@ def _episode_from_public_status(
         m1_last_checked_at_ms=m1.get("last_checked_at_ms"),
         m1_triggered_at_ms=m1.get("triggered_at_ms"),
     )
+    if es_filled > contracts.ZERO:
+        object.__setattr__(ep_obj, "es_filled_btc", es_filled)
+    return ep_obj
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -900,12 +1181,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
-    qual_ev = _fetch_incremental_market_context(
+    qual_ev, ev_diag = _fetch_incremental_market_context_detailed(
         args.workbench_url,
         es_fill_at_ms=ep.m1_entry_at_ms or ep.entry_closed_at_ms,
         expiry_ms=ep.expiry_ms,
         token=wb_token,
-        timeout_s=3.0,
+        timeout_s=15.0,
     )
     res = review_active_episode(
         episode=ep,
@@ -914,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
         llm_config=llm_config,
         spot_usd=spot_usd,
         qualified_evidence=qual_ev,
+        evidence_diag=ev_diag,
         recheck_episode=recheck_fn,
     )
     print(json.dumps(res, ensure_ascii=False))

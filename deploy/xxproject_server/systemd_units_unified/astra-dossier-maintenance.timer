@@ -3,7 +3,7 @@ Description=Run xxproject V2.2 Dossier Maintenance sidecar
 
 [Timer]
 OnBootSec=180s
-OnUnitActiveSec=300s
+OnUnitInactiveSec=300s
 AccuracySec=30s
 
 [Install]

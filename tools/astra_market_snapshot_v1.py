@@ -16,6 +16,7 @@ except ImportError:
     import astra_evidence_qual_v1 as evidence_qual
 
 DEFAULT_DEAL_INPUT_PROFILE = "p0_strict@1"
+_SUPPORTED_DEAL_INPUT_PROFILES = frozenset({"p0_strict@1"})
 _UNSET = object()
 _CAPTURE_ERR_CODES = frozenset({
     "delta_population_capture_incomplete",
@@ -169,9 +170,31 @@ def qualify_foreground_deal_pair(
 ) -> dict[str, Any]:
     """Single-pass qualification of put/call cases returning readiness & vetted pair."""
     if input_profile is not _UNSET:
-        eff_profile: str | None = input_profile
-    elif isinstance(plan, Mapping) and isinstance(plan.get("input_profile"), str) and plan["input_profile"].strip():
-        eff_profile = plan["input_profile"].strip()
+        if input_profile is not None:
+            if not isinstance(input_profile, str) or input_profile.strip() not in _SUPPORTED_DEAL_INPUT_PROFILES:
+                return {
+                    "ready": False,
+                    "readiness_status": "UPSTREAM_BLOCKED",
+                    "cases": {},
+                    "absent_sides": dict(absent_sides or {}),
+                    "reason_codes": ["unsupported_input_profile"],
+                    "error": f"unsupported input_profile: {input_profile!r}",
+                }
+            eff_profile: str | None = input_profile.strip()
+        else:
+            eff_profile = None
+    elif isinstance(plan, Mapping) and "input_profile" in plan and plan.get("input_profile") is not None:
+        raw_plan_profile = plan.get("input_profile")
+        if not isinstance(raw_plan_profile, str) or raw_plan_profile.strip() not in _SUPPORTED_DEAL_INPUT_PROFILES:
+            return {
+                "ready": False,
+                "readiness_status": "UPSTREAM_BLOCKED",
+                "cases": {},
+                "absent_sides": dict(absent_sides or {}),
+                "reason_codes": ["unsupported_input_profile"],
+                "error": f"unsupported input_profile: {raw_plan_profile!r}",
+            }
+        eff_profile = raw_plan_profile.strip()
     else:
         eff_profile = DEFAULT_DEAL_INPUT_PROFILE
     put_case = cases_by_side.get("put") if isinstance(cases_by_side, Mapping) else None
@@ -235,6 +258,31 @@ def qualify_foreground_deal_pair(
             "reason_codes": list(qual.get("reason_codes") or ["qualification_failed"]),
             "error": qual.get("error"),
         }
+
+    if eff_profile == "p0_strict@1":
+        for side, case in present.items():
+            l4_raw = evidence_qual._case_layer_raw(case, "L4.expiry_vol")
+            built_ms = (case.get("build") or {}).get("built_at_ms")
+            l4_asof = l4_raw.get("asof_ms") if isinstance(l4_raw, Mapping) else None
+            if (
+                not isinstance(l4_raw, Mapping)
+                or l4_raw.get("quality") in {"missing", "unknown", "stale"}
+                or (
+                    l4_asof is not None
+                    and (
+                        not evidence_qual.is_clock(l4_asof)
+                        or (evidence_qual.is_clock(built_ms) and l4_asof > built_ms)
+                    )
+                )
+            ):
+                return {
+                    "ready": False,
+                    "readiness_status": "UPSTREAM_BLOCKED",
+                    "cases": present,
+                    "absent_sides": eff_absent,
+                    "reason_codes": [f"{side}_l4_rv24_unaligned"],
+                    "error": f"{side} L4.expiry_vol quality or asof_ms invalid",
+                }
 
     status = "MARKET_SINGLE_SIDE_ONLY" if single_side else "SOURCE_READY"
     return {
