@@ -12,7 +12,7 @@ This index separates empirically verified production/research facts from disprov
 | **Non-Lookahead ARD (`t-4h`, `≤40m`)** | Anchor-relative structural dynamics join strictly past-observable Pin snapshots; serves strictly as context / `REVIEW_REQUIRED` hint, not mechanical reject. | Production (`astra_anchor_relative_v1.py`, `astra_player_input_v1.py`). |
 | **Structural Crossing & 4h Flow** | 24h boundary crossings/recoveries + aligned 4h/12h spot active flow remain core structural inputs (`16:00Z` schedule). | Production (`astra_level_behaviour_v1.py`, `astra_player_input_v1.py`). |
 | **Direct Exact FHS Reference** | Vectorized exact $1/S_T$ inverse payoff over causal 14d-purged FHS residuals (`MCLR-v1`) executes in `103.48 µs/cycle` (`57.95 ms` / 560 cycles) with zero discretization error. | Offline research reference (`dgoal_minimal_risk_core@1.1`); **not** injected into live player prompts. |
-| **Full Eligible Observability (`eligible_shadow_record@1.1`)** | Lossless archival of accepted, AI-rejected (`decision.json`), admission-rejected (`hand_admission_reject.json`), and unentered expired hands (`UNENTERED_EXPIRED_OFFICIAL`). | Live dossier & Workbench v3; closes survivorship bias for future prospective OOS evaluation. |
+| **Full Eligible Observability (`eligible_shadow_record@1.1`)** | Lossless archival of accepted, AI-rejected (`decision.json`), admission-rejected (`hand_admission_rejects.json` / per-hand `tracking/admission_reject.json`), and unentered expired hands (`UNENTERED_EXPIRED_OFFICIAL`). | Live dossier & Workbench v3; closes survivorship bias for future prospective OOS evaluation. |
 
 ## 2. Disproven Approaches (Do Not Re-Introduce)
 
