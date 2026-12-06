@@ -1,7 +1,7 @@
 """Isolated P5 position hold reviewer with dual-proof exit authorization.
 
-Required position-lifecycle component (not passive observation). Operates directly on
-`ExecutionStore(read_only=True)`, verified sealed `decision.json`, post-ES index facts,
+Required position-lifecycle component (not passive observation). Operates on read-only
+`public_status.json`, verified sealed `decision.json`, post-ES index facts,
 and `hands/<hand_id>/events/`. Zero dependency on Workbench, ResearchArchive, or M1 locking.
 """
 from __future__ import annotations
@@ -787,7 +787,7 @@ def _review_active_episode_locked(
         "endpoint": endpoint,
         "parameters": {
             "reasoning_effort": str(llm_config.get("reasoning_effort", "high")),
-            "max_tokens": int(llm_config.get("max_tokens", 12_000)),
+            "max_tokens": int(llm_config.get("max_tokens", 32_768)),
         },
         "messages": [
             {"role": "system", "content": HOLD_SYSTEM_PROMPT},
@@ -804,7 +804,7 @@ def _review_active_episode_locked(
         reply = instruction.post_response(
             request_payload,
             str(llm_config.get("api_key") or ""),
-            timeout=float(llm_config.get("hold_timeout_s", llm_config.get("timeout_s", 300.0))),
+            timeout=float(llm_config.get("hold_timeout_s", llm_config.get("timeout_s", transport.DEFAULT_TIMEOUT_S))),
             idle_timeout=float(llm_config.get("idle_timeout_s", transport.DEFAULT_IDLE_TIMEOUT_S)),
             receipt_clock=clock or (lambda: time.time_ns() // 1_000_000),
         )

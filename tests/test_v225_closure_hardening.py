@@ -252,17 +252,44 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
     assert type(nd_exc.value).__name__ == "HandNotDealt"
     assert not (hand_nd / "evidence").exists()
 
-    # C) LLM config defaults (max_tokens=32768 & LLM_RECON_TIMEOUT)
-    for k in ("LLM_MAX_TOKENS", "ASTRA_PLAYER_MAX_TOKENS", "ASTRA_PLAYER_TIMEOUT_SEC", "LLM_TIMEOUT_SEC", "LLM_RECON_TIMEOUT"):
+    # C) LLM config defaults (max_tokens=32768, 600s timeout, heavy-model floor & overrides)
+    for k in (
+        "LLM_MAX_TOKENS",
+        "ASTRA_PLAYER_MAX_TOKENS",
+        "ASTRA_PLAYER_MODEL",
+        "ASTRA_PLAYER_LLM_MODEL",
+        "ASTRA_WORKBENCH_LLM_MODEL",
+        "LLM_MODEL",
+        "ASTRA_PLAYER_TIMEOUT_SEC",
+        "ASTRA_PLAYER_HOLD_TIMEOUT_SEC",
+        "LLM_TIMEOUT_SEC",
+        "LLM_RECON_TIMEOUT",
+    ):
         monkeypatch.delenv(k, raising=False)
     cfg_def = transport.load_llm_config_from_env()
     assert cfg_def["max_tokens"] == 32_768
-    assert cfg_def["timeout_s"] == transport.DEFAULT_TIMEOUT_S == 420.0
+    assert cfg_def["timeout_s"] == transport.DEFAULT_TIMEOUT_S == 600.0
+    assert cfg_def["hold_timeout_s"] == 600.0
     monkeypatch.setenv("LLM_RECON_TIMEOUT", "515")
     assert transport.load_llm_config_from_env()["timeout_s"] == 515.0
+    monkeypatch.setenv("ASTRA_PLAYER_MODEL", "deepseek-v4-pro")
+    monkeypatch.setenv("LLM_TIMEOUT_SEC", "360")
+    cfg_heavy = transport.load_llm_config_from_env()
+    assert cfg_heavy["timeout_s"] == 600.0 and cfg_heavy["hold_timeout_s"] == 600.0
+    monkeypatch.setenv("ASTRA_PLAYER_TIMEOUT_SEC", "480")
+    cfg_exp = transport.load_llm_config_from_env()
+    assert cfg_exp["timeout_s"] == 480.0 and cfg_exp["hold_timeout_s"] == 480.0
+    monkeypatch.setenv("ASTRA_PLAYER_HOLD_TIMEOUT_SEC", "410")
+    assert transport.load_llm_config_from_env()["hold_timeout_s"] == 410.0
+    assert (
+        instruction.hold_request_body(
+            {"model": "deepseek-v4-pro", "messages": [{"content": "s"}, {"content": "u"}]}
+        )["max_output_tokens"]
+        == 32_768
+    )
 
     # D) OUTPUT_TRUNCATED persists retryable attempt.json and retries; 503/529 -> PROVIDER_REJECTED; 404 -> permanent
-    assert deal_runner.DEFAULT_DEAL_RETRY_BUDGET_MS == 900_000
+    assert deal_runner.DEFAULT_DEAL_RETRY_BUDGET_MS == 1_800_000
     plan_doc = json.loads((ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v8_financial_instruction.json").read_text(encoding="utf-8"))
     hand_retry = deal_runner._frozen_evidence_dir_write(
         dos_nd,

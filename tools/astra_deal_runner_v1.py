@@ -2,7 +2,7 @@
 
 Eliminates Workbench, LockedCandidateStore, `tracking/link.json`, and `episodes/`
 pre-freezing from the formal deal path. Uses `astra_llm_transport_v1` (300s idle
-timeout + TCP keepalive + SNTP check), `<300s` total retry budget, `DELIVERY_UNKNOWN`
+timeout + TCP keepalive + SNTP check), `1800s` total retry budget, `DELIVERY_UNKNOWN`
 idempotency fences, and atomic sealing to `decision.json` (`financial-verdict-frozen@1`).
 """
 from __future__ import annotations
@@ -31,7 +31,7 @@ except ImportError:
     import astra_market_snapshot_v1 as market_snap
 
 
-DEFAULT_DEAL_RETRY_BUDGET_MS = 900_000
+DEFAULT_DEAL_RETRY_BUDGET_MS = 1_800_000
 DEFAULT_NTP_MAX_SKEW_MS = 5_000
 MIN_DEAL_DTE_MS = 30 * 60_000
 DAY_MS = 86_400_000

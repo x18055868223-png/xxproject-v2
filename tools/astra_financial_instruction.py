@@ -224,7 +224,7 @@ def hold_request_body(request):
         instructions=request["messages"][0]["content"],
         input=request["messages"][1]["content"],
         reasoning={"effort": (request.get("parameters") or {}).get("reasoning_effort", "high")},
-        max_output_tokens=(request.get("parameters") or {}).get("max_tokens", 12_000),
+        max_output_tokens=(request.get("parameters") or {}).get("max_tokens", 32_768),
         stream=True,
         tools=[dict(
             type="function",

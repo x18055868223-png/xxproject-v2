@@ -21,7 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
-DEFAULT_TIMEOUT_S = 420.0
+DEFAULT_TIMEOUT_S = 600.0
 DEFAULT_IDLE_TIMEOUT_S = 300.0
 TERMINALS = {
     "response.completed": "completed",
@@ -368,15 +368,30 @@ def load_llm_config_from_env() -> dict[str, Any]:
         or os.environ.get("LLM_RECON_EFFORT")
         or "high"
     ).strip()
-    raw_timeout = (
-        os.environ.get("ASTRA_PLAYER_TIMEOUT_SEC")
-        or os.environ.get("LLM_TIMEOUT_SEC")
+    player_timeout = (os.environ.get("ASTRA_PLAYER_TIMEOUT_SEC") or "").strip()
+    generic_timeout = (
+        os.environ.get("LLM_TIMEOUT_SEC")
         or os.environ.get("LLM_RECON_TIMEOUT")
-    )
-    raw_hold_timeout = os.environ.get("ASTRA_PLAYER_HOLD_TIMEOUT_SEC")
+        or ""
+    ).strip()
+    raw_hold_timeout = (os.environ.get("ASTRA_PLAYER_HOLD_TIMEOUT_SEC") or "").strip()
     raw_max_tokens = os.environ.get("ASTRA_PLAYER_MAX_TOKENS") or os.environ.get("LLM_MAX_TOKENS")
-    timeout_s = float(raw_timeout) if raw_timeout else DEFAULT_TIMEOUT_S
-    hold_timeout_s = float(raw_hold_timeout) if raw_hold_timeout else min(timeout_s, DEFAULT_TIMEOUT_S)
+    # Preserve V2.1 heavy-model protection so generic flash timeouts never starve pro/reasoner runs.
+    is_heavy_model = "pro" in model.lower() or "reasoner" in model.lower()
+    if player_timeout:
+        timeout_s = float(player_timeout)
+    elif generic_timeout:
+        timeout_s = max(float(generic_timeout), DEFAULT_TIMEOUT_S) if is_heavy_model else float(generic_timeout)
+    else:
+        timeout_s = DEFAULT_TIMEOUT_S
+    if raw_hold_timeout:
+        hold_timeout_s = float(raw_hold_timeout)
+    elif player_timeout:
+        hold_timeout_s = timeout_s
+    elif is_heavy_model:
+        hold_timeout_s = max(timeout_s, DEFAULT_TIMEOUT_S)
+    else:
+        hold_timeout_s = min(timeout_s, DEFAULT_TIMEOUT_S)
     try:
         max_tokens = max(1024, int(raw_max_tokens)) if raw_max_tokens else 32_768
     except (TypeError, ValueError):
