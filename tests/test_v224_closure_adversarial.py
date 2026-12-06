@@ -645,21 +645,16 @@ def test_tp_m1_rx_lx_naked_short_override_spot_guard_timeout_discard_and_linked_
             assert coord_c._m1_inflight_fetch[ep_c.episode_id]["timed_out"] is True
             slow_release.set()
             coord_c._m1_inflight_fetch[ep_c.episode_id]["done"].wait(timeout=2.0)
-            # Harvest tick after timed-out thread finishes: MUST discard stale result & NOT trigger!
-            venue_c.set_server_time(first_cp + 10_000)
-            coord_c.run_tick(now_ms=first_cp + 10_000)
-            ep_disc = st_c.get_episode(ep_c.episode_id)
-            assert ep_disc is not None and ep_disc.m1_triggered_at_ms is None and ep_disc.exit_latched is False
-            assert ep_disc.m1_last_checked_at_ms is None
+            # Advance past cooldown + >60s stale threshold: timed-out result MUST be discarded & NOT trigger!
+            adp_c.get_index_chart_data = orig_chart  # type: ignore[method-assign]
+            adp_c.chart_points = [(first_cp, D("60500"))]
+            venue_c.set_server_time(first_cp + 66_000)
+            _step_m1_sync(coord_c, ep_c.episode_id, first_cp + 66_000)
+            ep_ok = st_c.get_episode(ep_c.episode_id)
+            assert ep_ok is not None and ep_ok.m1_last_checked_at_ms == first_cp
+            assert ep_ok.m1_triggered_at_ms is None and ep_ok.exit_latched is False
         finally:
             adp_c.get_index_chart_data = orig_chart  # type: ignore[method-assign]
-
-        # Once 15s cooldown passes, a fresh M1 fetch works normally!
-        adp_c.chart_points = [(first_cp, D("60500"))]
-        venue_c.set_server_time(first_cp + 26_000)
-        _step_m1_sync(coord_c, ep_c.episode_id, first_cp + 26_000)
-        ep_ok = st_c.get_episode(ep_c.episode_id)
-        assert ep_ok is not None and ep_ok.m1_last_checked_at_ms == first_cp
     finally:
         st_c.close()
 

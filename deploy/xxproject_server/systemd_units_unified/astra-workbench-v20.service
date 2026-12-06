@@ -1,5 +1,5 @@
 [Unit]
-Description=xxproject v2.6.3 private observation workbench
+Description=xxproject V2.2 private observation workbench
 After=network-online.target astra-signal-producer.service
 Wants=network-online.target astra-signal-producer.service
 
@@ -15,7 +15,6 @@ EnvironmentFile=/etc/signal-audit/workbench-v20.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=MALLOC_ARENA_MAX=2
-Environment=ASTRA_WORKBENCH_FRONTEND_DIR=/opt/xxproject/current/deploy/astra_workbench_v3
 Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
 Environment=ASTRA_AI_SHADOW_EXPERIMENT=1
 Environment=ASTRA_AI_SHADOW_DOSSIER_ROOT=/var/lib/xxproject/workbench/shadow_dossiers

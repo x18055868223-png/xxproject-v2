@@ -629,7 +629,7 @@ def test_execution_health_checks_and_rollback_unit_cleanup(tmp_path: Path, monke
         "mode": "SHADOW_ONLY",
         "cockpit_mode": "READ_ONLY",
         "writes_enabled": False,
-        "health": "HEALTHY",
+        "health": "OK",
         "manual_takeover_required": False,
         "active_episode": {
             "episode_id": "ep_h1",
@@ -1249,12 +1249,12 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
     monkeypatch.setattr(health_v1.os, "name", "posix")
     monkeypatch.setattr(health_v1.subprocess, "run", _fake_health_run)
     # Official research expiry settle timer must be active in LIVE mode as well
-    res_ok = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    res_ok = health_v1._check_systemd_units(None, include_execution=True)
     assert res_ok["ok"] is True
 
     # Fail when astra-player-settle.timer is inactive in LIVE mode
     settle_status[0] = "inactive"
-    res_bad = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    res_bad = health_v1._check_systemd_units(None, include_execution=True)
     assert res_bad["ok"] is False
     assert "timer_inactive:astra-player-settle.timer:inactive" in res_bad["failures"]
 
@@ -1267,7 +1267,7 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
             "active\n" if (cmd[:2] == ["systemctl", "is-active"]) else "12345\n"
         ),
     )
-    res_retired_active = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    res_retired_active = health_v1._check_systemd_units(None, include_execution=True)
     assert res_retired_active["ok"] is False
     assert "retired_timer_still_active:astra-player-deal.timer:active" in res_retired_active["failures"]
     monkeypatch.setattr(health_v1.subprocess, "run", _fake_health_run)

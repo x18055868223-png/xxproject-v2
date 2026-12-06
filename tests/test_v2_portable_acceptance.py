@@ -1017,7 +1017,7 @@ def test_area4_build_and_deploy_enforce_single_plan_and_isolate_tools(tmp_path: 
 
     # build_release hard-fails when ACTIVE_PLAYER_PLAN_FILENAME plan or declaration is missing (no silent v3/v2 fallback)
     repo_copy = tmp_path / "repo_copy"
-    for sub in ("demo/最新交付物", "demo/shared", "tools", "05_GEX监控API_数据增强接口", "deploy/player_dossier", "deploy/xxproject_server",
+    for sub in ("demo/最新交付物", "demo/shared", "tools", "05_GEX监控API_数据增强接口", "deploy/player_dossier", "deploy/cognitive", "deploy/xxproject_server",
                 "deploy/signal_producer", "deploy/astra_map_data", "deploy/kpf_light", "deploy/research_archive",
                 "deploy/eu_nginx", "deploy/astra_workbench_v3", "signal_audit"):
         src_p = ROOT / sub
@@ -1196,6 +1196,8 @@ def test_area4_tarball_preflight_uses_bundle_tools_not_host(tmp_path: Path) -> N
     ).encode("utf-8")
     bundle_files = {
         f"deploy/player_dossier/{plan_name}": plan_bytes,
+        "deploy/player_dossier/initial_prompt.json": (ROOT / "deploy" / "player_dossier" / "initial_prompt.json").read_bytes(),
+        "signal_core/neutral_regulation_demo_fmz.py": b'CONFIG = {"read_only_demo": True}\n',
     }
     for py_path in sorted((ROOT / "tools").glob("*.py")):
         bundle_files[f"tools/{py_path.name}"] = py_path.read_bytes()
@@ -1207,6 +1209,16 @@ def test_area4_tarball_preflight_uses_bundle_tools_not_host(tmp_path: Path) -> N
         "worktree_state": "clean",
         "file_count": len(bundle_files),
         "module_versions": {"player_plan": json.loads(plan_bytes.decode("utf-8-sig"))["plan_id"]},
+        "security_invariants": {
+            "fmz_robot_bundled": False,
+            "fmz_execution_bundled": False,
+            "signal_core_read_only_demo": True,
+            "ai_player_mode": "SHADOW_ONLY",
+            "ai_player_execution_allowed": False,
+            "execution_default_mode": "SHADOW_ONLY",
+            "execution_live_writes_enabled": False,
+            "secrets_or_runtime_data_bundled": False,
+        },
         "files": {
             rel: {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
             for rel, raw in bundle_files.items()

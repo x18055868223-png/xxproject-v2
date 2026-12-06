@@ -54,6 +54,7 @@ if __package__:
         VenueTrade,
         ceil_1e8,
         compute_contract_hash,
+        contract_hash_for_contract,
         compute_margin_and_cash_requirements,
         conservative_split_buy_outlay_btc,
         dataclass_to_jsonable,
@@ -105,6 +106,7 @@ else:
         VenueTrade,
         ceil_1e8,
         compute_contract_hash,
+        contract_hash_for_contract,
         compute_margin_and_cash_requirements,
         conservative_split_buy_outlay_btc,
         dataclass_to_jsonable,
@@ -1402,29 +1404,6 @@ def _opt_int_ms(val: Any) -> int | None:
     return None
 
 
-def _extract_case_contract_and_economics(case: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    """Support both real P5 case_file@0.1 (layers.L1[].values) and simplified top-level test fixtures."""
-    c_contract = case.get("contract") if isinstance(case.get("contract"), Mapping) else None
-    c_econ = case.get("economics") if isinstance(case.get("economics"), Mapping) else None
-    layers = case.get("layers") if isinstance(case.get("layers"), Mapping) else None
-    l1 = layers.get("L1") if isinstance(layers, Mapping) else None
-    if isinstance(l1, list):
-        for item in l1:
-            if not isinstance(item, Mapping):
-                continue
-            ref = str(item.get("ref") or "")
-            vals = item.get("values") if isinstance(item.get("values"), Mapping) else (
-                item.get("data") if isinstance(item.get("data"), Mapping) else item
-            )
-            if not isinstance(vals, Mapping):
-                continue
-            if c_contract is None and (ref == "L1.contract" or "short_instrument" in vals):
-                c_contract = vals
-            if c_econ is None and (ref == "L1.economics" or "net_credit_after_entry_fee_btc" in vals):
-                c_econ = vals
-    return (c_contract or {}), (c_econ or {})
-
-
 def _extract_c_decision_ref_btc(
     *,
     link: Mapping[str, Any],
@@ -1460,7 +1439,10 @@ def _extract_c_decision_ref_btc(
                 for case in cases:
                     if not isinstance(case, Mapping):
                         continue
-                    c_contract, c_econ = _extract_case_contract_and_economics(case)
+                    l1_c = decision_seal.extract_case_entry(case, "L1.contract").get("values")
+                    c_contract = l1_c if isinstance(l1_c, Mapping) else (case.get("contract") if isinstance(case.get("contract"), Mapping) else {})
+                    l1_e = decision_seal.extract_case_entry(case, "L1.economics").get("values")
+                    c_econ = l1_e if isinstance(l1_e, Mapping) else (case.get("economics") if isinstance(case.get("economics"), Mapping) else {})
                     c_side = str(c_contract.get("side") or "").lower()
                     if side and c_side and c_side != side.lower():
                         continue
@@ -1582,7 +1564,8 @@ def _authorize_revoke_event_for_hand_detailed(
             return _fail("missing_exec_episode_id")
 
         require_indep = bool(direct_sealed or "qualified_evidence" in auth or "evidence_sha256" in auth)
-        if side and short_strike_usd is not None and expiry_ms > 0:
+        ran_indep_verify = bool(side and short_strike_usd is not None and expiry_ms > 0)
+        if ran_indep_verify:
             ev_ts = (
                 _opt_int_ms(ev.get("decided_at_ms"))
                 or _opt_int_ms(ev.get("recorded_at_ms"))
@@ -1613,7 +1596,7 @@ def _authorize_revoke_event_for_hand_detailed(
                 tw_px = opt_dec(tw.get("price_usd")) if isinstance(tw, Mapping) else None
             except (DecimalException, TypeError, ValueError):
                 return _fail("invalid_touch_witness_numbers")
-            if (
+            if not ran_indep_verify and (
                 auth.get("touch_status") != "CONFIRMED_TOUCHED"
                 or tw_ts is None
                 or tw_ts <= 0
@@ -2037,13 +2020,19 @@ def _degraded_contract_from_events(
     dossier_id: str,
     hand_id: str,
     p5_episode_id: str,
-    ev_dir: Path | None,
+    ev_dir: Path | Sequence[Path] | None,
     reason: str,
     decision: str = "UNREADABLE",
     decided_at_ms: int = 0,
     link_recorded_at_ms: int = 0,
     link_state: str = "UNREADABLE",
     shadow_terminal_excluded: bool = False,
+    side: str = "",
+    short_strike_usd: Decimal | None = None,
+    expiry_ms: int = 0,
+    frozen_c_ids: set[str] | frozenset[str] = frozenset(),
+    hand_dir: Path | None = None,
+    direct_sealed: bool = False,
 ) -> P5DecisionContract:
     try:
         ev_info = _scan_episode_events(
@@ -2052,6 +2041,12 @@ def _degraded_contract_from_events(
             hand_id=hand_id,
             p5_episode_id=p5_episode_id,
             condition_sha256="",
+            side=side,
+            short_strike_usd=short_strike_usd,
+            expiry_ms=expiry_ms,
+            frozen_c_ids=frozen_c_ids,
+            hand_dir=hand_dir,
+            direct_sealed=direct_sealed,
         )
     except Exception as exc:
         ev_info = {
@@ -2184,6 +2179,8 @@ def _parse_direct_sealed_hand_contract(
             decided_at_ms=_opt_int_ms(dec.get("decided_at_ms")) or 0,
             link_recorded_at_ms=_opt_int_ms(dec.get("decided_at_ms")) or 0,
             link_state="DIRECT_SEALED",
+            hand_dir=hand_dir,
+            direct_sealed=True,
         )
         return deg, {"hold_review_llm_unavailable": deg.hold_review_llm_unavailable, "shadow_exit_snapshot": None}
 
@@ -2690,6 +2687,7 @@ def read_hand_p5_state(
     dossier_id: str,
     hand_id: str,
     p5_episode_id: str,
+    active_episode: EpisodeState | None = None,
 ) -> P5DecisionContract | None:
     """Total reader for one target hand; never raises on PermissionError/EIO/UnicodeDecodeError, fails closed on new exposure."""
     if dossier_root is None or not dossier_id or not hand_id:
@@ -2697,23 +2695,43 @@ def read_hand_p5_state(
     dossier_dir = dossier_root / "dossiers" / dossier_id
     hand_dir = dossier_dir / "hands" / hand_id
     ep_dir = (dossier_dir / "episodes" / p5_episode_id) if p5_episode_id else None
+    ep_hint = ep_dir if (ep_dir is not None and ep_dir.is_dir()) else None
+    deg_side = active_episode.side if active_episode is not None else ""
+    deg_strike = active_episode.short_strike_usd if active_episode is not None else None
+    deg_expiry = active_episode.expiry_ms if active_episode is not None else 0
+    deg_direct = active_episode is not None and (ep_hint is None or not _path_exists_safe(hand_dir / "tracking" / "link.json"))
     try:
         if dossier_dir.is_dir() and hand_dir.is_dir():
-            ep_hint = ep_dir if (ep_dir is not None and ep_dir.is_dir()) else None
-            parsed, _ = _parse_single_hand_contract(
-                dossier_dir,
-                hand_dir,
-                ep_dir_hint=ep_hint,
-            )
+            if deg_direct and _path_exists_safe(hand_dir / "decision.json"):
+                parsed, _ = _parse_direct_sealed_hand_contract(
+                    dossier_dir,
+                    hand_dir,
+                    ep_dir_hint=ep_hint,
+                )
+            else:
+                parsed, _ = _parse_single_hand_contract(
+                    dossier_dir,
+                    hand_dir,
+                    ep_dir_hint=ep_hint,
+                )
             if parsed is not None:
                 return parsed
     except Exception as exc:
+        ev_cands: list[Path] = []
+        if ep_dir is not None:
+            ev_cands.append(ep_dir / "events")
+        ev_cands.append(hand_dir / "events")
         return _degraded_contract_from_events(
             dossier_id=dossier_id,
             hand_id=hand_id,
             p5_episode_id=p5_episode_id,
-            ev_dir=(ep_dir / "events") if ep_dir is not None else None,
+            ev_dir=ev_cands,
             reason=f"hand_state_error:{exc}",
+            side=deg_side,
+            short_strike_usd=deg_strike,
+            expiry_ms=deg_expiry,
+            hand_dir=hand_dir,
+            direct_sealed=deg_direct,
         )
 
     # Check whether ep_dir or hand events/ exists cleanly before treating missing events/ as empty; fail closed!
@@ -2738,6 +2756,11 @@ def read_hand_p5_state(
         p5_episode_id=p5_episode_id,
         ev_dir=ev_dir_cands or None,
         reason=fallback_reason,
+        side=deg_side,
+        short_strike_usd=deg_strike,
+        expiry_ms=deg_expiry,
+        hand_dir=hand_dir,
+        direct_sealed=deg_direct,
     )
 
 
@@ -3073,6 +3096,8 @@ class ExecutionCoordinator:
         self,
         episode_id: str,
         t_now: int,
+        *,
+        range_name: str = "1d",
     ) -> tuple[str, tuple[tuple[int, Decimal], ...] | None]:
         """Launch or harvest an async background index-chart fetch without blocking the main loop."""
         fn = getattr(self.adapter, "get_index_chart_data", None)
@@ -3103,10 +3128,10 @@ class ExecutionCoordinator:
 
         def _worker() -> None:
             try:
-                box["res"] = fn(index_name="btc_usd", range_name="1d", timeout_s=hard_timeout_s)
+                box["res"] = fn(index_name="btc_usd", range_name=range_name, timeout_s=hard_timeout_s)
             except TypeError:
                 try:
-                    box["res"] = fn("btc_usd", "1d")
+                    box["res"] = fn("btc_usd", range_name)
                 except Exception:
                     box["res"] = None
             except Exception:
@@ -3165,7 +3190,8 @@ class ExecutionCoordinator:
                 return ep
             self._m1_last_failed_fetch.pop(ep.episode_id, None)
 
-        fetch_state, raw_points = self._poll_m1_index_points_nonblocking(ep.episode_id, t_now)
+        chart_range = "2d" if (t_now - ep.m1_entry_at_ms) > 22 * 3_600_000 else "1d"
+        fetch_state, raw_points = self._poll_m1_index_points_nonblocking(ep.episode_id, t_now, range_name=chart_range)
         if fetch_state == "pending":
             rec = self._m1_inflight_fetch.get(ep.episode_id)
             if rec is not None and not rec.get("logged_pending"):
@@ -3797,6 +3823,7 @@ class ExecutionCoordinator:
                         dossier_id=ep_cur.dossier_id,
                         hand_id=ep_cur.hand_id,
                         p5_episode_id=ep_cur.p5_episode_id,
+                        active_episode=ep_cur,
                     )
                     if self.dossier_root is not None
                     else None
@@ -3825,13 +3852,13 @@ class ExecutionCoordinator:
                 exit_pending = rev_kind_send == "EXIT" or mechanical_condition_active(ep_cur, p5c_send, send_now_ms)
 
                 if purpose in {"EP", "ES"}:
-                    auth_cur, _pnl_s, b_eff_cur = self.store.get_effective_budget_state()
+                    auth_cur = self.store.get_capital_auth()
                     perm_send = check_new_exposure_permission(
                         purpose=purpose,
                         p5_contract=p5c_send,
                         episode=ep_cur,
                         capital_auth=auth_cur,
-                        effective_budget_btc=b_eff_cur,
+                        effective_budget_btc=None,
                         writes_permitted=self._writes_currently_allowed(from_control=from_control),
                         writes_disabled=not self.writes_permitted_by_mode(),
                         dcod_confirmed=self._dcod_confirmed,
@@ -4316,28 +4343,21 @@ class ExecutionCoordinator:
             self._last_reject_reason = "DCOD_UNCONFIRMED"
             self._record_global_gate_rejects(candidates, "DCOD_UNCONFIRMED", t_now)
             return None, None
-        auth, _pnl_settled, b_eff = self.store.get_effective_budget_state()
+        auth = self.store.get_capital_auth()
+        b_eff = None
         if not auth.entry_armed:
             self._record_global_gate_rejects(candidates, "OPERATOR_PAUSE_ENTRY", t_now)
             return None, None
 
         newest_reject_reason: str | None = None
         evaluated_current_candidate = False
+        last_fetched_facts: ExchangeFacts | None = None
         for p5c in candidates:
             if p5c.decision != "Accept":
                 continue
             if p5c.expiry_ms > 0 and p5c.expiry_ms <= t_now:
                 continue
-            cand_chash = compute_contract_hash(
-                dossier_id=p5c.dossier_id,
-                hand_id=p5c.hand_id,
-                p5_episode_id=p5c.episode_id,
-                decision_sha256=p5c.decision_sha256,
-                condition_sha256=p5c.condition_sha256,
-                short_instrument=p5c.short_instrument,
-                long_instrument=p5c.long_instrument,
-                expiry_ms=p5c.expiry_ms,
-            )
+            cand_chash = contract_hash_for_contract(p5c)
             if self.store.has_consumed_decision(
                 hand_id=p5c.hand_id,
                 p5_episode_id=p5c.episode_id,
@@ -4386,6 +4406,8 @@ class ExecutionCoordinator:
                 use_cache=False,
                 episode_start_ms=t_now,
             )
+            if facts is not None:
+                last_fetched_facts = facts
             if facts is None or facts.api_error is not None:
                 rej_reason = f"VENUE_FACTS_UNAVAILABLE:{(facts.api_error if facts else None) or self._last_error}"
                 self._last_reject_reason = rej_reason
@@ -4401,7 +4423,8 @@ class ExecutionCoordinator:
                 hand_id=p5c.hand_id,
                 p5_episode_id=p5c.episode_id,
             )
-            auth_post, _pnl_post, b_eff_post = self.store.get_effective_budget_state()
+            auth_post = self.store.get_capital_auth()
+            b_eff_post = None
             has_existing_pos = any(p.size != ZERO for p in facts.positions)
             post_perm = check_new_exposure_permission(
                 purpose="ADMIT",
@@ -4511,16 +4534,7 @@ class ExecutionCoordinator:
                     newest_reject_reason = gate_reason
                 continue
 
-            chash = compute_contract_hash(
-                dossier_id=p5c_post.dossier_id,
-                hand_id=p5c_post.hand_id,
-                p5_episode_id=p5c_post.episode_id,
-                decision_sha256=p5c_post.decision_sha256,
-                condition_sha256=p5c_post.condition_sha256,
-                short_instrument=p5c_post.short_instrument,
-                long_instrument=p5c_post.long_instrument,
-                expiry_ms=p5c_post.expiry_ms,
-            )
+            chash = contract_hash_for_contract(p5c_post)
             ep_id = f"ep_{hashlib.sha256(f'{p5c_post.hand_id}:{t_post}'.encode('utf-8')).hexdigest()[:12]}"
             ep = EpisodeState(
                 episode_id=ep_id,
@@ -4544,7 +4558,7 @@ class ExecutionCoordinator:
                 target_qty_btc=qty,
                 min_net_credit_per_btc=self.config.min_net_credit_per_btc,
                 max_zero_rec_ep_outlay_btc=ceil_1e8(qty * self.config.max_zero_rec_ep_unit_btc),
-                effective_budget_at_entry_btc=b_eff_post,
+                effective_budget_at_entry_btc=auth_post.budget_cap_btc if auth_post.budget_cap_btc is not None else ZERO,
                 margin_model_at_entry=facts.margin_model,
                 entry_spot_usd=facts.spot_usd if facts.spot_usd > ZERO else None,
                 decided_at_ms=p5c_post.decided_at_ms,
@@ -4584,7 +4598,7 @@ class ExecutionCoordinator:
             self._last_reject_reason = newest_reject_reason
         elif not evaluated_current_candidate:
             self._last_reject_reason = None
-        return None, None
+        return None, last_fetched_facts
 
     def run_tick(self, *, now_ms: int | None = None, max_followups: int = 3) -> dict[str, Any]:
         if self._pending_control_ops > 0 or self._control_interrupt.is_set():
@@ -4749,15 +4763,14 @@ class ExecutionCoordinator:
                 prefetched_facts = None
                 effective_need_tx = False
             else:
-                effective_need_tx = need_tx or bool(due_post_settle)
-                fetch_start_ms = min([ep.created_at_ms] + [ep_p.created_at_ms for ep_p in due_post_settle])
+                effective_need_tx = need_tx
                 facts = self._fetch_facts_safe(
                     ep.short_instrument,
                     ep.long_instrument,
                     t_now=t_now,
                     need_tx_logs=effective_need_tx,
                     use_cache=False,
-                    episode_start_ms=fetch_start_ms,
+                    episode_start_ms=ep.created_at_ms,
                 )
             if facts is None:
                 break
@@ -4766,9 +4779,21 @@ class ExecutionCoordinator:
 
             if facts.api_error is None:
                 self.store.ingest_facts_events(ep, facts, now_ms=t_now)
-                if effective_need_tx and due_post_settle:
-                    self._record_post_settle_tx_reconciled(due_post_settle, facts, t_now)
-                if need_tx and facts.tx_logs_complete:
+            if pass_idx == 0 and due_post_settle:
+                post_min_start = min(ep_p.created_at_ms for ep_p in due_post_settle)
+                post_facts = self._fetch_facts_safe(
+                    "",
+                    "",
+                    t_now=t_now,
+                    need_tx_logs=True,
+                    allow_account_only=True,
+                    use_cache=False,
+                    episode_start_ms=post_min_start,
+                )
+                if post_facts is not None and post_facts.api_error is None:
+                    self._record_post_settle_tx_reconciled(due_post_settle, post_facts, t_now)
+            if facts.api_error is None:
+                if effective_need_tx and facts.tx_logs_complete:
                     self._tx_log_synced_episodes.add(ep.episode_id)
                 cmds_mid = self.store.get_commands(ep.episode_id)
                 facts = self._probe_missing_commands(ep, cmds_mid, facts, t_now)
@@ -4778,7 +4803,8 @@ class ExecutionCoordinator:
             cmds = self.store.get_commands(ep.episode_id)
             events = self.store.get_venue_events(ep.episode_id)
             foreign_uids, foreign_oids = self.store.get_foreign_attribution_ids(ep.episode_id)
-            auth_cur, _pnl_s, b_eff = self.store.get_effective_budget_state()
+            auth_cur = self.store.get_capital_auth()
+            b_eff = None
             prev_m1_sig = (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms)
             ep = self._run_in_process_m1_check(ep, t_now)
             if (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms) != prev_m1_sig:
@@ -4797,6 +4823,7 @@ class ExecutionCoordinator:
                 dossier_id=ep.dossier_id,
                 hand_id=ep.hand_id,
                 p5_episode_id=ep.p5_episode_id,
+                active_episode=ep,
             )
 
             apply_fixed_step = not is_designated_mainnet_spm_single_episode_scope(
@@ -5100,6 +5127,7 @@ class ExecutionCoordinator:
                     dossier_id=ep.dossier_id,
                     hand_id=ep.hand_id,
                     p5_episode_id=ep.p5_episode_id,
+                    active_episode=ep,
                 )
             p5_status_block = {
                 "facts_readable": p5c_show.facts_readable if p5c_show is not None else None,
@@ -5777,18 +5805,10 @@ class ExecutionCoordinator:
             writes_ok = self._writes_currently_allowed()
             if not writes_ok:
                 return False
-            auth, _pnl_s, b_eff = self.store.get_effective_budget_state()
+            auth = self.store.get_capital_auth()
+            b_eff = None
             for c in c_map.values():
-                cand_chash = compute_contract_hash(
-                    dossier_id=c.dossier_id,
-                    hand_id=c.hand_id,
-                    p5_episode_id=c.episode_id,
-                    decision_sha256=c.decision_sha256,
-                    condition_sha256=c.condition_sha256,
-                    short_instrument=c.short_instrument,
-                    long_instrument=c.long_instrument,
-                    expiry_ms=c.expiry_ms,
-                )
+                cand_chash = contract_hash_for_contract(c)
                 if self.store.has_consumed_decision(
                     hand_id=c.hand_id,
                     p5_episode_id=c.episode_id,
@@ -5804,6 +5824,18 @@ class ExecutionCoordinator:
                     and not self._terminal_reject_revalidated_open(c, prev_rej, now_ms)
                 ):
                     continue
+                if isinstance(prev_rej, Mapping) and prev_rej.get("kind") == "TRANSIENT":
+                    rej_reason = str(prev_rej.get("reason") or "")
+                    if rej_reason in {
+                        "SPOT_NOT_STRICTLY_OUTSIDE_SHORT",
+                        "AVAILABLE_FUNDS_BELOW_INITIAL_MARGIN_REQ",
+                        "BALANCE_BELOW_CANDIDATE_MIN_CASH",
+                        "MARGIN_BUFFER_BELOW_MINIMUM",
+                        "NON_ZERO_EXISTING_OPEN_ORDERS",
+                    }:
+                        upd_ms = _opt_int_ms(prev_rej.get("updated_at_ms"))
+                        if upd_ms is not None and 0 <= (now_ms - upd_ms) < 10_000:
+                            continue
                 perm = check_new_exposure_permission(
                     purpose="ADMIT",
                     p5_contract=c,
@@ -5871,6 +5903,7 @@ class ExecutionCoordinator:
             dossier_id=active.dossier_id,
             hand_id=active.hand_id,
             p5_episode_id=active.p5_episode_id,
+            active_episode=active,
         )
         triggered = False
         if p5c is not None:

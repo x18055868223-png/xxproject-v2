@@ -411,6 +411,9 @@ def _resolve_active_player_plan(
             active_name, active_plan = declared, plans_by_name[declared]
     if active_name is None or active_plan is None:
         for cand in (
+            "plan.daily_r16.v8_financial_instruction.json",
+            "plan.daily_r16.v7_financial_interface.json",
+            "plan.daily_r16.v6_financial_verdict.json",
             "plan.daily_r16.v5_p5_native_types.json",
             "plan.daily_r16.v3_p5.json",
             "plan.daily_r16.v2.json",
@@ -479,6 +482,21 @@ def _check_plan_compatibility_against_prefix(
     return compat
 
 
+def _validate_security_invariants(manifest: Mapping[str, Any]) -> None:
+    inv = manifest.get("security_invariants") or {}
+    if (
+        inv.get("fmz_robot_bundled") is not False
+        or inv.get("fmz_execution_bundled", False) is not False
+        or inv.get("signal_core_read_only_demo") is not True
+        or inv.get("ai_player_mode") != "SHADOW_ONLY"
+        or inv.get("ai_player_execution_allowed") is not False
+        or inv.get("execution_default_mode", "SHADOW_ONLY") != "SHADOW_ONLY"
+        or inv.get("execution_live_writes_enabled", False) is not False
+        or inv.get("secrets_or_runtime_data_bundled", False) is not False
+    ):
+        raise ValueError("SECURITY_INVARIANTS_FAILED")
+
+
 def _verify_release_dir(release_dir: Path) -> dict[str, Any]:
     manifest_path = release_dir / "RELEASE_MANIFEST.json"
     if not manifest_path.is_file():
@@ -486,16 +504,7 @@ def _verify_release_dir(release_dir: Path) -> dict[str, Any]:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != RELEASE_SCHEMA:
         raise ValueError(f"RELEASE_SCHEMA_MISMATCH: {manifest.get('schema')}")
-    inv = manifest.get("security_invariants") or {}
-    if (
-        inv.get("fmz_robot_bundled") is not False
-        or inv.get("signal_core_read_only_demo") is not True
-        or inv.get("ai_player_mode") != "SHADOW_ONLY"
-        or inv.get("ai_player_execution_allowed") is not False
-        or inv.get("execution_default_mode", "SHADOW_ONLY") != "SHADOW_ONLY"
-        or inv.get("execution_live_writes_enabled", False) is not False
-    ):
-        raise ValueError("SECURITY_INVARIANTS_FAILED")
+    _validate_security_invariants(manifest)
 
     files = manifest.get("files") or {}
     if not isinstance(files, dict) or not files:
@@ -539,7 +548,7 @@ def _run_import_smoke(release_dir: Path) -> None:
     ]
     script = "; ".join(f"import {mod}" for mod in modules)
     active_spec = release_dir / "deploy" / "cognitive" / "active.json"
-    is_v22 = (tools_dir / "astra_deal_runner_v1.py").is_file() or (tools_dir / "cognitive").is_dir() or active_spec.is_file()
+    is_v22 = _is_v22_release(release_dir) or (tools_dir / "cognitive").is_dir() or active_spec.is_file()
     cmd_args = [sys.executable, "-c"]
     if is_v22:
         if not active_spec.is_file():
@@ -634,7 +643,10 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
             manifest = json.loads(manifest_member.read().decode("utf-8"))
             if manifest.get("schema") != RELEASE_SCHEMA:
                 raise ValueError("RELEASE_SCHEMA_MISMATCH")
+            _validate_security_invariants(manifest)
             files = manifest.get("files") or {}
+            if not isinstance(files, dict) or "signal_core/neutral_regulation_demo_fmz.py" not in files:
+                raise ValueError("SIGNAL_CORE_READ_ONLY_FAILED")
             plans_map: dict[str, dict[str, Any]] = {}
             seen_plan_ids: dict[str, str] = {}
             dossier_src_text: str | None = None
@@ -648,6 +660,9 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
                     raw = stream.read()
                     if _sha256(raw) != meta.get("sha256"):
                         raise ValueError(f"TAR_SHA_MISMATCH: {rel}")
+                    if rel == "signal_core/neutral_regulation_demo_fmz.py":
+                        if '"read_only_demo": True' not in raw.decode("utf-8", errors="replace"):
+                            raise ValueError("SIGNAL_CORE_READ_ONLY_FAILED")
                     if (rel.startswith("tools/") and rel.endswith((".py", ".json"))
                             or rel == "deploy/player_dossier/initial_prompt.json"):
                         tar_tools_files[rel] = raw
@@ -657,6 +672,8 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
                         tar_unit_texts[rel] = raw.decode("utf-8", errors="replace")
                     elif rel.startswith("deploy/player_dossier/plan.daily_r16.") and rel.endswith(".json"):
                         p_obj = json.loads(raw.decode("utf-8-sig"))
+                        if p_obj.get("mode") != "SHADOW_ONLY" or p_obj.get("execution_allowed") is not False:
+                            raise ValueError(f"PLAYER_PLAN_SHADOW_ONLY_FAILED: {Path(rel).name}")
                         pid = str(p_obj.get("plan_id") or "").strip()
                         if not pid:
                             raise ValueError(f"PLAYER_PLAN_ID_MISSING: {rel}")
@@ -1471,12 +1488,6 @@ def _inspect_sqlite_in_flight_commands(db_path: Path) -> tuple[bool, int]:
         conn.close()
 
 
-def _has_no_in_flight_commands(db_path: Path) -> bool:
-    """True only when SQLite proves 0 commands in UNKNOWN/OPEN states."""
-    clean, tp_open = _inspect_sqlite_in_flight_commands(db_path)
-    return clean and tp_open == 0
-
-
 def _inspect_unsettled_episodes(db_path: Path) -> list[dict[str, Any]]:
     """Return unsettled episodes or non-terminal commands from SQLite without writing; fail-closed on DB errors."""
     import sqlite3
@@ -1544,7 +1555,7 @@ def _check_cross_gen_rollback_safety(
     force_active_rollback: bool = False,
 ) -> dict[str, Any] | None:
     """Block rolling back from V2.2+ to pre-V2.2 when unsettled/unknown DB state exists unless forced."""
-    if _is_v22_release(target_dir):
+    if _is_v22_release(target_dir) and not force_active_rollback:
         return None
     db_path = prefix / "var" / "lib" / "xxproject" / "execution" / "exec_store.sqlite"
     if not db_path.is_file():
@@ -1752,12 +1763,6 @@ def cmd_install(
                         f"across generation boundary ({'V2.2' if host_v22 else 'V2.1'} -> {'V2.2' if target_v22 else 'V2.1'})"
                     )
             _run_import_smoke(stage_dir)
-            stage_plans = {
-                pf.name: json.loads(pf.read_text(encoding="utf-8-sig"))
-                for pf in sorted((stage_dir / "deploy" / "player_dossier").glob("plan.daily_r16.*.json"))
-            }
-            _, stage_active_plan = _resolve_active_player_plan(stage_plans, manifest=manifest, release_dir=stage_dir)
-            _check_plan_compatibility_against_prefix(stage_active_plan, prefix, release_dir=stage_dir)
             release_id = str(manifest["release_id"])
             target_dir = releases_dir / release_id
             if target_dir.exists():
@@ -1894,15 +1899,12 @@ def cmd_rollback(
         pointers = _read_pointers(app_root)
         cur_id = pointers.get("current")
         target_id = to_release or pointers.get("previous")
-        if not target_id:
-            raise RuntimeError("NO_ROLLBACK_TARGET")
-        target_dir = app_root / "releases" / str(target_id)
-        if not target_dir.is_dir():
-            raise RuntimeError(f"ROLLBACK_TARGET_MISSING: {target_dir}")
-
-        cross_gen_guard = _check_cross_gen_rollback_safety(
-            prefix, target_dir, force_active_rollback=force_active_rollback
-        )
+        target_dir = (app_root / "releases" / str(target_id)) if target_id else None
+        cross_gen_guard: dict[str, Any] | None = None
+        if target_dir is not None and target_dir.is_dir():
+            cross_gen_guard = _check_cross_gen_rollback_safety(
+                prefix, target_dir, force_active_rollback=force_active_rollback
+            )
         if not force_active_rollback:
             _check_execution_deploy_safety(
                 prefix,
@@ -1910,9 +1912,25 @@ def cmd_rollback(
                 exec_control_token_file=exec_control_token_file,
                 no_systemd=no_systemd,
             )
+        if not target_id or target_dir is None:
+            raise RuntimeError("NO_ROLLBACK_TARGET")
+        if not target_dir.is_dir():
+            raise RuntimeError(f"ROLLBACK_TARGET_MISSING: {target_dir}")
 
         manifest = _verify_release_dir(target_dir)
         _run_import_smoke(target_dir)
+        target_dossier_dir = target_dir / "deploy" / "player_dossier"
+        target_plans = {
+            pf.name: json.loads(pf.read_text(encoding="utf-8-sig"))
+            for pf in sorted(target_dossier_dir.glob("plan.daily_r16.*.json"))
+        } if target_dossier_dir.is_dir() else {}
+        if target_plans:
+            _, target_active_plan = _resolve_active_player_plan(
+                target_plans, manifest=manifest, release_dir=target_dir
+            )
+            _check_plan_compatibility_against_prefix(
+                target_active_plan, prefix, release_dir=target_dir
+            )
 
         with _fenced_player_check_switch(
             target_dir, prefix, apply_units=apply_units, no_systemd=no_systemd, restart_services=restart_services

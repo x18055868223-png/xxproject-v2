@@ -942,7 +942,22 @@ def qualify_deal_case_pair(
                 }
 
         if input_profile == "p0_strict@1":
-            l4_vals = _case_layer_values(case, "L4.expiry_vol")
+            l4_raw = _case_layer_raw(case, "L4.expiry_vol")
+            l4_asof = l4_raw.get("asof_ms") if isinstance(l4_raw, Mapping) else None
+            if (
+                not isinstance(l4_raw, Mapping)
+                or l4_raw.get("quality") in {"missing", "unknown", "stale"}
+                or (
+                    l4_asof is not None
+                    and (not is_clock(l4_asof) or l4_asof > built_ms)
+                )
+            ):
+                return {
+                    "ok": False,
+                    "reason_codes": [f"{side}_l4_rv24_unaligned"],
+                    "error": f"{side} L4.expiry_vol quality or asof_ms invalid",
+                }
+            l4_vals = l4_raw.get("values") if isinstance(l4_raw.get("values"), Mapping) else None
             rv_sub = l4_vals.get("realized_vol") if isinstance(l4_vals, Mapping) else None
             if qualify_expiry_realized_vol(rv_sub, cutoff_ms=built_ms).get("status") != QUAL_ALIGNED:
                 return {

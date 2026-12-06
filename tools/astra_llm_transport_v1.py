@@ -6,6 +6,7 @@ the 120s hidden idle-timeout cutoff with a 300s stream idle timeout and TCP keep
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import http.client
 import json
@@ -17,6 +18,7 @@ import time
 from typing import Any, Callable, Mapping
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 
 DEFAULT_TIMEOUT_S = 420.0
@@ -57,6 +59,19 @@ def _invalid_number(value: str) -> None:
 
 def decode(data: bytes | str) -> Any:
     return json.loads(data, object_pairs_hook=_unique, parse_constant=_invalid_number)
+
+
+def http_get_json(url: str, *, token: str = "", timeout_s: float = 15.0) -> Any:
+    """GET JSON payload over HTTP(S) with optional Bearer token and transparent gzip decompression."""
+    headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers, method="GET")
+    with urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read()
+        if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip" or raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
 
 
 def responses_endpoint(endpoint: str) -> str:
@@ -353,15 +368,25 @@ def load_llm_config_from_env() -> dict[str, Any]:
         or os.environ.get("LLM_RECON_EFFORT")
         or "high"
     ).strip()
-    raw_timeout = os.environ.get("ASTRA_PLAYER_TIMEOUT_SEC") or os.environ.get("LLM_TIMEOUT_SEC")
+    raw_timeout = (
+        os.environ.get("ASTRA_PLAYER_TIMEOUT_SEC")
+        or os.environ.get("LLM_TIMEOUT_SEC")
+        or os.environ.get("LLM_RECON_TIMEOUT")
+    )
     raw_hold_timeout = os.environ.get("ASTRA_PLAYER_HOLD_TIMEOUT_SEC")
-    timeout_s = float(raw_timeout) if raw_timeout else 360.0
-    hold_timeout_s = float(raw_hold_timeout) if raw_hold_timeout else min(timeout_s, 360.0)
+    raw_max_tokens = os.environ.get("ASTRA_PLAYER_MAX_TOKENS") or os.environ.get("LLM_MAX_TOKENS")
+    timeout_s = float(raw_timeout) if raw_timeout else DEFAULT_TIMEOUT_S
+    hold_timeout_s = float(raw_hold_timeout) if raw_hold_timeout else min(timeout_s, DEFAULT_TIMEOUT_S)
+    try:
+        max_tokens = max(1024, int(raw_max_tokens)) if raw_max_tokens else 32_768
+    except (TypeError, ValueError):
+        max_tokens = 32_768
     return {
         "api_key": api_key,
         "endpoint": endpoint,
         "model": model,
         "reasoning_effort": effort,
+        "max_tokens": max_tokens,
         "timeout_s": timeout_s,
         "hold_timeout_s": hold_timeout_s,
         "idle_timeout_s": DEFAULT_IDLE_TIMEOUT_S,

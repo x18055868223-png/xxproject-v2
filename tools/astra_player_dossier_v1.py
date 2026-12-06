@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import wraps
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,16 +58,10 @@ def utc(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc)
 
 
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def encode(value):
-    return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
-
-
-def identity(prefix, *values):
-    return prefix + '_' + sha(encode(values))[:24]
+sha = _seal.sha
+encode = _seal.encode
+key = _seal.key
+identity = _seal.identity
 
 
 def mechanical_condition_binding(episode, frozen):
@@ -99,41 +92,6 @@ def mechanical_condition_binding(episode, frozen):
     except (ValueError, OSError, KeyError, TypeError):
         pass
     return None
-
-
-def verify_execution_verdict(hand, episode, decision, link, frozen):
-    """Verify new-format verdicts at Coordinator admission using the existing lock proof."""
-    expected_path = hand / 'expected.json'
-    expected = read(expected_path) if expected_path.is_file() else {}
-    typed = (expected.get('plan') or {}).get('verdict_interface') == instruction.INTERFACE
-    if not (typed or decision.get('parser') == VERDICT_SEAL or 'verdict_sha256' in decision or 'verdict_seal' in expected):
-        req_path = hand / 'responses' / key(decision['attempt_id']) / 'request.json' if decision.get('attempt_id') else None
-        if req_path is None or not req_path.is_file() or 'verdict_seal' not in read(req_path):
-            return
-    if __package__:
-        from . import astra_player_tracking_v13 as tracking
-    else:
-        import astra_player_tracking_v13 as tracking
-    proof, request = tracking.request_proof(hand)
-    origin = proof['origin']
-    binding = mechanical_condition_binding(episode, frozen)
-    if (proof['decision'] != decision or origin != link.get('origin') or origin['dossier_episode_id'] != episode.name
-            or not binding or binding['hand_id'] != hand.name
-            or binding['condition_sha256'] != origin['condition_sha256']
-            or frozen['contract'] != tracking.contract_fields(proof['contract'])):
-        raise ValueError('frozen execution handoff identity mismatch')
-    if typed:
-        t0 = hand / 'tracking' / 't0'
-        expected_condition = tracking.condition_at_t0(proof, request['condition'],
-            read(t0 / 'point.json')['candidate']['snapshot'], read(t0 / 'identity.json')['locked_at_ms'])
-        if encode(frozen) != encode(expected_condition):
-            raise ValueError('frozen execution conditions differ from sealed responsibility at T0')
-
-
-def key(value):
-    if not re.fullmatch(r'[a-zA-Z0-9_@-]{1,90}', value):
-        raise ValueError('invalid record key')
-    return value
 
 
 def read(path):
@@ -206,10 +164,19 @@ def verify_frozen_verdict(hand, attempt, raw):
     )
 
 
+def _attempt_sort_key(path):
+    doc = read(path)
+    ordinal = doc.get('ordinal')
+    if isinstance(ordinal, int) and not isinstance(ordinal, bool):
+        return (0, ordinal, path.parent.name)
+    ts = doc.get('decided_at_ms') or doc.get('recorded_at_ms') or 0
+    return (1, ts if isinstance(ts, int) else 0, path.parent.name)
+
+
 def attempts(hand):
     # A killed writer can leave an unpublished stage beneath responses/.
     records = (p for p in (hand / 'responses').glob('*/attempt.json') if not p.parent.name.startswith('.'))
-    return sorted(records, key=lambda p: read(p)['ordinal'])
+    return sorted(records, key=_attempt_sort_key)
 
 
 def publish(folder, files):
@@ -1754,11 +1721,26 @@ class Dossiers:
                 c = player.values(case, 'L1.contract')
                 side = c['side']
                 start = card['read_at_ms']
+                raw_idx = card.get('index_usd')
+                if player.number(raw_idx) is None or raw_idx <= 0:
+                    for path_str, val_key in (
+                        ('L1.economics', 'valuation_spot_usd'),
+                        ('L2.book.short', 'index_price'),
+                        ('L0.cross_section.anchor', 'price_usd'),
+                        ('L0.fmz_fact', 'current_price_usd'),
+                        ('L2.quote', 'index_usd'),
+                    ):
+                        vals = player.values(case, path_str) or {}
+                        cand = vals.get(val_key) if isinstance(vals, Mapping) else None
+                        if player.number(cand) is not None and cand > 0:
+                            raw_idx = float(cand)
+                            break
+                card_index_usd = float(raw_idx) if (player.number(raw_idx) is not None and raw_idx > 0) else None
                 observed = sorted((t, p) for t, p in (path or {}).get('points', [])
                                   if start < t <= expiry and player.number(p) is not None and p > 0)
                 summary = None
                 if observed:
-                    series = [(start, card['index_usd']), *observed] if observed[0][0] - start <= MINUTE else observed
+                    series = [(start, card_index_usd), *observed] if (card_index_usd is not None and observed[0][0] - start <= MINUTE) else observed
                     trace = player.responsibility_trace(series, side, c['short_strike_usd'])
                     full = [t for t, _ in observed] == list(range((start // MINUTE + 1) * MINUTE, expiry + 1, MINUTE))
                     summary = dict(complete=full, samples=len(observed), first_ms=observed[0][0], last_ms=observed[-1][0],
@@ -1781,7 +1763,8 @@ class Dossiers:
                     )
                     if delivery else None
                 )
-                pair[side] = dict(contract=c, initial_margin_usd=abs(card['index_usd'] - c['short_strike_usd']),
+                pair[side] = dict(contract=c,
+                                  initial_margin_usd=abs(card_index_usd - c['short_strike_usd']) if card_index_usd is not None else None,
                                   remaining_ms=expiry - start, path=summary, delivery_payout_btc=payout,
                                   delivery_fee_btc=delivery_fee_btc,
                                   quote=player.entry(case, 'L2.quote'), economics_estimate=player.entry(case, 'L1.economics'),
@@ -1841,6 +1824,30 @@ class Dossiers:
                     if managed_shadow is not None:
                         episodes.append(dict(episode_id=ep_id, hand_id=hand.name, **managed_shadow))
                 management_status = managed_shadow['mode'] if managed_shadow is not None else 'HOLD_TO_EXPIRY'
+            elif (exp.get('verdict_seal') == _seal.VERDICT_SEAL
+                  or (exp.get('plan') or {}).get('verdict_interface') == instruction.INTERFACE):
+                lock_status = 'DIRECT_SEALED'
+                lock_mode = 'DIRECT_SEALED'
+                locked_at_ms = decided_at_ms
+                if isinstance(locked_at_ms, int) and isinstance(decided_at_ms, int):
+                    offset_from_decision_ms = 0
+                if chosen in pair:
+                    econ_vals = (pair[chosen].get('economics_estimate') or {}).get('values') or {}
+                    raw_credit = econ_vals.get('net_credit_after_entry_fee_btc') if isinstance(econ_vals, Mapping) else None
+                    if player.number(raw_credit) is not None:
+                        t0_credit = float(raw_credit)
+                        if pair[chosen]['delivery_payout_btc'] is not None:
+                            deliv_fee = pair[chosen].get('delivery_fee_btc') or 0.0
+                            shadow_net = round(t0_credit - pair[chosen]['delivery_payout_btc'] - deliv_fee, 8)
+                live_path = tracking_dir / 'live_settlement.json'
+                live_doc = read(live_path) if live_path.is_file() else None
+                if (isinstance(live_doc, Mapping)
+                        and live_doc.get('schema') == 'live_execution_archive@1'
+                        and live_doc.get('hand_id') == hand.name
+                        and live_doc.get('dossier_id') == folder.name):
+                    management_status = 'LIVE_EXECUTION_ARCHIVED'
+                else:
+                    management_status = 'HOLD_TO_EXPIRY'
             else:
                 pending_reason = (pending_rec or {}).get('last_failure_reason') or (pending_rec or {}).get('last_reason')
                 terminal_block = final_block or blocked_rec
@@ -1983,9 +1990,23 @@ class Dossiers:
                 self.verify_evidence(hand)
                 lines[-1] += f' · [原始牌面]({prefix}/evidence/input.md) · [身份与来源]({prefix}/evidence/identity.json)'
             if decision:
-                lines[-1] += f" · [正式判断]({prefix}/decision.json) · [原始回复]({prefix}/{decision['response']})"
+                resp_rel = decision.get('response') or (
+                    f"responses/{key(decision['attempt_id'])}/response.raw"
+                    if isinstance(decision.get('attempt_id'), str) and decision['attempt_id'].strip()
+                    else None
+                )
+                lines[-1] += f" · [正式判断]({prefix}/decision.json)"
+                if resp_rel:
+                    lines[-1] += f" · [原始回复]({prefix}/{resp_rel})"
             tracking = hand / 'tracking'
             link = read(tracking / 'link.json') if (tracking / 'link.json').is_file() else None
+            is_direct_sealed = bool(
+                decision
+                and decision['judgment']['action'] == 'Accept'
+                and not link
+                and (exp.get('verdict_seal') == _seal.VERDICT_SEAL
+                     or (exp.get('plan') or {}).get('verdict_interface') == instruction.INTERFACE)
+            )
             if decision and decision['judgment']['action'] == 'Accept':
                 if link:
                     lkey = 'DELAYED_LOCK' if (link.get('delayed_lock') or link.get('lock_mode') == 'DELAYED_LOCK') else 'IMMEDIATE_LOCK'
@@ -1993,14 +2014,17 @@ class Dossiers:
                     lkey = 'LOCK_BLOCKED'
                 elif (tracking / 'pending_lock.json').is_file():
                     lkey = 'PENDING_LOCK'
+                elif is_direct_sealed:
+                    lkey = 'DIRECT_SEALED'
                 else:
                     lkey = 'UNLINKED'
                 lock_counts[lkey] = lock_counts.get(lkey, 0) + 1
-            if link:
+            live_settlement = tracking / 'live_settlement.json'
+            if link or is_direct_sealed:
                 lines[-1] += f" · [AI 推理审计](/#player-hand/{folder.name}/{hand.name})"
+            if link:
                 terminal = tracking / 'terminal.json'
                 traj_arch = tracking / 'trajectory_archive.json'
-                live_settlement = tracking / 'live_settlement.json'
                 traj_export = None
                 if terminal.is_file():
                     traj_export = key(read(terminal)['export_id'])
@@ -2023,26 +2047,28 @@ class Dossiers:
                 else:
                     lines[-1] += f" · [打开锁定追踪](/#lock-{link['t0']['tracker_episode_id']})"
                 lines[-1] += f" · [锁定回执]({prefix}/tracking/link.json)"
-                if live_settlement.is_file():
-                    live_raw = live_settlement.read_bytes()
-                    live_rec = json.loads(live_raw.decode('utf-8'))
-                    base_sha = sha(live_raw)
-                    latest_rev_rel = None
-                    revs = valid_live_settlement_revisions(hand, live_rec, base_sha, dossier_id=folder.name)
-                    if revs:
-                        rdoc = revs[-1]
-                        live_rec = {**live_rec, **rdoc}
-                        latest_rev_rel = f"{prefix}/{rdoc['_relpath']}"
-                        live_archived_revisions[hand.name] = len(revs)
-                    live_archived_hands.append(hand.name)
-                    pnl_line = (
-                        f"  - 实盘终局 {live_rec.get('actual_exit_reason') or live_rec.get('terminal_outcome')}"
-                        f" · 已实现盈亏 {live_rec.get('realized_pnl_btc')} BTC"
-                        f" · [实盘结算归档]({prefix}/tracking/live_settlement.json)"
-                    )
-                    if latest_rev_rel:
-                        pnl_line += f" · [最新修正]({latest_rev_rel})"
-                    lines.append(pnl_line)
+            elif is_direct_sealed and live_settlement.is_file():
+                lines[-1] += f" · [实盘结算归档]({prefix}/tracking/live_settlement.json)"
+            if live_settlement.is_file():
+                live_raw = live_settlement.read_bytes()
+                live_rec = json.loads(live_raw.decode('utf-8'))
+                base_sha = sha(live_raw)
+                latest_rev_rel = None
+                revs = valid_live_settlement_revisions(hand, live_rec, base_sha, dossier_id=folder.name)
+                if revs:
+                    rdoc = revs[-1]
+                    live_rec = {**live_rec, **rdoc}
+                    latest_rev_rel = f"{prefix}/{rdoc['_relpath']}"
+                    live_archived_revisions[hand.name] = len(revs)
+                live_archived_hands.append(hand.name)
+                pnl_line = (
+                    f"  - 实盘终局 {live_rec.get('actual_exit_reason') or live_rec.get('terminal_outcome')}"
+                    f" · 已实现盈亏 {live_rec.get('realized_pnl_btc')} BTC"
+                    f" · [实盘结算归档]({prefix}/tracking/live_settlement.json)"
+                )
+                if latest_rev_rel:
+                    pnl_line += f" · [最新修正]({latest_rev_rel})"
+                lines.append(pnl_line)
             if (tracking / 'request.json').is_file():
                 lines.append(f"  - [影子锁定申请]({prefix}/tracking/request.json)")
             if (tracking / 'pending_lock.json').is_file():
@@ -2062,6 +2088,14 @@ class Dossiers:
             front.append(f'- [{episode.name} 冻结条件]({base}/condition.json)')
             for event in sorted((episode / 'events').glob('*.json'), key=lambda p: read(p)['recorded_at_ms']):
                 front.append(f"  - [{read(event)['kind']}]({event.relative_to(folder).as_posix()})")
+        for hand in hands:
+            hand_events_dir = hand / 'events'
+            if hand_events_dir.is_dir():
+                hand_evs = sorted(hand_events_dir.glob('*.json'), key=lambda p: read(p).get('recorded_at_ms') or 0)
+                if hand_evs:
+                    front.append(f'- {hand.name} 直接封存事件')
+                    for event in hand_evs:
+                        front.append(f"  - [{read(event)['kind']}]({event.relative_to(folder).as_posix()})")
         front.extend(['', '## 到期结果', ''])
         for outcome in outcomes:
             rec = read(outcome)

@@ -155,6 +155,36 @@ def extract_proven_absent_sides_from_view(
     return proven
 
 
+def qualify_archive_single_side(
+    case: Mapping[str, Any],
+    *,
+    side: str,
+    target_expiry_ms: int,
+    slot_ms: int,
+    now_ms: int,
+    plan: Mapping[str, Any] | None = None,
+) -> bool:
+    """Strict single-side qualification helper for archive case scanning without synthetic absent proofs."""
+    eff_profile = DEFAULT_DEAL_INPUT_PROFILE
+    if isinstance(plan, Mapping) and plan.get("input_profile") is not None:
+        raw_p = plan.get("input_profile")
+        if not isinstance(raw_p, str) or raw_p.strip() not in _SUPPORTED_DEAL_INPUT_PROFILES:
+            return False
+        eff_profile = raw_p.strip()
+    qual = evidence_qual.qualify_deal_case_pair(
+        case if side == "put" else None,
+        case if side == "call" else None,
+        target_expiry_ms=target_expiry_ms,
+        slot_ms=slot_ms,
+        now_ms=now_ms,
+        require_in_slot=True,
+        require_live_fresh=True,
+        input_profile=eff_profile,
+        allow_single_side=True,
+    )
+    return bool(qual.get("ok"))
+
+
 def qualify_foreground_deal_pair(
     cases_by_side: Mapping[str, Mapping[str, Any] | None],
     *,
@@ -258,31 +288,6 @@ def qualify_foreground_deal_pair(
             "reason_codes": list(qual.get("reason_codes") or ["qualification_failed"]),
             "error": qual.get("error"),
         }
-
-    if eff_profile == "p0_strict@1":
-        for side, case in present.items():
-            l4_raw = evidence_qual._case_layer_raw(case, "L4.expiry_vol")
-            built_ms = (case.get("build") or {}).get("built_at_ms")
-            l4_asof = l4_raw.get("asof_ms") if isinstance(l4_raw, Mapping) else None
-            if (
-                not isinstance(l4_raw, Mapping)
-                or l4_raw.get("quality") in {"missing", "unknown", "stale"}
-                or (
-                    l4_asof is not None
-                    and (
-                        not evidence_qual.is_clock(l4_asof)
-                        or (evidence_qual.is_clock(built_ms) and l4_asof > built_ms)
-                    )
-                )
-            ):
-                return {
-                    "ready": False,
-                    "readiness_status": "UPSTREAM_BLOCKED",
-                    "cases": present,
-                    "absent_sides": eff_absent,
-                    "reason_codes": [f"{side}_l4_rv24_unaligned"],
-                    "error": f"{side} L4.expiry_vol quality or asof_ms invalid",
-                }
 
     status = "MARKET_SINGLE_SIDE_ONLY" if single_side else "SOURCE_READY"
     return {

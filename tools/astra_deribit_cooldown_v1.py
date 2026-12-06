@@ -172,6 +172,10 @@ def remaining_ms(
     return int(active["remaining_ms"]) if active is not None else 0
 
 
+def _pacer_lock_path(target: Path) -> Path:
+    return target.with_name(f".{target.name}.pacer")
+
+
 def record_cooldown(
     path: str | Path | None = None,
     *,
@@ -245,8 +249,44 @@ def record_cooldown(
         "lanes": lanes,
     }
     tmp_path: Path | None = None
+    lock_fd: int | None = None
+    pacer_path = _pacer_lock_path(target)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
+        if _fcntl is not None:
+            lock_fd = os.open(str(pacer_path), os.O_CREAT | os.O_RDWR, 0o664)
+            try:
+                os.chmod(pacer_path, 0o664)
+            except OSError:
+                pass
+            _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+            # Re-read under lock so concurrent lane writers never clobber one another.
+            if target.is_file():
+                try:
+                    loaded = json.loads(target.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("lanes"), dict):
+                        for ln in ("foreground", "background"):
+                            if ln == eff_lane:
+                                continue
+                            entry = loaded["lanes"].get(ln)
+                            if isinstance(entry, dict):
+                                u = entry.get("cooldown_until_ms")
+                                if isinstance(u, int) and not isinstance(u, bool) and now < u <= now + MAX_COOLDOWN_MS:
+                                    prev = lanes.get(ln)
+                                    if prev is None or u > int(prev.get("cooldown_until_ms") or 0):
+                                        lanes[ln] = dict(entry)
+                        cur_self = loaded["lanes"].get(eff_lane)
+                        if isinstance(cur_self, dict):
+                            u_self = cur_self.get("cooldown_until_ms")
+                            if isinstance(u_self, int) and not isinstance(u_self, bool) and u_self > effective_until and u_self <= now + MAX_COOLDOWN_MS:
+                                effective_until = u_self
+                                lanes[eff_lane]["cooldown_until_ms"] = effective_until
+                                fg_u = int(lanes["foreground"]["cooldown_until_ms"]) if "foreground" in lanes else 0
+                                bg_u = int(lanes["background"]["cooldown_until_ms"]) if "background" in lanes else 0
+                                payload["lanes"] = lanes
+                                payload["cooldown_until_ms"] = fg_u if fg_u > now else max(fg_u, bg_u, effective_until)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
         tmp_path = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.time_ns()}")
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
         with tmp_path.open("w", encoding="utf-8") as handle:
@@ -266,6 +306,17 @@ def record_cooldown(
             except OSError:
                 pass
         return None
+    finally:
+        if lock_fd is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
     return {**payload, "remaining_ms": effective_until - now}
 
 
@@ -303,13 +354,13 @@ def reserve_slot(
     Returns seconds waited (0.0 when disabled or uncontended). Fails open on OSError
     so isolated tests and restricted sandboxes are never blocked.
     """
-    is_fg = str(priority or "background").lower() in {"foreground", "high", "formal", "quote"}
+    is_fg = _normalize_lane(priority) == "foreground"
     interval_ms = int(round(max(0.0, float(min_interval_s)) * 1000.0))
     yield_ms = max(0, int(yield_bg_ms))
     target = resolve_path(path)
     if target is None or (not is_fg and interval_ms <= 0):
         return 0.0
-    slot_path = target.with_name(f".{target.name}.pacer")
+    slot_path = _pacer_lock_path(target)
     cap_ms = int(round(max(1.0, float(max_wait_s)) * 1000.0))
     wait_ms = 0
 

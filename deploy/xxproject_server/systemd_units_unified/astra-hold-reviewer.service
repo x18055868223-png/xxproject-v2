@@ -13,6 +13,6 @@ Environment=PYTHONUNBUFFERED=1
 Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
 EnvironmentFile=-/etc/signal-audit/llm.env
 EnvironmentFile=-/etc/signal-audit/workbench-v20.env
-ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_hold_reviewer_v1.py --exec-status /var/lib/xxproject/execution/public_status.json --dossier-root /var/lib/xxproject/workbench/shadow_dossiers
+ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_hold_reviewer_v1.py --exec-status /var/lib/xxproject/execution/public_status.json --dossier-root /var/lib/xxproject/workbench/shadow_dossiers --cooldown-ms 1800000
 TimeoutStartSec=900
 Nice=10

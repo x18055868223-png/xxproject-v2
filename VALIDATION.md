@@ -1,5 +1,12 @@
 # VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
 
+## V2.2.5 Release Closure, Consolidation & Architecture Verification
+
+Stage 1 local V2.2.5 closure passes **291 passed, 1 skipped, 0 failed** across all suites (only the Linux POSIX ACL test skips on Windows):
+- **19 Stage-1 & Hardening Suites (`228 passed, 1 skipped, 0 failed in 361.38s`)**: all 18 V2.2.4 Stage-1 suites plus `tests/test_v225_closure_hardening.py` (5 end-to-end invariant suites covering Deal Runner/Transport/Cognitive/Cooldown, Coordinator/Policy/Store SSOT + `TP_ACTIVE` backoff + degraded P5 `AI_REVOKE` + IDLE cooldown, Hold Reviewer post-LLM guard + append-only 30m cadence + `PRE_ES_ENTRY` + distinct stale dedupe + >22h `2d`, Maintenance SSOT + V2.2 `Dossiers.settle()`/`summary()`/`audit_record()`, and Release Deployer/Health invariants).
+- **Promoted Acceptance Suites**: `test_phase4_batch_a_runtime_debt.py`, `test_astra_player_dossier_v1.py`, `test_v21_deploy_inventory.py`, `test_astra_workbench_v3_exec_readonly.py`, and `test_phase3_lifecycle_capacity_and_audit.py` (`52 passed in 48.20s`), plus `tests/test_v2_portable_acceptance.py -k "area1 or area3 or area4"` (`11 passed, 6 deselected in 4.54s`).
+- **AST Closure Metrics**: `EXEC_CLOSURE` = **7 modules, 13,637 LOC**; `DEAL_AND_HOLD_CLOSURE` = **13 modules, 10,550 LOC**; combined unique main-chain closure union = **15 modules, 18,704 LOC**, zero forbidden imports, zero `input_profile` branching, acyclic DAGs.
+
 ## V2.2.4 Release Closure & Architecture Verification
 
 Stage 1 local V2.2.4 closure passes **all 18 active simulated/loopback regression suites (`223 passed, 1 skipped, 0 failed in 372.99s`; only the Windows POSIX ACL test skips)**, with zero forbidden imports across verified AST closures (`EXEC_CLOSURE`: **7 modules, 13,695 LOC**; `DEAL_AND_HOLD_CLOSURE`: **13 modules, 10,128 LOC**) and zero `input_profile` substrings across formal V2.2 execution/deal/hold/seal/transport modules. Stage 2 live `xx-eu` cutover and live Linux `systemctl` verification run after Stage 1 handoff (zero live `xx-eu` writes performed in Stage 1):

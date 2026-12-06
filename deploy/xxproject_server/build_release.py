@@ -393,9 +393,6 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
         )
 
     if "deploy/xxproject_server/systemd_units_unified/astra-deal-runner.service" in content:
-        for unit in V21_RETIRED_UNITS:
-            if f"deploy/xxproject_server/systemd_units_unified/{unit}" in content:
-                raise ValueError(f"RETIRED_V21_UNIT_PACKAGED_IN_V22: {unit}")
         for unit in V22_REQUIRED_UNITS:
             if f"deploy/xxproject_server/systemd_units_unified/{unit}" not in content:
                 raise ValueError(f"V22_SYSTEMD_UNIT_MISSING: {unit}")

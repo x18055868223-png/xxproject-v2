@@ -60,11 +60,6 @@ def dec_str(value: Decimal | None) -> str | None:
     return s or "0"
 
 
-def floor_sat(value: Decimal) -> Decimal:
-    """Floor toward -infinity at 1e-8 BTC precision."""
-    return (value / SAT).to_integral_value(rounding=ROUND_DOWN if value >= ZERO else ROUND_UP) * SAT
-
-
 def ceil_1e8(value: Decimal) -> Decimal:
     """Ceiling at 1e-8 BTC precision (non-negative magnitudes)."""
     if value < ZERO:
@@ -84,13 +79,6 @@ def quant_qty(value: Decimal, min_trade_amount: Decimal = Decimal("0.1")) -> Dec
         return ZERO
     steps = (value / min_trade_amount).to_integral_value(rounding=ROUND_DOWN)
     return (steps * min_trade_amount).normalize()
-
-
-def is_qty_multiple(qty: Decimal, min_trade_amount: Decimal) -> bool:
-    if qty <= ZERO or min_trade_amount <= ZERO:
-        return False
-    rem = qty % min_trade_amount
-    return rem == ZERO
 
 
 @dataclass(frozen=True)
@@ -1238,6 +1226,23 @@ def compute_contract_hash(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def contract_hash_for_contract(p5c: Any) -> str:
+    """Compute canonical contract hash for either P5DecisionContract or EpisodeState."""
+    p5_ep_id = getattr(p5c, "p5_episode_id", None)
+    if not p5_ep_id:
+        p5_ep_id = getattr(p5c, "episode_id", "")
+    return compute_contract_hash(
+        dossier_id=str(p5c.dossier_id),
+        hand_id=str(p5c.hand_id),
+        p5_episode_id=str(p5_ep_id or ""),
+        decision_sha256=str(p5c.decision_sha256),
+        condition_sha256=str(p5c.condition_sha256),
+        short_instrument=str(p5c.short_instrument),
+        long_instrument=str(p5c.long_instrument),
+        expiry_ms=int(p5c.expiry_ms),
+    )
+
+
 def dataclass_to_jsonable(obj: Any) -> Any:
     if isinstance(obj, Decimal):
         return dec_str(obj)
@@ -1420,6 +1425,217 @@ def classify_tx_log_attribution(
     if inst in ep_insts and ((oid and oid in ep_order_ids) or (tid and tid in ep_trade_ids)):
         return True, "other"
     return False, None
+
+
+def collect_episode_venue_ledgers(
+    episode: "EpisodeState",
+    commands: Sequence["ExecCommand"],
+    venue_events: Sequence[Mapping[str, Any]],
+    *,
+    facts: "ExchangeFacts | None" = None,
+    foreign_event_uids: Collection[str] = (),
+    foreign_order_ids: Collection[str] = (),
+    assume_open_at_expiry: bool = False,
+) -> dict[str, Any]:
+    """Single canonical attribution + deduplication collector for episode trades, TX_LOG rows & Stage-1/2 settlement."""
+    cmd_by_lbl = {c.label: c for c in commands}
+    cmd_by_oid = {c.venue_order_id: c for c in commands if c.venue_order_id}
+    ep_order_ids = set(cmd_by_oid.keys())
+    user_trades: dict[str, dict[str, Any]] = {}
+    tx_trade: dict[str, dict[str, Any]] = {}
+    stage1_rows: list[dict[str, Any]] = []
+    stage2_rows: list[dict[str, Any]] = []
+    other_tx_rows: list[dict[str, Any]] = []
+
+    for ev in venue_events:
+        etype = ev.get("event_type")
+        raw = ev.get("raw") or {}
+        if etype == "USER_TRADE":
+            user_trades[str(raw["trade_id"])] = dict(raw)
+            if raw.get("order_id"):
+                ep_order_ids.add(str(raw["order_id"]))
+        elif etype == "TX_LOG":
+            tx_type = str(raw.get("type") or "").lower()
+            inst = str(raw.get("instrument_name") or "")
+            if tx_type == "trade":
+                if raw.get("trade_id"):
+                    tx_trade[str(raw["trade_id"])] = dict(raw)
+                    if raw.get("order_id"):
+                        ep_order_ids.add(str(raw["order_id"]))
+            elif tx_type in {"expiry", "exercise", "assignment"}:
+                stage1_rows.append(dict(raw))
+            elif tx_type == "delivery" and (
+                matches_episode_future(inst, episode.short_instrument)
+                or inst in {episode.short_instrument, episode.long_instrument}
+            ):
+                stage2_rows.append(dict(raw))
+            else:
+                other_tx_rows.append(dict(raw))
+
+    if facts is not None:
+        for tr in facts.recent_trades:
+            accepted, _ = classify_trade_attribution(
+                tr,
+                episode=episode,
+                cmd_by_label=cmd_by_lbl,
+                cmd_by_order_id=cmd_by_oid,
+                facts_subaccount_id=facts.subaccount_id,
+                foreign_event_uids=foreign_event_uids,
+                foreign_order_ids=foreign_order_ids,
+            )
+            if not accepted:
+                continue
+            if tr.order_id:
+                ep_order_ids.add(tr.order_id)
+            user_trades.setdefault(
+                tr.trade_id,
+                {
+                    "trade_id": tr.trade_id,
+                    "order_id": tr.order_id,
+                    "label": tr.label,
+                    "instrument_name": tr.instrument_name,
+                    "direction": tr.direction,
+                    "amount": str(tr.amount),
+                    "price": str(tr.price),
+                    "fee": str(tr.fee),
+                    "timestamp_ms": tr.timestamp_ms,
+                },
+            )
+
+    pre_ep_qty = ZERO
+    pre_es_qty = ZERO
+    pre_close_short = ZERO
+    pre_lx_qty = ZERO
+    latest_ep_trade_ms: int | None = None
+    earliest_es_trade_ms: int | None = None
+    trades_by_lbl: dict[str, list[dict[str, Any]]] = {}
+    trades_by_oid: dict[str, list[dict[str, Any]]] = {}
+    ep_net_signed: dict[str, Decimal] = {}
+
+    for tid in sorted(user_trades):
+        tr = user_trades[tid]
+        purpose = trade_purpose_for_episode(tr, episode=episode, cmd_by_label=cmd_by_lbl, cmd_by_order_id=cmd_by_oid)
+        q = D(tr["amount"])
+        ts_tr = int(tr.get("timestamp_ms") or 0)
+        if purpose == "EP":
+            pre_ep_qty += q
+            if ts_tr > 0:
+                latest_ep_trade_ms = max(latest_ep_trade_ms or 0, ts_tr)
+        elif purpose == "ES":
+            pre_es_qty += q
+            if q > ZERO and ts_tr > 0:
+                earliest_es_trade_ms = ts_tr if earliest_es_trade_ms is None else min(earliest_es_trade_ms, ts_tr)
+        elif purpose in {"TP", "RX"}:
+            pre_close_short += q
+        elif purpose == "LX":
+            pre_lx_qty += q
+        lbl = str(tr.get("label") or "")
+        oid = str(tr.get("order_id") or "")
+        inst = str(tr.get("instrument_name") or "")
+        direction = str(tr.get("direction") or "").lower()
+        if lbl:
+            trades_by_lbl.setdefault(lbl, []).append(tr)
+        if oid:
+            trades_by_oid.setdefault(oid, []).append(tr)
+        signed = q if direction == "buy" else -q
+        ep_net_signed[inst] = ep_net_signed.get(inst, ZERO) + signed
+
+    has_open_at_expiry = (
+        assume_open_at_expiry
+        or (pre_ep_qty > pre_lx_qty)
+        or (pre_es_qty > pre_close_short)
+        or bool(stage1_rows)
+    )
+    if facts is not None:
+        ep_trade_ids = set(user_trades.keys())
+        for tx in facts.tx_logs:
+            accepted, tx_role = classify_tx_log_attribution(
+                tx,
+                episode=episode,
+                ep_trade_ids=ep_trade_ids,
+                ep_order_ids=ep_order_ids,
+                facts_subaccount_id=facts.subaccount_id,
+                has_open_option_at_expiry=has_open_at_expiry,
+                foreign_event_uids=foreign_event_uids,
+                foreign_order_ids=foreign_order_ids,
+            )
+            if not accepted:
+                continue
+            tx_type = tx.type.lower()
+            inst = tx.instrument_name
+            if tx_role == "trade" and tx.trade_id:
+                tx_trade.setdefault(
+                    tx.trade_id,
+                    {
+                        "id": tx.id,
+                        "trade_id": tx.trade_id,
+                        "order_id": tx.order_id,
+                        "instrument_name": inst,
+                        "amount": str(tx.amount),
+                        "price": str(tx.price) if tx.price is not None else "0",
+                        "commission": str(tx.commission),
+                        "cashflow": str(tx.cashflow),
+                        "change": str(tx.change),
+                    },
+                )
+            elif tx_role == "stage1":
+                has_open_at_expiry = True
+                if not any(int(r.get("id", -1)) == tx.id for r in stage1_rows):
+                    stage1_rows.append(
+                        {
+                            "id": tx.id,
+                            "type": tx_type,
+                            "instrument_name": inst,
+                            "amount": str(tx.amount),
+                            "timestamp_ms": tx.timestamp_ms,
+                        }
+                    )
+            elif tx_role == "stage2":
+                if not any(int(r.get("id", -1)) == tx.id for r in stage2_rows):
+                    stage2_rows.append(
+                        {
+                            "id": tx.id,
+                            "type": tx_type,
+                            "instrument_name": inst,
+                            "amount": str(tx.amount),
+                            "timestamp_ms": tx.timestamp_ms,
+                        }
+                    )
+            elif tx_role == "other":
+                if not any(int(r.get("id", -1)) == tx.id for r in other_tx_rows):
+                    other_tx_rows.append(
+                        {
+                            "id": tx.id,
+                            "type": tx_type,
+                            "instrument_name": inst,
+                            "amount": str(tx.amount),
+                            "commission": str(tx.commission),
+                            "change": str(tx.change),
+                            "timestamp_ms": tx.timestamp_ms,
+                        }
+                    )
+
+    stage1_abs_by_inst: dict[str, Decimal] = {}
+    for st1 in stage1_rows:
+        inst = str(st1.get("instrument_name") or "")
+        amt = abs(D(st1.get("amount") or 0))
+        stage1_abs_by_inst[inst] = stage1_abs_by_inst.get(inst, ZERO) + amt
+
+    return {
+        "cmd_by_lbl": cmd_by_lbl,
+        "cmd_by_oid": cmd_by_oid,
+        "user_trades": user_trades,
+        "tx_trade": tx_trade,
+        "stage1_rows": stage1_rows,
+        "stage2_rows": stage2_rows,
+        "other_tx_rows": other_tx_rows,
+        "trades_by_lbl": trades_by_lbl,
+        "trades_by_oid": trades_by_oid,
+        "ep_net_signed": ep_net_signed,
+        "stage1_abs_by_inst": stage1_abs_by_inst,
+        "latest_ep_trade_ms": latest_ep_trade_ms,
+        "earliest_es_trade_ms": earliest_es_trade_ms,
+    }
 
 
 def compute_episode_expiry_settlement(

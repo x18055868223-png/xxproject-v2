@@ -38,6 +38,7 @@ if __package__:
         ceil_1e8,
         classify_trade_attribution,
         classify_tx_log_attribution,
+        collect_episode_venue_ledgers,
         compute_effective_budget_btc,
         compute_episode_expiry_settlement,
         dataclass_to_jsonable,
@@ -67,6 +68,7 @@ else:
         ceil_1e8,
         classify_trade_attribution,
         classify_tx_log_attribution,
+        collect_episode_venue_ledgers,
         compute_effective_budget_btc,
         compute_episode_expiry_settlement,
         dataclass_to_jsonable,
@@ -867,39 +869,6 @@ class ExecutionStore:
             self.conn.execute("ROLLBACK;")
             raise
 
-    def reset_writes_disabled_admin_only(self, *, now_ms: int = 0, operator: str = "admin_cli") -> None:
-        pnl_settled = self.get_settled_pnl_btc()
-        self._begin_write()
-        try:
-            before = _parse_capital_auth(self.get_meta("capital_auth"))
-            after = CapitalAuthorization(
-                entry_armed=False,
-                budget_cap_btc=before.budget_cap_btc,
-                max_qty_btc=before.max_qty_btc,
-                grant_baseline_pnl_btc=before.grant_baseline_pnl_btc,
-                auth_epoch=before.auth_epoch + 1,
-                updated_at_ms=int(now_ms),
-                operator=operator,
-                note="admin_reset_writes_disabled_unarmed",
-            )
-            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('writes_disabled', '0')")
-            self.conn.execute("DELETE FROM meta WHERE key IN ('writes_disabled_reason', 'writes_disabled_at_ms')")
-            self._append_auth_audit_in_tx(
-                action="ADMIN_RESET_WRITES_DISABLED",
-                operator=operator,
-                reason="admin_reset",
-                before=before,
-                after=after,
-                pnl_settled_btc=pnl_settled,
-                now_ms=now_ms,
-                episode_id=None,
-            )
-            self.conn.execute("COMMIT;")
-            self._after_store_commit()
-        except Exception:
-            self.conn.execute("ROLLBACK;")
-            raise
-
     def latch_exit_all(
         self,
         *,
@@ -954,31 +923,6 @@ class ExecutionStore:
             self.conn.execute("COMMIT;")
             self._after_store_commit(touched_episode_id=active_ep_id)
             return active_ep_id
-        except Exception:
-            self.conn.execute("ROLLBACK;")
-            raise
-
-    def latch_entry_halt(
-        self,
-        episode_id: str,
-        *,
-        reason: str = "ENTRY_HALTED",
-        now_ms: int,
-    ) -> None:
-        self._begin_write()
-        try:
-            self.conn.execute(
-                """
-                UPDATE episodes
-                SET entry_halted = 1,
-                    entry_halt_reason = COALESCE(entry_halt_reason, ?),
-                    updated_at_ms = ?
-                WHERE episode_id = ?
-                """,
-                (reason, int(now_ms), episode_id),
-            )
-            self.conn.execute("COMMIT;")
-            self._after_store_commit(touched_episode_id=episode_id)
         except Exception:
             self.conn.execute("ROLLBACK;")
             raise
@@ -1064,7 +1008,7 @@ class ExecutionStore:
                     dec_str(ep.target_qty_btc),
                     dec_str(ep.min_net_credit_per_btc),
                     dec_str(ep.max_zero_rec_ep_outlay_btc),
-                    dec_str(ep.effective_budget_at_entry_btc),
+                    dec_str(ep.effective_budget_at_entry_btc) or "0",
                     ep.margin_model_at_entry,
                     dec_str(ep.entry_spot_usd),
                     ep.decided_at_ms,
@@ -1161,9 +1105,6 @@ class ExecutionStore:
 
     def has_consumed_hand(self, hand_id: str) -> bool:
         return self.has_consumed_decision(hand_id=hand_id)
-
-    def list_settled_episodes(self, *, limit: int | None = 200) -> list[EpisodeState]:
-        return [ep for ep, _ in self.list_settled_episodes_with_updated_at(limit=limit)]
 
     def list_settled_episodes_with_updated_at(self, *, limit: int | None = 200) -> list[tuple[EpisodeState, int]]:
         if limit is None:
@@ -1462,18 +1403,6 @@ class ExecutionStore:
                 """,
                 (status.value, new_oid, new_filled, new_last_err, int(now_ms), new_cancel_req, cmd_id),
             )
-            if row["purpose"] == "RX" and status == CommandStatus.REJECTED and isinstance(new_last_err, str) and (
-                "10009" in new_last_err or "not_enough_funds" in new_last_err.lower()
-            ):
-                self.conn.execute(
-                    "UPDATE episodes SET rx_cash_wall_10009 = 1, updated_at_ms = ? WHERE episode_id = ?",
-                    (int(now_ms), str(row["episode_id"])),
-                )
-            elif row["purpose"] == "RX" and status in {CommandStatus.FILLED, CommandStatus.OPEN, CommandStatus.CANCELLED}:
-                self.conn.execute(
-                    "UPDATE episodes SET rx_cash_wall_10009 = 0, updated_at_ms = ? WHERE episode_id = ?",
-                    (int(now_ms), str(row["episode_id"])),
-                )
             self.conn.execute("COMMIT;")
             self._after_store_commit(touched_episode_id=str(row["episode_id"]))
         except Exception:
@@ -1754,23 +1683,13 @@ class ExecutionStore:
         ep = self.get_episode(episode_id)
         if ep is None:
             raise KeyError(f"episode not found: {episode_id}")
-        commands = {c.label: c for c in self.get_commands(episode_id)}
-        cmds_by_oid = {c.venue_order_id: c for c in commands.values() if c.venue_order_id}
+        raw_commands = self.get_commands(episode_id)
         events = self.get_venue_events(episode_id)
-
-        user_trades: dict[str, dict[str, Any]] = {}
-        tx_trade_by_tid: dict[str, dict[str, Any]] = {}
-        tx_all: list[dict[str, Any]] = []
-
-        for ev in events:
-            raw = ev["raw"]
-            if ev["event_type"] == "USER_TRADE":
-                tid = str(raw["trade_id"])
-                user_trades[tid] = raw
-            elif ev["event_type"] == "TX_LOG":
-                tx_all.append(raw)
-                if str(raw.get("type") or "").lower() == "trade" and raw.get("trade_id"):
-                    tx_trade_by_tid[str(raw["trade_id"])] = raw
+        ledgers = collect_episode_venue_ledgers(ep, raw_commands, events)
+        commands = ledgers["cmd_by_lbl"]
+        cmds_by_oid = ledgers["cmd_by_oid"]
+        user_trades = ledgers["user_trades"]
+        tx_trade_by_tid = ledgers["tx_trade"]
 
         def _purpose_for_trade(tr: dict[str, Any], tx: dict[str, Any] | None) -> str:
             return trade_purpose_for_episode(
@@ -1880,40 +1799,32 @@ class ExecutionStore:
                 lx_gross += gross_notional
                 lx_fee += effective_fee
 
-        stage1_rows: list[dict[str, Any]] = []
-        stage2_rows: list[dict[str, Any]] = []
-        other_adj_rows: list[dict[str, Any]] = []
+        stage1_rows: list[dict[str, Any]] = list(ledgers["stage1_rows"])
+        stage2_rows: list[dict[str, Any]] = list(ledgers["stage2_rows"])
+        other_adj_rows: list[dict[str, Any]] = list(ledgers["other_tx_rows"])
         settlement_cashflow = ZERO
         settlement_fees = ZERO
         adjustment_cashflow = ZERO
         settlement_price_usd: Decimal | None = None
 
-        for tx in tx_all:
-            tx_type = str(tx.get("type") or "").lower()
-            if tx_type == "trade":
-                continue
+        for tx in stage1_rows + stage2_rows:
             chg = D(tx["change"])
             comm = D(tx["commission"])
             actual_tx_cashflow += chg
             actual_tx_fees += comm
             if tx.get("settlement_price") is not None:
                 settlement_price_usd = D(tx["settlement_price"])
-            inst = str(tx.get("instrument_name") or "")
-            if tx_type in {"expiry", "exercise", "assignment"}:
-                stage1_rows.append(tx)
-                settlement_cashflow += chg
-                settlement_fees += comm
-            elif tx_type == "delivery" and (
-                matches_episode_future(inst, ep.short_instrument)
-                or inst in {ep.short_instrument, ep.long_instrument}
-            ):
-                stage2_rows.append(tx)
-                settlement_cashflow += chg
-                settlement_fees += comm
-            else:
-                other_adj_rows.append(tx)
-                adjustment_cashflow += chg
-                settlement_fees += comm
+            settlement_cashflow += chg
+            settlement_fees += comm
+        for tx in other_adj_rows:
+            chg = D(tx["change"])
+            comm = D(tx["commission"])
+            actual_tx_cashflow += chg
+            actual_tx_fees += comm
+            if tx.get("settlement_price") is not None:
+                settlement_price_usd = D(tx["settlement_price"])
+            adjustment_cashflow += chg
+            settlement_fees += comm
 
         matched_qty = min(ep_qty, es_qty)
         unmatched_prot_qty = max(ZERO, ep_qty - es_qty)

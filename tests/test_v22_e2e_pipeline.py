@@ -343,12 +343,12 @@ def test_deal_runner_crash_recovery_ntp_and_delivery_unknown_fence(tmp_path: Pat
     )
     assert r_ntp["status"] == "DEAL_BLOCKED" and "ntp_skew_exceeded" in r_ntp["reason"]
 
-    # B) Retry age >300s blocks cleanly
+    # B) Retry age >900s (default retry budget aligned to 5m timer cadence) blocks cleanly
     r_ttl = deal_runner.advance_hand(
         hand_ntp,
         llm_config={"endpoint": "http://127.0.0.1:9999/v1", "api_key": "k", "model": "m"},
         prompt_spec={"prompt_version": "v22", "system_prompt": "test"},
-        clock=lambda: now_ms + 305_000,
+        clock=lambda: now_ms + 905_000,
     )
     assert r_ttl["status"] == "DEAL_BLOCKED" and r_ttl["reason"] == "DEAL_RETRY_BUDGET_EXPIRED"
 

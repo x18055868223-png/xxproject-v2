@@ -5,6 +5,28 @@ set -euo pipefail
 # Verifies bitnami and astra-workbench cannot reach control.sock / SQLite / control secrets,
 # Workbench rejects all execution POSTs (403), while P5 read-only status and root /health-fresh work.
 
+EXPECTED_MODE="${EXPECTED_MODE:-SHADOW_ONLY}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode)
+      [[ $# -ge 2 ]] || fail "--mode requires an argument"
+      EXPECTED_MODE="$2"
+      shift 2
+      ;;
+    --mode=*)
+      EXPECTED_MODE="${1#*=}"
+      shift
+      ;;
+    *)
+      fail "Unknown argument: $1"
+      ;;
+  esac
+done
+case "${EXPECTED_MODE}" in
+  SHADOW_ONLY|LIVE) ;;
+  *) fail "Unsupported --mode: ${EXPECTED_MODE} (expected SHADOW_ONLY or LIVE)" ;;
+esac
+
 WB_URL="${WB_URL:-http://127.0.0.1:8895}"
 SOCK="${SOCK:-/run/astra-exec/control.sock}"
 STATUS_FILE="${STATUS_FILE:-/var/lib/xxproject/execution/public_status.json}"
@@ -88,8 +110,8 @@ ex_body="$(curl -sS -w '\n%{http_code}' -H "Authorization: Bearer ${wb_tok}" "${
 code_ro="${ex_body##*$'\n'}"
 ex_json="${ex_body%$'\n'*}"
 [[ "${code_ro}" == "200" ]] || fail "P5 read-only GET /execution/live returned HTTP ${code_ro} (expected 200)"
-python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d.get("mode")=="SHADOW_ONLY" and d.get("cockpit_mode")=="READ_ONLY" and d.get("writes_enabled") is False, d' "${ex_json}" \
-  || fail "GET /execution/live did not confirm SHADOW_ONLY + READ_ONLY + writes_enabled=false"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); exp=sys.argv[2]; assert d.get("mode")==exp and d.get("cockpit_mode")=="READ_ONLY" and (exp!="SHADOW_ONLY" or d.get("writes_enabled") is False), d' "${ex_json}" "${EXPECTED_MODE}" \
+  || fail "GET /execution/live did not confirm mode=${EXPECTED_MODE} + READ_ONLY"
 for ep in capital-policy exit-all disable-writes approve halt-entry session; do
   code_post="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Origin: ${WB_URL}" -H "Authorization: Bearer ${wb_tok}" -H "Content-Type: application/json" -d '{}' "${WB_URL}/api/workbench/execution/${ep}")"
   [[ "${code_post}" == "403" ]] || fail "POST /execution/${ep} returned HTTP ${code_post} (expected 403)"

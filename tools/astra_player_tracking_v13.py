@@ -17,6 +17,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHand
 
 try:
     from . import astra_decision_seal_v1 as seal
+    from . import astra_dossier_maintenance_v1 as maintenance
     from . import astra_evidence_qual_v1 as evidence_qual
     from . import astra_exec_contracts_v1 as exec_contracts
     from . import astra_locked_candidate_compare_v1 as locked_compare
@@ -27,6 +28,7 @@ try:
     from . import signal_llm_review
 except ImportError:
     import astra_decision_seal_v1 as seal
+    import astra_dossier_maintenance_v1 as maintenance
     import astra_evidence_qual_v1 as evidence_qual
     import astra_exec_contracts_v1 as exec_contracts
     import astra_locked_candidate_compare_v1 as locked_compare
@@ -491,134 +493,13 @@ def _has_official_outcome(dossier_dir: Path) -> bool:
     return False
 
 
-def _valid_live_settlement(hand: Path) -> dict | None:
-    doc, _ = _optional_tolerant(hand / 'tracking' / 'live_settlement.json')
-    if (isinstance(doc, dict)
-            and doc.get('schema') == 'live_execution_archive@1'
-            and doc.get('hand_id') == hand.name
-            and doc.get('dossier_id') == hand.parent.parent.name
-            and isinstance(doc.get('exec_episode_id'), str)
-            and bool(doc.get('exec_episode_id').strip())):
-        return doc
-    return None
-
-
-def _has_real_live_fill(item: Mapping[str, Any]) -> bool:
-    """Single authority deciding whether a LIVE execution item incurred real exchange fills."""
-    if not isinstance(item, Mapping):
-        return False
-    if item.get('has_real_fill') is True:
-        return True
-    ledger = item.get('ledger') if isinstance(item.get('ledger'), Mapping) else {}
-    entry = ledger.get('entry') if isinstance(ledger.get('entry'), Mapping) else {}
-    for src in (item, entry):
-        for key_name in ('ep_filled_btc', 'es_filled_btc', 'matched_qty_btc'):
-            raw = src.get(key_name)
-            if isinstance(raw, bool) or raw is None:
-                continue
-            try:
-                if Decimal(str(raw).strip()) > Decimal('0'):
-                    return True
-            except Exception:
-                continue
-    trades = ledger.get('trades') if isinstance(ledger.get('trades'), list) else item.get('trades')
-    return isinstance(trades, list) and len(trades) > 0
-
-
-_LIVE_ECO_SCALAR_KEYS = (
-    'actual_exit_reason',
-    'terminal_outcome',
-    'final_phase',
-    'realized_pnl_btc',
-    'actual_fees_btc',
-    'settlement_pnl_btc',
-    'cashflow_btc',
-    'ep_filled_btc',
-    'es_filled_btc',
-    'matched_qty_btc',
-    'matched_net_credit_btc',
-)
-_LIVE_ECO_NUMERIC_KEYS = frozenset({
-    'realized_pnl_btc',
-    'actual_fees_btc',
-    'settlement_pnl_btc',
-    'cashflow_btc',
-    'ep_filled_btc',
-    'es_filled_btc',
-    'matched_qty_btc',
-    'matched_net_credit_btc',
-})
-
-
-def _norm_eco_val(key_name: str, value: Any) -> Any:
-    if value is None or isinstance(value, bool):
-        return value
-    if key_name in _LIVE_ECO_NUMERIC_KEYS:
-        try:
-            dval = Decimal(str(value).strip())
-            if dval.is_finite():
-                return exec_contracts.dec_str(dval)
-        except Exception:
-            pass
-    return value
-
-
-def _live_revision_diffs(current_doc: Mapping[str, Any], candidate_doc: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    diffs: dict[str, dict[str, Any]] = {}
-    for k in _LIVE_ECO_SCALAR_KEYS:
-        if k not in current_doc:
-            continue
-        cur_v = _norm_eco_val(k, current_doc.get(k))
-        cand_v = _norm_eco_val(k, candidate_doc.get(k))
-        if cur_v != cand_v:
-            diffs[k] = {'before': current_doc.get(k), 'after': candidate_doc.get(k)}
-    for k in ('trades', 'two_stage_settlement'):
-        if k not in current_doc:
-            continue
-        cur_v = current_doc.get(k)
-        cand_v = candidate_doc.get(k)
-        if cur_v != cand_v:
-            diffs[k] = {'before': cur_v, 'after': cand_v}
-    return diffs
-
-
-def _effective_live_settlement(hand: Path) -> dict | None:
-    live_path = hand / 'tracking' / 'live_settlement.json'
-    if not live_path.is_file():
-        return None
-    try:
-        raw = live_path.read_bytes()
-        base_sha = dossier.sha(raw)
-        base_rec = json.loads(raw.decode('utf-8'))
-    except (OSError, ValueError, TypeError, Blocked):
-        return None
-    if not (isinstance(base_rec, dict)
-            and base_rec.get('schema') == 'live_execution_archive@1'
-            and base_rec.get('hand_id') == hand.name
-            and base_rec.get('dossier_id') == hand.parent.parent.name
-            and isinstance(base_rec.get('exec_episode_id'), str)
-            and bool(base_rec.get('exec_episode_id').strip())):
-        return None
-    revs = dossier.valid_live_settlement_revisions(hand, base_rec, base_sha)
-    if not revs:
-        return {**base_rec, 'revision_count': 0, 'original_live_settlement_sha256': base_sha}
-    latest = revs[-1]
-    merged = dict(base_rec)
-    for k in (
-        'actual_exit_reason', 'terminal_outcome', 'final_phase',
-        'realized_pnl_btc', 'actual_fees_btc', 'settlement_pnl_btc', 'cashflow_btc',
-        'ep_filled_btc', 'es_filled_btc', 'matched_qty_btc', 'matched_net_credit_btc',
-        'trades', 'two_stage_settlement', 'settled_at_ms',
-    ):
-        if k in latest:
-            merged[k] = latest[k]
-    merged['original_live_settlement_sha256'] = base_sha
-    merged['revision_count'] = len(revs)
-    merged['revision_id'] = latest.get('revision_id')
-    merged['revision_seq'] = latest.get('revision_seq')
-    merged['revised_at_ms'] = latest.get('revised_at_ms')
-    merged['latest_revision_path'] = latest.get('_relpath')
-    return merged
+_valid_live_settlement = maintenance.valid_live_settlement
+_has_real_live_fill = maintenance.has_real_live_fill
+_LIVE_ECO_SCALAR_KEYS = maintenance.LIVE_ECO_SCALAR_KEYS
+_LIVE_ECO_NUMERIC_KEYS = maintenance.LIVE_ECO_NUMERIC_KEYS
+_norm_eco_val = maintenance.norm_eco_val
+_live_revision_diffs = maintenance.live_revision_diffs
+_effective_live_settlement = maintenance.effective_live_settlement
 
 
 def _needs_live_trajectory_archive(hand: Path, link_rec: Any) -> bool:
@@ -642,100 +523,9 @@ def _needs_live_trajectory_archive(hand: Path, link_rec: Any) -> bool:
     return not man_path.is_file()
 
 
-def _read_hand_admission_rejects_projection(exec_status_path=None, rejects_path=None) -> dict[str, dict[str, Any]]:
-    """Read authoritative per-hand reject projection (0o644), falling back to public_status only when absent/corrupt."""
-    rej_file = Path(rejects_path) if rejects_path else None
-    if rej_file is None:
-        cand_env = os.environ.get('ASTRA_EXEC_REJECTS_PATH')
-        if cand_env:
-            rej_file = Path(cand_env)
-    status_ref = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
-    if rej_file is None and status_ref:
-        rej_file = Path(status_ref).parent / 'hand_admission_rejects.json'
-    if rej_file is None:
-        default_rej = Path('/var/lib/xxproject/execution/hand_admission_rejects.json')
-        if default_rej.is_file():
-            rej_file = default_rej
-    if rej_file is not None and rej_file.is_file():
-        try:
-            doc = json.loads(rej_file.read_text(encoding='utf-8'))
-            if isinstance(doc, dict) and isinstance(doc.get('rejects'), dict):
-                return {str(k): dict(v) for k, v in doc['rejects'].items() if isinstance(k, str) and isinstance(v, dict)}
-        except (OSError, ValueError, TypeError):
-            pass
-    status_candidate = Path(status_ref) if status_ref else Path('/var/lib/xxproject/execution/public_status.json')
-    if status_candidate.is_file():
-        try:
-            st_doc = json.loads(status_candidate.read_text(encoding='utf-8'))
-            if isinstance(st_doc, dict) and isinstance(st_doc.get('hand_admission_rejects'), dict):
-                return {
-                    str(k): dict(v)
-                    for k, v in st_doc['hand_admission_rejects'].items()
-                    if isinstance(k, str) and isinstance(v, dict)
-                }
-        except (OSError, ValueError, TypeError):
-            pass
-    return {}
-
-
-def _valid_admission_reject_archive(hand: Path) -> dict | None:
-    doc, _ = _optional_tolerant(hand / 'tracking' / 'admission_reject.json')
-    if (isinstance(doc, dict)
-            and doc.get('schema') == 'hand_admission_reject_archive@1'
-            and doc.get('hand_id') == hand.name
-            and doc.get('dossier_id') == hand.parent.parent.name
-            and isinstance(doc.get('reason'), str)
-            and bool(doc.get('reason').strip())):
-        return doc
-    return None
-
-
-def _active_or_filled_live_hand_keys_checked(
-    exec_status_path=None,
-    *,
-    now_ms: int | None = None,
-    require_healthy_status: bool = False,
-) -> tuple[set[Any], bool]:
-    """Return (hand keys holding/settled real LIVE responsibility, projection_read_ok)."""
-    keys: set[Any] = set()
-    ok = True
-    status_ref = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
-    base_dir = Path(status_ref).parent if status_ref else Path('/var/lib/xxproject/execution')
-    settled_file = base_dir / 'settled_ledger.json'
-    if settled_file.is_file():
-        try:
-            sdoc = json.loads(settled_file.read_text(encoding='utf-8'))
-            if not isinstance(sdoc, dict) or not isinstance(sdoc.get('episodes'), list):
-                ok = False
-            else:
-                for ep in sdoc['episodes']:
-                    if isinstance(ep, dict) and ep.get('hand_id') and _has_real_live_fill(ep):
-                        keys.add(ep['hand_id'])
-                        if ep.get('dossier_id'):
-                            keys.add((ep['dossier_id'], ep['hand_id']))
-        except (OSError, ValueError, TypeError):
-            ok = False
-    status_file = Path(status_ref) if status_ref else (base_dir / 'public_status.json')
-    if status_file.is_file():
-        try:
-            pdoc = json.loads(status_file.read_text(encoding='utf-8'))
-            if not isinstance(pdoc, dict):
-                ok = False
-            else:
-                if require_healthy_status and not exec_contracts.is_healthy_live_exec_status(pdoc, now_ms=now_ms):
-                    ok = False
-                for ep in ([pdoc.get('active_episode')] + list(pdoc.get('history_episodes') or [])):
-                    if not isinstance(ep, dict) or not ep.get('hand_id'):
-                        continue
-                    if ep.get('cashflow_settled') is not True or _has_real_live_fill(ep):
-                        keys.add(ep['hand_id'])
-                        if ep.get('dossier_id'):
-                            keys.add((ep['dossier_id'], ep['hand_id']))
-        except (OSError, ValueError, TypeError):
-            ok = False
-    elif require_healthy_status:
-        ok = False
-    return keys, ok
+_read_hand_admission_rejects_projection = maintenance.read_hand_admission_rejects_projection
+_valid_admission_reject_archive = maintenance.valid_admission_reject_archive
+_active_or_filled_live_hand_keys_checked = maintenance.active_or_filled_live_hand_keys_checked
 
 
 def _active_or_filled_live_hand_keys(exec_status_path=None) -> set[Any]:
@@ -744,120 +534,15 @@ def _active_or_filled_live_hand_keys(exec_status_path=None) -> set[Any]:
 
 
 def archive_hand_admission_rejects(d, *, exec_status_path=None, rejects_path=None):
-    """Idempotently archive permanent unentered admission rejects and clear stale reject archives for live hands."""
-    live_keys = _active_or_filled_live_hand_keys(exec_status_path=exec_status_path)
-    stale_live_paths: list[Path] = []
-    for key_item in live_keys:
-        if isinstance(key_item, tuple) and len(key_item) == 2 and all(isinstance(x, str) for x in key_item):
-            try:
-                did_k = dossier.key(key_item[0].strip())
-                hid_k = dossier.key(key_item[1].strip())
-            except ValueError:
-                continue
-            arch_p = d.root / 'dossiers' / did_k / 'hands' / hid_k / 'tracking' / 'admission_reject.json'
-            if arch_p.is_file():
-                stale_live_paths.append(arch_p)
-    if stale_live_paths:
-        with _short_writer(d):
-            for arch_p in stale_live_paths:
-                arch_p.unlink(missing_ok=True)
-
-    rejects = _read_hand_admission_rejects_projection(exec_status_path=exec_status_path, rejects_path=rejects_path)
-    if not rejects:
-        return []
-    now_ms = d.clock()
-    archived_rows = []
-    for raw_hid, entry in sorted(rejects.items()):
-        if not isinstance(entry, dict):
-            continue
-        raw_did = entry.get('dossier_id')
-        if not isinstance(raw_did, str) or not raw_did.strip():
-            continue
-        try:
-            dossier_id = dossier.key(raw_did.strip())
-            hand_id = dossier.key(str(entry.get('hand_id') or raw_hid).strip())
-        except ValueError:
-            continue
-        hand = d.root / 'dossiers' / dossier_id / 'hands' / hand_id
-        if not hand.is_dir():
-            continue
-        if _valid_live_settlement(hand) is not None or hand_id in live_keys or (dossier_id, hand_id) in live_keys:
-            stale_arch = hand / 'tracking' / 'admission_reject.json'
-            if stale_arch.is_file():
-                with _short_writer(d):
-                    stale_arch.unlink(missing_ok=True)
-            continue
-        raw_kind = str(entry.get('kind') or '').strip().upper()
-        raw_reason = str(entry.get('reason') or '').strip()
-        decided_ms = entry.get('decided_at_ms')
-        if raw_kind == 'TERMINAL' and raw_reason:
-            eff_kind = 'TERMINAL'
-            eff_reason = raw_reason
-            last_transient = entry.get('last_transient_reason')
-            basis = 'COORDINATOR_TERMINAL_REJECT'
-        else:
-            exp_doc, _ = _optional_tolerant(hand / 'expected.json')
-            expiry_ms = exp_doc.get('expiry_ms') if isinstance(exp_doc, dict) and type(exp_doc.get('expiry_ms')) is int else None
-            reval_ms = entry.get('entry_revalidated_at_ms')
-            anchor_ms = max((t for t in (decided_ms, reval_ms) if type(t) is int), default=None)
-            updated_ms = entry.get('updated_at_ms') if type(entry.get('updated_at_ms')) is int else 0
-            if (
-                raw_kind == 'TRANSIENT'
-                and raw_reason
-                and (
-                    (anchor_ms is not None and now_ms > max(anchor_ms + 180_000, updated_ms + 30_000))
-                    or (type(expiry_ms) is int and now_ms >= expiry_ms)
-                )
-            ):
-                eff_kind = 'TERMINAL'
-                eff_reason = 'DECISION_TIMESTAMP_OUT_OF_WINDOW'
-                last_transient = entry.get('last_transient_reason') or raw_reason
-                basis = 'TRANSIENT_TTL_EXPIRED'
-            else:
-                continue
-        arch_path = hand / 'tracking' / 'admission_reject.json'
-        existing = _valid_admission_reject_archive(hand)
-        # Write-once seal: once a hand has an archived TERMINAL admission reject (and no real live fill),
-        # never overwrite its primary terminal attribution with later post-TTL shadow events (e.g. M1/REVOKE).
-        if isinstance(existing, dict) and existing.get('kind') == 'TERMINAL':
-            continue
-        first_transient = entry.get('first_transient_reason') or last_transient
-        payload = {
-            'schema': 'hand_admission_reject_archive@1',
-            'dossier_id': dossier_id,
-            'hand_id': hand_id,
-            'kind': eff_kind,
-            'reason': eff_reason,
-            'first_transient_reason': first_transient,
-            'last_transient_reason': last_transient,
-            'final_unentered': True,
-            'archived_basis': basis,
-            'decided_at_ms': decided_ms,
-            'first_rejected_at_ms': entry.get('first_rejected_at_ms'),
-            'updated_at_ms': entry.get('updated_at_ms'),
-            'archived_at_ms': now_ms,
-        }
-        same_material = (
-            isinstance(existing, dict)
-            and existing.get('kind') == eff_kind
-            and existing.get('reason') == eff_reason
-            and existing.get('last_transient_reason') == last_transient
-            and existing.get('updated_at_ms') == entry.get('updated_at_ms')
-        )
-        if same_material:
-            continue
-        with _short_writer(d):
-            if _valid_live_settlement(hand) is not None:
-                continue
-            dossier.write(arch_path, dossier.encode(payload), replace=arch_path.exists())
-        archived_rows.append(dict(
-            state='ADMISSION_REJECT_ARCHIVED',
-            dossier_id=dossier_id,
-            hand_id=hand_id,
-            reason=eff_reason,
-            last_transient_reason=last_transient,
-        ))
-    return archived_rows
+    """Delegate canonical admission-reject archival to `astra_dossier_maintenance_v1` SSOT."""
+    return list(
+        maintenance.archive_hand_admission_rejects(
+            d.root,
+            exec_status_path=exec_status_path,
+            rejects_path=rejects_path,
+            now_ms=d.clock(),
+        ).get('rows') or []
+    )
 
 
 def publish_non_shadow_trajectory_archive(d, hand, exported, *, archive_basis: str, now_ms: int | None = None):
@@ -4598,285 +4283,21 @@ def _resolve_eff_live_mode(live_mode, real_execution_context, *, exec_status_pat
 
 
 def archive_settled_live_executions(d, settled_ledger_path=None, *, exec_status_path=None, service=None):
-    """Idempotently archive settled LIVE execution episodes from settled_ledger.json into original P5 dossiers once only."""
-    cand = settled_ledger_path or os.environ.get('ASTRA_EXEC_SETTLED_LEDGER_PATH')
-    if not cand:
-        status_ref = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
-        if status_ref:
-            cand = Path(status_ref).parent / 'settled_ledger.json'
-        else:
-            default_ledger = Path('/var/lib/xxproject/execution/settled_ledger.json')
-            cand = default_ledger if default_ledger.is_file() else None
-    if not cand:
-        return []
-    ledger_file = Path(cand)
-    if not ledger_file.is_file():
-        return []
-    try:
-        doc = json.loads(ledger_file.read_text(encoding='utf-8'))
-    except (OSError, ValueError, TypeError):
-        return []
-    if not isinstance(doc, dict) or doc.get('schema') != 'astra_exec_settled_ledger@1.0.0':
-        return []
-    episodes = doc.get('episodes')
-    if not isinstance(episodes, list):
-        return []
-
-    archived_rows = []
-    for item in episodes:
-        if not isinstance(item, dict):
-            continue
-        if (
-            str(item.get('mode') or '').strip().upper() not in {'LIVE', 'MAINNET'}
-            or item.get('cashflow_settled') is not True
-            or item.get('inventory_cleared') is not True
-            or int(item.get('trades_missing_tx_log_count') or 0) != 0
-            or (item.get('terminal_outcome') == 'ABORTED_ZERO_FILL' and not _has_real_live_fill(item))
-        ):
-            continue
-        exec_ep_id_raw = str(item.get('episode_id') or '').strip()
-        dossier_id_raw = str(item.get('dossier_id') or '').strip()
-        hand_id_raw = str(item.get('hand_id') or '').strip()
-        if not (exec_ep_id_raw and dossier_id_raw and hand_id_raw):
-            continue
-        try:
-            exec_ep_id = dossier.key(exec_ep_id_raw)
-            dossier_id = dossier.key(dossier_id_raw)
-            hand_id = dossier.key(hand_id_raw)
-        except ValueError:
-            continue
-        dossier_dir = d.root / 'dossiers' / dossier_id
-        hand = dossier_dir / 'hands' / hand_id
-        if not hand.is_dir():
-            continue
-        link_rec = optional(hand / 'tracking' / 'link.json')
-        p5_ep_raw = item.get('p5_episode_id') or ((link_rec or {}).get('origin') or {}).get('dossier_episode_id')
-        if not p5_ep_raw:
-            continue
-        try:
-            p5_ep_id = dossier.key(str(p5_ep_raw))
-        except ValueError:
-            continue
-        episode = dossier_dir / 'episodes' / p5_ep_id
-        if not episode.is_dir():
-            continue
-        live_settle_path = hand / 'tracking' / 'live_settlement.json'
-        ev_id = f'live_archive_{exec_ep_id}'
-        ev_path = episode / 'events' / f'{ev_id}.json'
-
-        existing_live = None
-        if live_settle_path.is_file():
-            existing_live, live_err = _optional_tolerant(live_settle_path)
-            if (live_err is not None or not isinstance(existing_live, dict)
-                    or existing_live.get('exec_episode_id') != exec_ep_id_raw
-                    or existing_live.get('dossier_id') != dossier_id
-                    or existing_live.get('hand_id') != hand_id
-                    or existing_live.get('p5_episode_id') != p5_ep_id):
-                continue
-        existing_ev = None
-        if ev_path.is_file():
-            existing_ev, ev_err = _optional_tolerant(ev_path)
-            if (ev_err is not None or not isinstance(existing_ev, dict)
-                    or (existing_ev.get('body') or {}).get('exec_episode_id') != exec_ep_id_raw):
-                continue
-
-        manifest_doc, _ = _optional_tolerant(dossier_dir / 'manifest.json')
-        manifest_has_hand = isinstance(manifest_doc, dict) and hand_id in (manifest_doc.get('live_archived_hands') or [])
-        ledger_obj = item.get('ledger') if isinstance(item.get('ledger'), dict) else {}
-        candidate_live_body = dict(
-            actual_exit_reason=item.get('actual_exit_reason'),
-            terminal_outcome=item.get('terminal_outcome'),
-            final_phase=item.get('phase'),
-            realized_pnl_btc=item.get('realized_pnl_btc'),
-            actual_fees_btc=item.get('actual_fees_btc'),
-            settlement_pnl_btc=item.get('settlement_pnl_btc'),
-            cashflow_btc=item.get('cashflow_btc'),
-            ep_filled_btc=item.get('ep_filled_btc'),
-            es_filled_btc=item.get('es_filled_btc'),
-            matched_qty_btc=item.get('matched_qty_btc'),
-            matched_net_credit_btc=item.get('matched_net_credit_btc'),
-            trades=ledger_obj.get('trades') if isinstance(ledger_obj.get('trades'), list) else [],
-            two_stage_settlement=ledger_obj.get('two_stage_settlement'),
-            settled_at_ms=item.get('updated_at_ms'),
-        )
-        effective_live = _effective_live_settlement(hand) if existing_live is not None else None
-        existing_revs = (
-            dossier.valid_live_settlement_revisions(
-                hand, existing_live, str(effective_live.get('original_live_settlement_sha256') or '')
-            )
-            if (existing_live is not None and effective_live is not None)
-            else []
-        )
-        missing_rev_events = [
-            rev for rev in existing_revs
-            if not (episode / 'events' / f"live_rev_{exec_ep_id}_{int(rev['revision_seq']):04d}.json").is_file()
-        ]
-        manifest_rev_count = (
-            int(((manifest_doc or {}).get('live_archived_revisions') or {}).get(hand_id) or 0)
-            if isinstance(manifest_doc, dict)
-            else 0
-        )
-        cur_rev_count = int((effective_live or {}).get('revision_count') or 0)
-        stale_adm_rej = (hand / 'tracking' / 'admission_reject.json').is_file()
-        pending_diffs = _live_revision_diffs(effective_live, candidate_live_body) if effective_live is not None else {}
-        need_live = existing_live is None
-        need_ev = existing_ev is None
-        need_rev = bool(pending_diffs)
-        need_rev_events = bool(missing_rev_events)
-        need_summary = need_live or need_ev or need_rev or need_rev_events or (not manifest_has_hand) or (manifest_rev_count != cur_rev_count)
-        need_traj = _needs_live_trajectory_archive(hand, link_rec)
-
-        if not (need_live or need_ev or need_rev or need_summary or stale_adm_rej):
-            if service is not None and need_traj:
-                try:
-                    service('stop', {'dossier_id': dossier_id, 'hand_id': hand_id})
-                except Exception:
-                    pass
-                try:
-                    exported = service('export', {'dossier_id': dossier_id, 'hand_id': hand_id})
-                    if (isinstance(exported, dict) and isinstance(exported.get('episode'), dict)
-                            and exported['episode'].get('status') in {'stopped', 'expired'}):
-                        publish_non_shadow_trajectory_archive(
-                            d, hand, exported, archive_basis='LIVE_EXECUTION_SETTLED', now_ms=d.clock()
-                        )
-                except Exception:
-                    pass
-            continue
-
-        settled_at_ms = item.get('updated_at_ms')
-        wrote_any = False
-        rev_written = False
-        conflict_abort = False
-        with _short_writer(d):
-            if live_settle_path.is_file():
-                cur_live, cur_live_err = _optional_tolerant(live_settle_path)
-                if (cur_live_err is not None or not isinstance(cur_live, dict)
-                        or cur_live.get('exec_episode_id') != exec_ep_id_raw
-                        or cur_live.get('dossier_id') != dossier_id
-                        or cur_live.get('hand_id') != hand_id
-                        or cur_live.get('p5_episode_id') != p5_ep_id):
-                    conflict_abort = True
-            if not conflict_abort and ev_path.is_file():
-                cur_ev, cur_ev_err = _optional_tolerant(ev_path)
-                if (cur_ev_err is not None or not isinstance(cur_ev, dict)
-                        or (cur_ev.get('body') or {}).get('exec_episode_id') != exec_ep_id_raw):
-                    conflict_abort = True
-            if not conflict_abort:
-                stale_arch = hand / 'tracking' / 'admission_reject.json'
-                if stale_arch.is_file():
-                    stale_arch.unlink(missing_ok=True)
-                    wrote_any = True
-                cur_manifest, _ = _optional_tolerant(dossier_dir / 'manifest.json')
-                cur_has_hand = isinstance(cur_manifest, dict) and hand_id in (cur_manifest.get('live_archived_hands') or [])
-                cur_manifest_rev_count = (
-                    int(((cur_manifest or {}).get('live_archived_revisions') or {}).get(hand_id) or 0)
-                    if isinstance(cur_manifest, dict)
-                    else 0
-                )
-                do_live = not live_settle_path.is_file()
-                do_ev = not ev_path.is_file()
-                cur_eff = _effective_live_settlement(hand) if live_settle_path.is_file() else None
-                archived_at_ms = d.clock()
-                obs_ts = settled_at_ms if (type(settled_at_ms) is int and settled_at_ms <= archived_at_ms) else archived_at_ms
-                if cur_eff is not None and live_settle_path.is_file():
-                    cur_base_sha = str(cur_eff.get('original_live_settlement_sha256') or '')
-                    if cur_base_sha:
-                        for rev_doc in dossier.valid_live_settlement_revisions(hand, cur_eff, cur_base_sha):
-                            seq_i = int(rev_doc['revision_seq'])
-                            miss_ev_id = f'live_rev_{exec_ep_id}_{seq_i:04d}'
-                            if not (episode / 'events' / f'{miss_ev_id}.json').is_file():
-                                rev_at_i = int(rev_doc['revised_at_ms'])
-                                rev_obs_ts = settled_at_ms if (type(settled_at_ms) is int and settled_at_ms <= rev_at_i) else rev_at_i
-                                rev_body_rec = dict(
-                                    revision_id=rev_doc.get('revision_id'),
-                                    revision_seq=seq_i,
-                                    exec_episode_id=exec_ep_id_raw,
-                                    changed_fields=list(rev_doc.get('changed_fields') or []),
-                                    actual_exit_reason=rev_doc.get('actual_exit_reason'),
-                                    terminal_outcome=rev_doc.get('terminal_outcome'),
-                                    realized_pnl_btc=rev_doc.get('realized_pnl_btc'),
-                                    actual_fees_btc=rev_doc.get('actual_fees_btc'),
-                                    settlement_pnl_btc=rev_doc.get('settlement_pnl_btc'),
-                                    cashflow_btc=rev_doc.get('cashflow_btc'),
-                                )
-                                d.event(episode, miss_ev_id, 'LIVE_EXECUTION_REVISED', rev_body_rec, observed=rev_obs_ts, available=rev_at_i)
-                                wrote_any = True
-                cur_diffs = _live_revision_diffs(cur_eff, candidate_live_body) if cur_eff is not None else {}
-                do_rev = bool(cur_diffs) and live_settle_path.is_file()
-                expected_rev_count = int((cur_eff or {}).get('revision_count') or 0) + (1 if do_rev else 0)
-                do_summary = do_live or do_ev or do_rev or wrote_any or not cur_has_hand or (cur_manifest_rev_count != expected_rev_count)
-                if do_live:
-                    live_payload = dict(
-                        schema='live_execution_archive@1',
-                        exec_episode_id=exec_ep_id_raw,
-                        dossier_id=dossier_id,
-                        hand_id=hand_id,
-                        p5_episode_id=p5_ep_id,
-                        mode=item.get('mode'),
-                        **candidate_live_body,
-                        archived_at_ms=archived_at_ms,
-                    )
-                    dossier.write(live_settle_path, dossier.encode(live_payload), replace=False)
-                    wrote_any = True
-                if do_ev:
-                    ev_body = dict(
-                        exec_episode_id=exec_ep_id_raw,
-                        actual_exit_reason=item.get('actual_exit_reason'),
-                        terminal_outcome=item.get('terminal_outcome'),
-                        realized_pnl_btc=item.get('realized_pnl_btc'),
-                        actual_fees_btc=item.get('actual_fees_btc'),
-                        settlement_pnl_btc=item.get('settlement_pnl_btc'),
-                        cashflow_btc=item.get('cashflow_btc'),
-                    )
-                    d.event(episode, ev_id, 'LIVE_EXECUTION_ARCHIVED', ev_body, observed=obs_ts, available=archived_at_ms)
-                    wrote_any = True
-                if do_rev and cur_eff is not None:
-                    base_sha = str(cur_eff.get('original_live_settlement_sha256') or dossier.sha(live_settle_path.read_bytes()))
-                    prev_seq = int(cur_eff.get('revision_seq') or cur_eff.get('revision_count') or 0)
-                    next_seq = prev_seq + 1
-                    rev_id = dossier.identity('lrev', exec_ep_id_raw, base_sha, next_seq, candidate_live_body)
-                    rev_payload = dict(
-                        schema='live_execution_archive_revision@1',
-                        revision_id=rev_id,
-                        revision_seq=next_seq,
-                        exec_episode_id=exec_ep_id_raw,
-                        dossier_id=dossier_id,
-                        hand_id=hand_id,
-                        p5_episode_id=p5_ep_id,
-                        base_live_settlement_sha256=base_sha,
-                        previous_revision_id=cur_eff.get('revision_id'),
-                        changed_fields=sorted(cur_diffs.keys()),
-                        diffs=cur_diffs,
-                        **candidate_live_body,
-                        revised_at_ms=archived_at_ms,
-                    )
-                    rev_file = hand / 'tracking' / 'live_settlement_revisions' / f'rev_{next_seq:04d}_{rev_id}.json'
-                    dossier.write(rev_file, dossier.encode(rev_payload), replace=False)
-                    rev_ev_id = f'live_rev_{exec_ep_id}_{next_seq:04d}'
-                    rev_ev_body = dict(
-                        revision_id=rev_id,
-                        revision_seq=next_seq,
-                        exec_episode_id=exec_ep_id_raw,
-                        changed_fields=sorted(cur_diffs.keys()),
-                        actual_exit_reason=item.get('actual_exit_reason'),
-                        terminal_outcome=item.get('terminal_outcome'),
-                        realized_pnl_btc=item.get('realized_pnl_btc'),
-                        actual_fees_btc=item.get('actual_fees_btc'),
-                        settlement_pnl_btc=item.get('settlement_pnl_btc'),
-                        cashflow_btc=item.get('cashflow_btc'),
-                    )
-                    d.event(episode, rev_ev_id, 'LIVE_EXECUTION_REVISED', rev_ev_body, observed=obs_ts, available=archived_at_ms)
-                    wrote_any = True
-                    rev_written = True
-                if do_summary:
-                    exp_doc = optional(hand / 'expected.json')
-                    if isinstance(exp_doc, dict) and type(exp_doc.get('expiry_ms')) is int:
-                        d.summary(exp_doc['expiry_ms'])
-                        wrote_any = True
-        if conflict_abort:
-            continue
-
-        if service is not None:
+    """Idempotently delegate settled LIVE execution archival to `astra_dossier_maintenance_v1` SSOT."""
+    res = maintenance.archive_settled_live_executions(
+        d.root,
+        exec_status_path=exec_status_path,
+        settled_ledger_path=settled_ledger_path,
+        now_ms=d.clock(),
+        require_v21_episode_dir=True,
+        summary_clock=d.clock,
+    )
+    if service is not None:
+        for meta in res.get('eligible_items') or ():
+            dossier_id = meta['dossier_id']
+            hand_id = meta['hand_id']
+            hand = meta['hand_dir']
+            link_rec = meta.get('link_rec')
             try:
                 service('stop', {'dossier_id': dossier_id, 'hand_id': hand_id})
             except Exception:
@@ -4891,19 +4312,7 @@ def archive_settled_live_executions(d, settled_ledger_path=None, *, exec_status_
                         )
                 except Exception:
                     pass
-        if not wrote_any:
-            continue
-        archived_rows.append(dict(
-            state='LIVE_EXECUTION_REVISED' if (rev_written and not do_live) else 'LIVE_EXECUTION_ARCHIVED',
-            dossier_id=dossier_id,
-            hand_id=hand_id,
-            p5_episode_id=p5_ep_id,
-            exec_episode_id=exec_ep_id_raw,
-            actual_exit_reason=item.get('actual_exit_reason'),
-            terminal_outcome=item.get('terminal_outcome'),
-            realized_pnl_btc=item.get('realized_pnl_btc'),
-        ))
-    return archived_rows
+    return list(res.get('rows') or [])
 
 
 def _load_fresh_exec_status(exec_status_path, *, now_ms=None):
@@ -7451,7 +6860,7 @@ def _event_projection(ev):
     return item
 
 
-def _episode_management_data(ep, frozen, sorted_events, *, contract=None, include_reply=True):
+def _episode_management_data(ep, frozen, sorted_events, *, contract=None, include_reply=True, hand_dir=None):
     check_events = [e for e in sorted_events if str(e.get('kind', '')).startswith('CONDITION_')]
     trig_events = [e for e in sorted_events if e.get('kind') == 'CONDITION_TRIGGERED']
     rev_events = [e for e in sorted_events if e.get('kind') == 'AI_REVOKE']
@@ -7460,6 +6869,13 @@ def _episode_management_data(ep, frozen, sorted_events, *, contract=None, includ
                 and (e.get('body') or {}).get('action') == 'BUY_BACK_SHORT']
     no_quotes = [e for e in sorted_events if e.get('kind') == 'SHADOW_ACTION'
                  and (e.get('body') or {}).get('action') == 'REVOKE_RECORDED_NO_QUOTE']
+
+    ev_by_review_id = {}
+    for ev in sorted_events:
+        if ev.get('kind') in {'AI_HOLD', 'AI_REVOKE', 'AI_HOLD_UNKNOWN'}:
+            rid = (ev.get('body') or {}).get('review_id')
+            if isinstance(rid, str) and rid:
+                ev_by_review_id[rid] = ev
 
     reviews = []
     seen_ids = set()
@@ -7506,6 +6922,73 @@ def _episode_management_data(ep, frozen, sorted_events, *, contract=None, includ
                 rec['input_md'] = bounded(in_path).decode('utf-8') if in_path.is_file() else None
                 rec['raw_reply'] = bounded(raw_path).decode('utf-8') if raw_path.is_file() else None
             reviews.append(rec)
+    if hand_dir is not None and (hand_dir / 'reviews').is_dir():
+        for folder in sorted((hand_dir / 'reviews').glob('rev_*')):
+            ev_doc = optional(folder / 'evidence.json') or {}
+            req_doc = optional(folder / 'request.json') or {}
+            if not (isinstance(ev_doc, dict) and ev_doc) and not (isinstance(req_doc, dict) and req_doc):
+                continue
+            rev_id = ev_doc.get('review_id') or req_doc.get('review_id') or folder.name
+            if rev_id in seen_ids:
+                continue
+            seen_ids.add(rev_id)
+            ev_match = ev_by_review_id.get(rev_id)
+            ev_body = (ev_match.get('body') or {}) if isinstance(ev_match, dict) else {}
+            ev_kind = ev_match.get('kind') if isinstance(ev_match, dict) else None
+            verdict_v = ev_body.get('verdict') or ev_doc.get('verdict') or (
+                'REVOKE' if ev_kind == 'AI_REVOKE' else 'HOLD' if ev_kind == 'AI_HOLD' else 'UNKNOWN' if ev_kind == 'AI_HOLD_UNKNOWN' else None
+            )
+            req_params = (req_doc.get('parameters') or {}) if isinstance(req_doc, dict) else {}
+            rec = {
+                'review_id': rev_id,
+                'status': 'VALID' if verdict_v in {'HOLD', 'REVOKE', 'UNKNOWN'} else 'FAILED',
+                'verdict': verdict_v,
+                'ai_management_verdict': verdict_v,
+                'protocol_status': ev_body.get('protocol_status'),
+                'shadow_action': ev_body.get('shadow_action'),
+                'affected_conditions': ev_body.get('affected_conditions') or [],
+                'model': req_doc.get('model'),
+                'reasoning_effort': req_params.get('reasoning_effort'),
+                'requested_at_ms': req_doc.get('review_cutoff_ms') or ev_doc.get('review_cutoff_ms'),
+                'decided_at_ms': ev_doc.get('decided_at_ms') or (ev_match.get('decided_at_ms') if isinstance(ev_match, dict) else None),
+                'input_sha256': ev_doc.get('input_sha256') or ev_body.get('input_sha256'),
+                'evidence_status': ev_doc.get('evidence_status') or ev_body.get('evidence_status'),
+                'new_qualified_data_present': ev_doc.get('new_qualified_data_present'),
+                'qualified_evidence_refs': ev_doc.get('qualified_evidence_refs') or [],
+                'trigger_categories': [],
+                'triggers': [],
+            }
+            if include_reply:
+                rec['public_reply'] = ev_body.get('public_reply')
+                in_path, raw_path = folder / 'input.md', folder / 'response.raw'
+                rec['input_md'] = bounded(in_path).decode('utf-8') if in_path.is_file() else None
+                rec['raw_reply'] = bounded(raw_path).decode('utf-8') if raw_path.is_file() else None
+            reviews.append(rec)
+    for ev in sorted_events:
+        if ev.get('kind') in {'AI_HOLD', 'AI_REVOKE', 'AI_HOLD_UNKNOWN'}:
+            b = ev.get('body') or {}
+            rev_id = b.get('review_id') or ev.get('event_id')
+            if rev_id in seen_ids:
+                continue
+            seen_ids.add(rev_id)
+            verdict_v = b.get('verdict') or (
+                'REVOKE' if ev.get('kind') == 'AI_REVOKE' else 'HOLD' if ev.get('kind') == 'AI_HOLD' else 'UNKNOWN'
+            )
+            reviews.append({
+                'review_id': rev_id,
+                'status': 'VALID',
+                'verdict': verdict_v,
+                'ai_management_verdict': verdict_v,
+                'protocol_status': b.get('protocol_status'),
+                'shadow_action': b.get('shadow_action'),
+                'affected_conditions': b.get('affected_conditions') or [],
+                'requested_at_ms': ev.get('observed_at_ms') or ev.get('recorded_at_ms'),
+                'decided_at_ms': ev.get('decided_at_ms') or ev.get('recorded_at_ms'),
+                'input_sha256': b.get('input_sha256'),
+                'public_reply': b.get('public_reply') if include_reply else None,
+                'trigger_categories': b.get('trigger_categories') or [],
+                'triggers': [],
+            })
     for ev in sorted_events:
         if ev.get('kind') == 'HOLD_REVIEW_FAILED':
             b = ev.get('body') or {}
@@ -7786,15 +7269,31 @@ def episode_management_summary(root, dossier_id, hand_id, dossier_episode_id=Non
     hand = hand_path(root, dossier_id, hand_id)
     link_rec = optional(hand / 'tracking' / 'link.json')
     ep_id = dossier_episode_id or ((link_rec or {}).get('origin') or {}).get('dossier_episode_id')
-    if not ep_id:
+    ep = (hand.parent.parent / 'episodes' / dossier.key(ep_id)) if ep_id else None
+    ep_exists = ep is not None and ep.is_dir()
+    sorted_events = []
+    seen_ev_ids = set()
+    ev_dirs = []
+    if ep_exists and (ep / 'events').is_dir():
+        ev_dirs.append(ep / 'events')
+    if (hand / 'events').is_dir():
+        ev_dirs.append(hand / 'events')
+    for ev_dir in ev_dirs:
+        for ev_p in ev_dir.glob('*.json'):
+            ev_doc, ev_err = _optional_tolerant(ev_p)
+            if (ev_err is None and isinstance(ev_doc, dict)
+                    and isinstance(ev_doc.get('recorded_at_ms'), int) and ev_doc.get('event_id')
+                    and ev_doc['event_id'] not in seen_ev_ids):
+                seen_ev_ids.add(ev_doc['event_id'])
+                sorted_events.append(ev_doc)
+    sorted_events.sort(key=lambda e: (e['recorded_at_ms'], e['event_id']))
+    has_hand_reviews = (hand / 'reviews').is_dir() and any((hand / 'reviews').glob('rev_*'))
+    if not ep_exists and not sorted_events and not has_hand_reviews:
         return None
-    ep = hand.parent.parent / 'episodes' / dossier.key(ep_id)
-    if not ep.is_dir():
-        return None
-    frozen = optional(ep / 'condition.json')
-    sorted_events = sorted((load(p) for p in (ep / 'events').glob('*.json')),
-                           key=lambda e: (e['recorded_at_ms'], e['event_id']))
-    mgmt = _episode_management_data(ep, frozen, sorted_events, include_reply=include_reply)
+    frozen = optional(ep / 'condition.json') if ep_exists else None
+    mgmt = _episode_management_data(
+        ep if ep_exists else None, frozen, sorted_events, include_reply=include_reply, hand_dir=hand
+    )
     latest = mgmt['hold_reviews'][0] if mgmt['hold_reviews'] else None
     sm = mgmt['shadow_management']
     sx_summary = sm.get('shadow_exit')
@@ -7967,6 +7466,7 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
                   else 'LINK_UNVERIFIED' if any(n['state'] == 'LINK_UNVERIFIED' for n in notes)
                   else req['state'] if isinstance(req, dict) and req.get('state')
                   else 'LINK_UNVERIFIED' if tracking_read_error is not None
+                  else 'ARCHIVED' if archived_live_or_traj
                   else ('TRACKING' if in_live_exec else 'DIRECT_SEALED') if is_direct_sealed
                   else None)
     plan_id = plan_obj.get('plan_id') if isinstance(plan_obj.get('plan_id'), str) and plan_obj.get('plan_id').strip() else None
@@ -8207,7 +7707,12 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
         recent_map[ev_item['event_id']] = ev_item
     recent = sorted(recent_map.values(), key=lambda e: (e['recorded_at_ms'], e['event_id']))
     frozen_cond = optional(ep / 'condition.json') if ep else None
-    mgmt = _episode_management_data(ep, frozen_cond, sorted_events, include_reply=True) if (ep or sorted_events) else None
+    has_reviews_dir = (hand / 'reviews').is_dir() and any((hand / 'reviews').glob('rev_*'))
+    mgmt = (
+        _episode_management_data(ep, frozen_cond, sorted_events, include_reply=True, hand_dir=hand)
+        if (ep or sorted_events or has_reviews_dir)
+        else None
+    )
     revoke_cutoff_ms = None
     if mgmt is not None:
         sm_info = mgmt.get('shadow_management') or {}
@@ -8634,22 +8139,24 @@ def export_model_input(hand, *, review_id=None):
         rev_id = str(review_id)
         if not re.fullmatch(REVIEW_ID, rev_id):
             raise ValueError('invalid review id')
-        link_rec = optional(hand / 'tracking' / 'link.json')
-        ep_id = (link_rec.get('origin') or {}).get('dossier_episode_id') if isinstance(link_rec, dict) else None
-        episode = (hand.parent.parent / 'episodes' / dossier.key(ep_id)) if ep_id else None
-        if episode is not None and not episode.is_dir():
-            episode = None
-        if episode is None:
-            episode = next(
-                (p.parent for p in sorted((hand.parent.parent / 'episodes').glob('episode_*/episode.json'))
-                 if load(p).get('hand_id') == hand.name),
-                None,
-            )
-        if episode is None:
-            raise FileNotFoundError(rev_id)
-        rev_dir = episode / 'reviews' / dossier.key(rev_id)
+        rev_dir = hand / 'reviews' / dossier.key(rev_id)
         if not rev_dir.is_dir():
-            rev_dir = episode / 'review_calls' / dossier.key(rev_id)
+            link_rec = optional(hand / 'tracking' / 'link.json')
+            ep_id = (link_rec.get('origin') or {}).get('dossier_episode_id') if isinstance(link_rec, dict) else None
+            episode = (hand.parent.parent / 'episodes' / dossier.key(ep_id)) if ep_id else None
+            if episode is not None and not episode.is_dir():
+                episode = None
+            if episode is None and (hand.parent.parent / 'episodes').is_dir():
+                episode = next(
+                    (p.parent for p in sorted((hand.parent.parent / 'episodes').glob('episode_*/episode.json'))
+                     if load(p).get('hand_id') == hand.name),
+                    None,
+                )
+            if episode is None:
+                raise FileNotFoundError(rev_id)
+            rev_dir = episode / 'reviews' / dossier.key(rev_id)
+            if not rev_dir.is_dir():
+                rev_dir = episode / 'review_calls' / dossier.key(rev_id)
         if not rev_dir.is_dir():
             raise FileNotFoundError(str(rev_dir))
         rev_attempt = optional(rev_dir / 'attempt.json')

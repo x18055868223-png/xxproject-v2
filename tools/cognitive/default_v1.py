@@ -47,6 +47,37 @@ class DefaultCognitivePlugin:
     def render_evidence(self, source: Mapping[str, Any], context: Mapping[str, Any]) -> str:
         cases = source.get("cases") or []
         cards = source.get("cards") or []
+        try:
+            try:
+                from .. import astra_player_input_v1 as player_input
+            except ImportError:
+                import astra_player_input_v1 as player_input
+        except ImportError:
+            player_input = None
+
+        if player_input is not None and cases and len(cases) == len(cards):
+            by_side: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+            for case, card in zip(cases, cards):
+                side = str((card or {}).get("side") or "").lower()
+                if side in {"put", "call"} and isinstance(case, Mapping) and isinstance(card, Mapping):
+                    by_side[side] = (case, card)
+            if by_side:
+                put_case, put_card = by_side.get("put", (None, None))
+                call_case, call_card = by_side.get("call", (None, None))
+                try:
+                    return player_input.build_input(
+                        put_case,
+                        call_case,
+                        put_card,
+                        call_card,
+                        input_profile="p0_strict@1",
+                        absent_sides=source.get("absent_sides"),
+                    )
+                except player_input.HandNotDealt:
+                    raise
+                except (ValueError, KeyError, TypeError):
+                    pass
+
         lines = [f"# Hand Evidence ({context.get('dossier_id', '')} / {context.get('hand_id', '')})", ""]
         readiness = source.get("readiness_status")
         absent_sides = source.get("absent_sides")
@@ -65,8 +96,14 @@ class DefaultCognitivePlugin:
             c_key = (card or {}).get("contract_key") or ""
             idx = (card or {}).get("index_usd")
             lines.append(f"## {side} {c_key} (Index={idx})")
-            layers = (case or {}).get("layers") or {}
-            lines.append(json.dumps(layers, ensure_ascii=False, sort_keys=True))
+            raw_layers = (case or {}).get("layers") or {}
+            # Strip L8* recommendation/decision-path layers so raw engine outputs never leak into cognitive input.
+            safe_layers = (
+                {k: v for k, v in raw_layers.items() if not str(k).startswith("L8")}
+                if isinstance(raw_layers, Mapping)
+                else raw_layers
+            )
+            lines.append(json.dumps(safe_layers, ensure_ascii=False, sort_keys=True))
             lines.append("")
         return "\n".join(lines)
 

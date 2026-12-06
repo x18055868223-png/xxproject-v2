@@ -6766,6 +6766,8 @@ class AstraWorkbench:
             except Exception:
                 episode = None
         reasons = []
+        if not _LEGACY_V21_EXECUTION_ALLOWED:
+            reasons.append("v22_legacy_path_retired")
         if (isinstance(episode, Mapping) and episode.get("ai_shadow")
                 and (self.config.shadow_experiment or self.config.shadow_dossier_root is not None)):
             reasons.append("ai_shadow_hold_review_unified")

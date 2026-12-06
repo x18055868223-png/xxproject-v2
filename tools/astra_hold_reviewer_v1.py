@@ -8,14 +8,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 import argparse
-import gzip
 import json
 import os
 from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.request import Request, urlopen
 
 try:
     from . import astra_decision_seal_v1 as seal
@@ -40,6 +38,8 @@ HOLD_SYSTEM_PROMPT = (
 )
 # Aligned with ExecutionCoordinator ExecConfig.status_stale_age_ms (45s: covers 5s active / 30s+15s idle flush cadence).
 DEFAULT_MAX_STATUS_AGE_MS = contracts.ExecConfig().status_stale_age_ms
+DEFAULT_HOLD_REVIEW_COOLDOWN_MS = 30 * 60_000
+DEFAULT_STALE_STATUS_DEDUPE_MS = 300_000
 _P5_CHANNEL_MAX_AGE_MS = seal.P5_CHANNEL_MAX_AGE_MS
 _P5_REF_ID_RE = seal.P5_REF_ID_RE
 
@@ -48,14 +48,8 @@ class StaleExecStatusError(ValueError):
     """Raised when Coordinator `public_status.json` fails timestamp freshness validation."""
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+_atomic_write_bytes = seal.atomic_write_bytes
+_http_get_json = transport.http_get_json
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -418,7 +412,7 @@ def _fetch_incremental_market_context_detailed(
     base = (workbench_url or "").strip().rstrip("/")
     eff_now = int(now_ms if now_ms is not None else time.time() * 1000)
     if not base or base.lower() in {"none", "off"}:
-        return qualify_p5_incremental_evidence_with_diag(
+        items, diag = qualify_p5_incremental_evidence_with_diag(
             None,
             es_fill_at_ms=es_fill_at_ms,
             now_ms=eff_now,
@@ -426,18 +420,11 @@ def _fetch_incremental_market_context_detailed(
             workbench_ok=False,
             workbench_error="workbench_disabled",
         )
+        diag["prequalified"] = True
+        return items, diag
     try:
-        headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = Request(f"{base}/api/workbench", headers=headers, method="GET")
-        with urlopen(req, timeout=timeout_s) as resp:
-            raw_bytes = resp.read()
-            encoding = str(resp.headers.get("Content-Encoding") or "").lower()
-        if encoding == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
-            raw_bytes = gzip.decompress(raw_bytes)
-        view = json.loads(raw_bytes.decode("utf-8"))
-        return qualify_p5_incremental_evidence_with_diag(
+        view = _http_get_json(f"{base}/api/workbench", token=token, timeout_s=timeout_s)
+        items, diag = qualify_p5_incremental_evidence_with_diag(
             view,
             es_fill_at_ms=es_fill_at_ms,
             now_ms=eff_now,
@@ -445,9 +432,11 @@ def _fetch_incremental_market_context_detailed(
             workbench_ok=True,
             workbench_error=None,
         )
+        diag["prequalified"] = True
+        return items, diag
     except Exception as exc:
         err = f"{type(exc).__name__}:{exc}"[:240]
-        return qualify_p5_incremental_evidence_with_diag(
+        items, diag = qualify_p5_incremental_evidence_with_diag(
             None,
             es_fill_at_ms=es_fill_at_ms,
             now_ms=eff_now,
@@ -455,6 +444,8 @@ def _fetch_incremental_market_context_detailed(
             workbench_ok=False,
             workbench_error=err,
         )
+        diag["prequalified"] = True
+        return items, diag
 
 
 def _fetch_incremental_market_context(
@@ -478,6 +469,59 @@ def _fetch_incremental_market_context(
     return items
 
 
+def _latest_episode_review_evidence(hand_dir: Path, episode_id: str) -> dict[str, Any] | None:
+    reviews_dir = hand_dir / "reviews"
+    if not reviews_dir.is_dir():
+        return None
+    best: dict[str, Any] | None = None
+    best_key = (-1, "")
+    for ev_path in reviews_dir.glob("rev_*/evidence.json"):
+        try:
+            doc = json.loads(ev_path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, Mapping) or doc.get("exec_episode_id") != episode_id:
+            continue
+        dec_ms = doc.get("decided_at_ms")
+        if type(dec_ms) is not int:
+            continue
+        cand_key = (dec_ms, str(doc.get("review_id") or ev_path.parent.name))
+        if cand_key > best_key:
+            best_key = cand_key
+            best = dict(doc)
+    return best
+
+
+def _recent_identical_stale_event(
+    hand_dir: Path,
+    *,
+    exc: Exception,
+    now_ms: int,
+    dedupe_ms: int = DEFAULT_STALE_STATUS_DEDUPE_MS,
+) -> bool:
+    ev_dir = hand_dir / "events"
+    if not ev_dir.is_dir():
+        return False
+    target_err = f"{type(exc).__name__}:{exc}"[:240]
+    for ev_path in ev_dir.glob("hold_fail_*.json"):
+        try:
+            doc = json.loads(ev_path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, Mapping) or doc.get("kind") != "HOLD_REVIEW_FAILED":
+            continue
+        rec_ms = doc.get("recorded_at_ms")
+        body = doc.get("body") if isinstance(doc.get("body"), Mapping) else {}
+        if (
+            type(rec_ms) is int
+            and (now_ms - rec_ms) < dedupe_ms
+            and body.get("stage") == "stale_exec_status"
+            and str(body.get("error") or "") == target_err
+        ):
+            return True
+    return False
+
+
 def review_active_episode(
     *,
     episode: contracts.EpisodeState,
@@ -490,6 +534,8 @@ def review_active_episode(
     extra_evidence_summary: str = "",
     clock: Callable[[], int] | None = None,
     recheck_episode: Callable[[], contracts.EpisodeState | None] | None = None,
+    respect_cadence: bool = False,
+    cooldown_ms: int = DEFAULT_HOLD_REVIEW_COOLDOWN_MS,
 ) -> dict[str, Any]:
     """Run one typed P5 hold review for an active episode and write its P5 hand event."""
     if episode.cashflow_settled or episode.exit_latched:
@@ -511,6 +557,8 @@ def review_active_episode(
             extra_evidence_summary=extra_evidence_summary,
             clock=clock,
             recheck_episode=recheck_episode,
+            respect_cadence=respect_cadence,
+            cooldown_ms=cooldown_ms,
         )
     finally:
         lock_cm.__exit__(None, None, None)
@@ -528,6 +576,8 @@ def _review_active_episode_locked(
     extra_evidence_summary: str = "",
     clock: Callable[[], int] | None = None,
     recheck_episode: Callable[[], contracts.EpisodeState | None] | None = None,
+    respect_cadence: bool = False,
+    cooldown_ms: int = DEFAULT_HOLD_REVIEW_COOLDOWN_MS,
 ) -> dict[str, Any]:
     now_ms = int((clock or (lambda: time.time_ns() // 1_000_000))())
     review_id = seal.identity("rev", episode.episode_id, hand_dir.name, now_ms)
@@ -637,25 +687,69 @@ def _review_active_episode_locked(
     if pre_fail is not None:
         return pre_fail
 
-    wb_ok_arg = evidence_diag.get("workbench_ok") if isinstance(evidence_diag, Mapping) else None
-    wb_err_arg = str(evidence_diag.get("workbench_error") or "") if isinstance(evidence_diag, Mapping) else None
-    qualified_items, computed_diag = qualify_p5_incremental_evidence_with_diag(
-        qualified_evidence,
-        es_fill_at_ms=es_fill_ms,
-        now_ms=now_ms,
-        expiry_ms=episode.expiry_ms,
-        workbench_ok=wb_ok_arg,
-        workbench_error=wb_err_arg or None,
-    )
-    merged_diag = dict(computed_diag)
-    if isinstance(evidence_diag, Mapping):
-        if not qualified_items and isinstance(evidence_diag.get("channels"), Mapping) and evidence_diag["channels"]:
-            merged_diag["channels"] = dict(evidence_diag["channels"])
-        if not qualified_items and evidence_diag.get("reason"):
-            merged_diag["reason"] = str(evidence_diag["reason"])
+    if (
+        isinstance(evidence_diag, Mapping)
+        and evidence_diag.get("prequalified") is True
+        and evidence_diag.get("es_fill_at_ms") == es_fill_ms
+        and isinstance(qualified_evidence, Sequence)
+        and not isinstance(qualified_evidence, (str, bytes, bytearray))
+    ):
+        qualified_items = [dict(it) for it in qualified_evidence if isinstance(it, Mapping)]
+        merged_diag = {k: v for k, v in evidence_diag.items() if k != "prequalified"}
+    else:
+        wb_ok_arg = evidence_diag.get("workbench_ok") if isinstance(evidence_diag, Mapping) else None
+        wb_err_arg = str(evidence_diag.get("workbench_error") or "") if isinstance(evidence_diag, Mapping) else None
+        qualified_items, computed_diag = qualify_p5_incremental_evidence_with_diag(
+            qualified_evidence,
+            es_fill_at_ms=es_fill_ms,
+            now_ms=now_ms,
+            expiry_ms=episode.expiry_ms,
+            workbench_ok=wb_ok_arg,
+            workbench_error=wb_err_arg or None,
+        )
+        merged_diag = dict(computed_diag)
+        if isinstance(evidence_diag, Mapping):
+            if not qualified_items and isinstance(evidence_diag.get("channels"), Mapping) and evidence_diag["channels"]:
+                merged_diag["channels"] = dict(evidence_diag["channels"])
+            if not qualified_items and evidence_diag.get("reason"):
+                merged_diag["reason"] = str(evidence_diag["reason"])
     has_qualified = bool(qualified_items)
     evidence_status = "QUALIFIED" if has_qualified else "EVIDENCE_UNAVAILABLE"
     all_qualified_refs = [it["ref_id"] for it in qualified_items]
+
+    touch_now = touch_eval.get("status") == "CONFIRMED_TOUCHED"
+    touch_witness_ts = (
+        (touch_eval.get("witness_point") or {}).get("timestamp_ms")
+        if touch_now and isinstance(touch_eval.get("witness_point"), Mapping)
+        else None
+    )
+    if respect_cadence:
+        ep_slot = _latest_episode_review_evidence(hand_dir, episode.episode_id)
+        last_review_ms = ep_slot.get("decided_at_ms") if isinstance(ep_slot, Mapping) else None
+        last_touch_status = ep_slot.get("touch_status") if isinstance(ep_slot, Mapping) else None
+        last_tw_obj = ep_slot.get("touch_witness") if isinstance(ep_slot, Mapping) else None
+        last_tw_ts = last_tw_obj.get("timestamp_ms") if isinstance(last_tw_obj, Mapping) else None
+        last_refs = set(ep_slot.get("qualified_evidence_refs") or ()) if isinstance(ep_slot, Mapping) else set()
+        has_new_refs = bool(set(all_qualified_refs) - last_refs)
+        new_touch = bool(
+            touch_now
+            and (last_touch_status != "CONFIRMED_TOUCHED" or (touch_witness_ts is not None and touch_witness_ts != last_tw_ts))
+        )
+        eff_cooldown = max(0, int(cooldown_ms))
+        cooldown_elapsed = (
+            not isinstance(last_review_ms, int)
+            or eff_cooldown == 0
+            or (now_ms - last_review_ms) >= eff_cooldown
+        )
+        if not (cooldown_elapsed or new_touch or has_new_refs):
+            return {
+                "status": "SKIPPED_COOLDOWN",
+                "episode_id": episode.episode_id,
+                "hand_id": hand_dir.name,
+                "last_review_at_ms": last_review_ms,
+                "cooldown_ms": eff_cooldown,
+                "remaining_ms": max(0, eff_cooldown - (now_ms - last_review_ms)),
+            }
     clean_extra_ev = str(extra_evidence_summary or "").strip()
     if qualified_items:
         manifest_lines = [
@@ -769,6 +863,11 @@ def _review_active_episode_locked(
             _atomic_write_json(rev_dir / "evidence.json", evidence_doc)
             _atomic_write_json(ev_dir / f"{ev_id}.json", ev_payload)
 
+    # Post-LLM applicability & freshness guard before persisting any HOLD, UNKNOWN, or REVOKE decision.
+    post_fail = _run_live_recheck("post_llm_status_changed")
+    if post_fail is not None:
+        return post_fail
+
     if verdict == "HOLD":
         ev_id = f"hold_{review_id}_{fin_ms}"
         hold_verified = not (position_scope == "POST_ES_POSITION" and not has_qualified)
@@ -820,11 +919,6 @@ def _review_active_episode_locked(
             "verdict": "UNKNOWN",
             "evidence_status": evidence_status,
         }
-
-    # Post-LLM applicability & freshness guard before writing AI_REVOKE.
-    post_fail = _run_live_recheck("post_llm_status_changed")
-    if post_fail is not None:
-        return post_fail
 
     # REVOKE: strict dual-proof + qualified post-ES evidence + frozen-C clause binding
     ev_id = f"revoke_{review_id}_{fin_ms}"
@@ -1057,6 +1151,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deribit-base-url", default=None)
     parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
+    parser.add_argument(
+        "--cooldown-ms",
+        type=int,
+        default=int(os.environ.get("ASTRA_HOLD_REVIEW_COOLDOWN_MS") or 0),
+    )
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--allow-pre-es", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1077,36 +1178,41 @@ def main(argv: list[str] | None = None) -> int:
                     stale_hand = Path(args.dossier_root) / "dossiers" / str(act["dossier_id"]) / "hands" / str(act["hand_id"])
                     if stale_hand.is_dir():
                         st_now = int(time.time() * 1000)
-                        st_ep = contracts.EpisodeState(
-                            episode_id=str(act["episode_id"]),
-                            env=str(act.get("env") or ""),
-                            subaccount_id=str(raw_st.get("subaccount_id") or ""),
-                            dossier_id=str(act["dossier_id"]),
-                            hand_id=str(act["hand_id"]),
-                            p5_episode_id=str(act.get("p5_episode_id") or ""),
-                            side=str(act.get("side") or "put"),
-                            short_instrument=str(act.get("short_instrument") or ""),
-                            long_instrument=str(act.get("long_instrument") or ""),
-                            short_strike_usd=contracts.D("0"),
-                            long_strike_usd=contracts.D("0"),
-                            expiry_ms=int(act.get("expiry_ms") or 0),
-                            contract_hash="",
-                            phase=contracts.LifecyclePhase.TP_MANAGED,
-                            created_at_ms=int(act.get("created_at_ms") or 0),
-                            decided_at_ms=int(act.get("decided_at_ms") or 0),
-                            link_recorded_at_ms=0,
-                            auth_epoch=0,
-                            target_qty_btc=contracts.D("0.1"),
-                            entry_spot_usd=contracts.D("0"),
-                        )
-                        _record_hold_review_failure(
-                            stale_hand,
-                            episode=st_ep,
-                            review_id=seal.identity("rev", st_ep.episode_id, stale_hand.name, st_now),
-                            stage="stale_exec_status",
-                            exc=exc,
-                            now_ms=st_now,
-                        )
+                        try:
+                            with seal.hand_exclusive_lock(stale_hand / "reviews", timeout_s=0.0):
+                                if not _recent_identical_stale_event(stale_hand, exc=exc, now_ms=st_now):
+                                    st_ep = contracts.EpisodeState(
+                                        episode_id=str(act["episode_id"]),
+                                        env=str(act.get("env") or ""),
+                                        subaccount_id=str(raw_st.get("subaccount_id") or ""),
+                                        dossier_id=str(act["dossier_id"]),
+                                        hand_id=str(act["hand_id"]),
+                                        p5_episode_id=str(act.get("p5_episode_id") or ""),
+                                        side=str(act.get("side") or "put"),
+                                        short_instrument=str(act.get("short_instrument") or ""),
+                                        long_instrument=str(act.get("long_instrument") or ""),
+                                        short_strike_usd=contracts.D("0"),
+                                        long_strike_usd=contracts.D("0"),
+                                        expiry_ms=int(act.get("expiry_ms") or 0),
+                                        contract_hash="",
+                                        phase=contracts.LifecyclePhase.TP_MANAGED,
+                                        created_at_ms=int(act.get("created_at_ms") or 0),
+                                        decided_at_ms=int(act.get("decided_at_ms") or 0),
+                                        link_recorded_at_ms=0,
+                                        auth_epoch=0,
+                                        target_qty_btc=contracts.D("0.1"),
+                                        entry_spot_usd=contracts.D("0"),
+                                    )
+                                    _record_hold_review_failure(
+                                        stale_hand,
+                                        episode=st_ep,
+                                        review_id=seal.identity("rev", st_ep.episode_id, stale_hand.name, st_now),
+                                        stage="stale_exec_status",
+                                        exc=exc,
+                                        now_ms=st_now,
+                                    )
+                        except BlockingIOError:
+                            pass
             except Exception:
                 pass
             print(
@@ -1153,6 +1259,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "DRY_RUN", "episode_id": ep.episode_id, "hand_id": ep.hand_id}, ensure_ascii=False))
         return 0
 
+    if not args.allow_pre_es and _position_scope(ep) == "PRE_ES_ENTRY":
+        print(
+            json.dumps(
+                {"status": "SKIPPED_PRE_ES", "episode_id": ep.episode_id, "hand_id": ep.hand_id},
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
     llm_config = transport.load_llm_config_from_env()
     if not llm_config.get("endpoint"):
         print(json.dumps({"status": "LLM_UNCONFIGURED", "episode_id": ep.episode_id}, ensure_ascii=False))
@@ -1163,9 +1278,15 @@ def main(argv: list[str] | None = None) -> int:
         cooldown_path=args.cooldown_file,
     )
     fetch_now_ms = int(time.time() * 1000)
+    es_fill_ref_ms = ep.m1_entry_at_ms or ep.entry_closed_at_ms
+    chart_range = (
+        "2d"
+        if (isinstance(es_fill_ref_ms, int) and es_fill_ref_ms > 0 and (fetch_now_ms - es_fill_ref_ms) > (22 * 3_600_000))
+        else "1d"
+    )
     try:
         spot_usd = client.get_index_price("btc_usd")
-        index_points = client.get_index_chart_data("btc_usd", "1d")
+        index_points = client.get_index_chart_data("btc_usd", chart_range)
         if spot_usd <= 0 or not index_points:
             raise ValueError("empty_or_invalid_deribit_index_data")
     except Exception as exc:
@@ -1183,8 +1304,9 @@ def main(argv: list[str] | None = None) -> int:
     wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
     qual_ev, ev_diag = _fetch_incremental_market_context_detailed(
         args.workbench_url,
-        es_fill_at_ms=ep.m1_entry_at_ms or ep.entry_closed_at_ms,
+        es_fill_at_ms=es_fill_ref_ms,
         expiry_ms=ep.expiry_ms,
+        now_ms=fetch_now_ms,
         token=wb_token,
         timeout_s=15.0,
     )
@@ -1197,6 +1319,8 @@ def main(argv: list[str] | None = None) -> int:
         qualified_evidence=qual_ev,
         evidence_diag=ev_diag,
         recheck_episode=recheck_fn,
+        respect_cadence=(not args.force) and int(args.cooldown_ms) > 0,
+        cooldown_ms=int(args.cooldown_ms),
     )
     print(json.dumps(res, ensure_ascii=False))
     return 0

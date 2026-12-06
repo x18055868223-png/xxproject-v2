@@ -12,12 +12,12 @@ from copy import deepcopy
 import datetime as dt
 import gzip
 import json
+import math
 import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
 try:
     from . import astra_decision_seal_v1 as seal
@@ -31,20 +31,13 @@ except ImportError:
     import astra_market_snapshot_v1 as market_snap
 
 
-DEFAULT_DEAL_RETRY_BUDGET_MS = 300_000
+DEFAULT_DEAL_RETRY_BUDGET_MS = 900_000
 DEFAULT_NTP_MAX_SKEW_MS = 5_000
 MIN_DEAL_DTE_MS = 30 * 60_000
 DAY_MS = 86_400_000
 
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{time.time_ns()}")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+_atomic_write_bytes = seal.atomic_write_bytes
+_http_get_json = transport.http_get_json
 
 
 def _read_json(path: Path) -> Any:
@@ -137,12 +130,46 @@ def _reduce_and_seal_saved_reply(
         response_obj = instruction.unwrap_terminal_response(raw_text)
         judgment, cond_plan = instruction.reduce_response(response_obj, catalog)
     except Exception as exc:
+        err_code = str(getattr(exc, "code", None) or "DELIVERY_PROTOCOL_ERROR")
+        retryable = err_code in {"OUTPUT_TRUNCATED", "PROVIDER_INCOMPLETE"}
+        bundle_dir = hand_dir / "responses" / seal.key(attempt_id)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        req_bytes = seal.encode(dict(request_payload))
+        raw_bytes = raw_text.encode("utf-8")
+        _atomic_write_bytes(bundle_dir / "request.json", req_bytes)
+        _atomic_write_bytes(bundle_dir / "response.raw", raw_bytes)
+        id_doc = _read_optional(hand_dir / "evidence" / "identity.json")
+        expected_input_sha = str(id_doc.get("input_sha256") or "") if isinstance(id_doc, Mapping) else ""
+        packet_hash = str(request_payload.get("packet_hash") or expected_input_sha)
+        req_ts = request_payload.get("requested_at_ms")
+        eff_requested = int(req_ts) if isinstance(req_ts, int) and not isinstance(req_ts, bool) else int(decided_at_ms)
+        failed_attempt: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "hand_id": hand_dir.name,
+            "status": "PARSE_FAILED",
+            "parser": seal.VERDICT_SEAL,
+            "verdict_interface": instruction.INTERFACE,
+            "error_code": err_code,
+            "error": str(exc)[:500],
+            "retryable": retryable,
+            "raw_sha256": seal.sha(raw_bytes),
+            "request_sha256": seal.sha(req_bytes),
+            "input_sha256": packet_hash,
+            "configuration_id": configuration_id,
+            "requested_at_ms": eff_requested,
+            "decided_at_ms": int(decided_at_ms),
+            "recorded_at_ms": int(recorded_at_ms),
+            "channel": "API_AUTO",
+            "model": model,
+        }
+        _atomic_write_bytes(bundle_dir / "attempt.json", seal.encode(failed_attempt))
         return {
             "status": "PARSE_FAILED",
             "hand_id": hand_dir.name,
             "attempt_id": attempt_id,
-            "error_code": getattr(exc, "code", "DELIVERY_PROTOCOL_ERROR"),
+            "error_code": err_code,
             "error": str(exc),
+            "retryable": retryable,
         }
     dec = _seal_attempt_and_decision(
         hand_dir,
@@ -339,12 +366,13 @@ def _frozen_evidence_dir_write(
         return hand_dir
 
     ctx = {"dossier_id": dossier_id, "hand_id": hand_id, "expiry_ms": expiry_ms, "now_ms": now_ms}
-    ev_dir = hand_dir / "evidence"
-    ev_dir.mkdir(parents=True, exist_ok=True)
-    # Serialize frozen source BEFORE calling plugin.render_evidence(deepcopy(...)) so plugins cannot mutate contracts.
+    # Serialize frozen source BEFORE calling plugin.render_evidence(deepcopy(...)) so plugins cannot mutate contracts,
+    # and run render_evidence BEFORE creating directories so HandNotDealt exits cleanly with zero residue.
     source_bytes = seal.encode(dict(source))
     rendered = str(plugin.render_evidence(deepcopy(dict(source)), ctx))
     input_bytes = rendered.encode("utf-8")
+    ev_dir = hand_dir / "evidence"
+    ev_dir.mkdir(parents=True, exist_ok=True)
     in_sha = seal.sha(input_bytes)
     src_sha = seal.sha(source_bytes)
     identity_doc = {
@@ -393,16 +421,30 @@ def _due_scheduled_slots(schedule_doc: Mapping[str, Any] | None, now_ms: int) ->
     return out
 
 
-def _http_get_json(url: str, *, token: str = "", timeout_s: float = 15.0) -> Any:
-    headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = Request(url, headers=headers, method="GET")
-    with urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read()
-        if (resp.headers.get("Content-Encoding") or "").strip().lower() == "gzip" or raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
-        return json.loads(raw.decode("utf-8"))
+def _extract_case_index_usd(case: Mapping[str, Any]) -> float | None:
+    """Resolve authoritative BTC spot/index price from real `case_file@0.1` layers."""
+    l1_e = seal.extract_case_entry(case, "L1.economics").get("values") or {}
+    l2_b = seal.extract_case_entry(case, "L2.book").get("values") or {}
+    l2_short = l2_b.get("short") if isinstance(l2_b, Mapping) else {}
+    l2_s_vals = (
+        l2_short.get("values") if isinstance(l2_short, Mapping) and isinstance(l2_short.get("values"), Mapping) else l2_short
+    ) or {}
+    l0_cs = seal.extract_case_entry(case, "L0.cross_section").get("values") or {}
+    l0_anchor = l0_cs.get("anchor") if isinstance(l0_cs, Mapping) else {}
+    l0_fmz = seal.extract_case_entry(case, "L0.fmz_fact").get("values") or {}
+    l2_q = seal.extract_case_entry(case, "L2.quote").get("values") or {}
+    candidates = (
+        l1_e.get("valuation_spot_usd") if isinstance(l1_e, Mapping) else None,
+        l2_s_vals.get("index_price") if isinstance(l2_s_vals, Mapping) else None,
+        l0_anchor.get("price_usd") if isinstance(l0_anchor, Mapping) else None,
+        l0_fmz.get("current_price_usd") if isinstance(l0_fmz, Mapping) else None,
+        l2_q.get("index_usd") if isinstance(l2_q, Mapping) else None,
+        case.get("index_usd"),
+    )
+    for val in candidates:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0:
+            return float(val)
+    return None
 
 
 def _collect_scheduled_market_cases(
@@ -414,6 +456,8 @@ def _collect_scheduled_market_cases(
     workbench_url: str | None,
     workbench_token: str = "",
     plan_doc: Mapping[str, Any] | None = None,
+    clock: Callable[[], int] | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Gather & qualify foreground put/call (or proven single-side) cases under authoritative Plan rules."""
     cases_by_side: dict[str, dict[str, Any]] = {}
@@ -433,16 +477,14 @@ def _collect_scheduled_market_cases(
                             continue
                         # Keep only cases that pass single-side strict qualification for this slot/expiry
                         # so stale or wrong-expiry archive files never shadow fresh read-only Workbench cases.
-                        probe = market_snap.qualify_foreground_deal_pair(
-                            {side: loaded},
-                            absent_sides={("call" if side == "put" else "put"): {"status": "probe", "reason": "probe"}},
+                        if market_snap.qualify_archive_single_side(
+                            loaded,
+                            side=side,
                             target_expiry_ms=expiry_ms,
                             slot_ms=slot_ms,
                             now_ms=now_ms,
-                            allow_single_side=True,
                             plan=plan_doc,
-                        )
-                        if probe.get("ready"):
+                        ):
                             built_ts = int((loaded.get("build") or {}).get("built_at_ms") or 0)
                             asof_ts = int(loaded.get("asof_ms") or 0)
                             cand_key = (built_ts, asof_ts, match_path.name)
@@ -477,58 +519,56 @@ def _collect_scheduled_market_cases(
                         if isinstance(case_doc, dict):
                             cases_by_side[side] = case_doc
                 if len(cases_by_side) < 2:
+                    view_now_ms = max(now_ms, int(clock())) if clock is not None else now_ms
                     proven_abs = market_snap.extract_proven_absent_sides_from_view(
                         view,
                         target_expiry_ms=expiry_ms,
                         slot_ms=slot_ms,
-                        now_ms=now_ms,
+                        now_ms=view_now_ms,
                     )
                     for abs_side, proof in proven_abs.items():
                         if abs_side not in cases_by_side:
                             absent_sides[abs_side] = proof
-        except Exception:
-            pass
+        except Exception as exc:
+            if diagnostics is not None:
+                diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
 
     if not cases_by_side:
         return None
+    eval_now_ms = max(now_ms, int(clock())) if clock is not None else now_ms
     qual = market_snap.qualify_foreground_deal_pair(
         cases_by_side,
         absent_sides=absent_sides or None,
         target_expiry_ms=expiry_ms,
         slot_ms=slot_ms,
-        now_ms=now_ms,
+        now_ms=eval_now_ms,
         allow_single_side=bool(absent_sides),
         plan=plan_doc,
     )
     if not qual.get("ready"):
+        if diagnostics is not None:
+            diagnostics["qualification_failed"] = list(qual.get("reason_codes") or [])
         return None
     cases_list = [qual["cases"][s] for s in ("put", "call") if s in qual["cases"]]
     cards_list: list[dict[str, Any]] = []
     for case in cases_list:
         l1_c = seal.extract_case_entry(case, "L1.contract").get("values") or {}
         side_str = str(l1_c.get("side") or "")
-        card_stub = {
+        card = {
             "schema": "level_card@0.1",
-            "case_id": case.get("case_id"),
+            "case_id": case["case_id"],
             "side": side_str,
             "expiry_ms": l1_c.get("expiry_ms"),
             "contract_key": f"{l1_c.get('short_instrument')}|{l1_c.get('long_instrument')}",
+            "read_at_ms": (case.get("build") or {}).get("built_at_ms") or eval_now_ms,
+            "index_usd": _extract_case_index_usd(case),
         }
-        contract, _ = seal.extract_source_contract({"cases": [case], "cards": [card_stub]}, side_str)
-        l2_q = seal.extract_case_entry(case, "L2.quote").get("values") or {}
-        cards_list.append({
-            "schema": "level_card@0.1",
-            "case_id": case["case_id"],
-            "side": contract["side"],
-            "expiry_ms": contract["expiry_ms"],
-            "contract_key": f"{contract['short_instrument']}|{contract['long_instrument']}",
-            "read_at_ms": (case.get("build") or {}).get("built_at_ms") or now_ms,
-            "index_usd": l2_q.get("index_usd") or case.get("index_usd"),
-        })
+        seal.extract_source_contract({"cases": [case], "cards": [card]}, side_str)
+        cards_list.append(card)
     out_doc: dict[str, Any] = {
         "cases": cases_list,
         "cards": cards_list,
-        "received_at_ms": now_ms,
+        "received_at_ms": eval_now_ms,
         "source": "deal_runner_foreground_market",
         "readiness_status": qual["readiness_status"],
     }
@@ -658,6 +698,19 @@ def _advance_hand_locked(
             partial_path = call_dir / "partial_reply.json"
             not_sent_path = call_dir / "not_sent.json"
             if reply_path.exists():
+                existing_att = _read_optional(hand_dir / "responses" / seal.key(call_dir.name) / "attempt.json")
+                if isinstance(existing_att, dict) and existing_att.get("status") == "PARSE_FAILED":
+                    if existing_att.get("retryable") is True:
+                        rejected_attempts += 1
+                        continue
+                    return {
+                        "status": "PARSE_FAILED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "error_code": existing_att.get("error_code"),
+                        "error": existing_att.get("error"),
+                        "retryable": False,
+                    }
                 reply_doc = _read_optional(reply_path) if reply_path.is_file() else None
                 req_doc = _read_optional(req_path) if req_path.is_file() else None
                 if not (isinstance(reply_doc, dict) and isinstance(reply_doc.get("text"), str) and isinstance(req_doc, dict)):
@@ -688,7 +741,7 @@ def _advance_hand_locked(
                     attempt_id=call_dir.name,
                     model=str(reply_doc.get("model") or req_doc.get("model") or ""),
                     configuration_id=seal.identity("cfg", prompt_spec.get("prompt_version", "v22"), req_doc.get("model")),
-                    decided_at_ms=int(reply_doc.get("received_at_ms") or now_ms),
+                    decided_at_ms=int(reply_doc.get("received_at_ms") or reply_doc.get("decided_at_ms") or now_ms),
                     recorded_at_ms=now_ms,
                     request_payload=req_doc,
                     raw_text=reply_doc["text"],
@@ -768,7 +821,7 @@ def _advance_hand_locked(
         "endpoint": endpoint,
         "parameters": {
             "reasoning_effort": str(llm_config.get("reasoning_effort", "high")),
-            "max_tokens": int(llm_config.get("max_tokens", 16_000)),
+            "max_tokens": int(llm_config.get("max_tokens", 32_768)),
         },
         "messages": [
             {"role": "system", "content": sys_prompt},
@@ -800,7 +853,7 @@ def _advance_hand_locked(
         reply = instruction.post_response(
             request_payload,
             str(llm_config.get("api_key") or ""),
-            timeout=float(llm_config.get("timeout_s", 360.0)),
+            timeout=float(llm_config.get("timeout_s", transport.DEFAULT_TIMEOUT_S)),
             idle_timeout=float(llm_config.get("idle_timeout_s", transport.DEFAULT_IDLE_TIMEOUT_S)),
             on_partial=_on_partial,
             receipt_clock=clock or (lambda: time.time_ns() // 1_000_000),
@@ -808,10 +861,10 @@ def _advance_hand_locked(
     except Exception as exc:
         err_code = getattr(exc, "code", None)
         http_status = getattr(exc, "code", None) if isinstance(getattr(exc, "code", None), int) else None
-        if http_status in {400, 401, 403}:
+        if http_status in {400, 401, 403, 404, 405, 422}:
             delivery_state = "PROVIDER_PERMANENT_REJECTED"
             res_status = "PROVIDER_PERMANENT_REJECTED"
-        elif http_status is not None and 400 <= http_status < 500 and http_status != 408:
+        elif http_status in {429, 503, 529}:
             delivery_state = "PROVIDER_REJECTED"
             res_status = "RETRYABLE_FAILURE"
         else:
@@ -1092,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
     for slot_ms, expiry_ms, did, hid, hdir in scheduled_new:
         try:
+            mkt_diag: dict[str, Any] = {}
             src_doc = _collect_scheduled_market_cases(
                 slot_ms=slot_ms,
                 expiry_ms=expiry_ms,
@@ -1100,9 +1154,14 @@ def main(argv: list[str] | None = None) -> int:
                 workbench_url=args.workbench_url,
                 workbench_token=wb_token,
                 plan_doc=plan_doc,
+                clock=lambda: int(time.time() * 1000),
+                diagnostics=mkt_diag,
             )
             if src_doc is None:
-                results.append({"status": "SCHEDULE_MARKET_NOT_READY", "hand_id": hid, "dossier_id": did})
+                entry: dict[str, Any] = {"status": "SCHEDULE_MARKET_NOT_READY", "hand_id": hid, "dossier_id": did}
+                if mkt_diag:
+                    entry["diagnostics"] = mkt_diag
+                results.append(entry)
                 continue
             results.append(
                 freeze_and_advance_hand(
@@ -1123,7 +1182,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         except Exception as exc:
-            results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
+            st_name = "HAND_NOT_DEALT_EVENT" if type(exc).__name__ == "HandNotDealt" else "ERROR"
+            results.append({"status": st_name, "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
     for hand_dir in targets:
         try:
             exp_doc = _read_optional(hand_dir / "expected.json") or {}
@@ -1137,6 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
                     check_ntp=bool(args.check_ntp),
                     retry_budget_ms=int(args.retry_budget_ms),
                     include_cognitive_notes=include_notes,
+                    lock_timeout_s=5.0,
                 )
             )
         except Exception as exc:

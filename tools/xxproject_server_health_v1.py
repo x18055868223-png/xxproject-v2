@@ -505,7 +505,6 @@ def _check_systemd_units(
     release_dir: Path | None,
     *,
     include_execution: bool = False,
-    expected_exec_mode: str = "SHADOW_ONLY",
     systemd_dir: Path | None = None,
 ) -> dict[str, Any]:
     if os.name == "nt":
@@ -518,7 +517,7 @@ def _check_systemd_units(
     unit_etc_dir = systemd_dir or Path("/etc/systemd/system")
     expected_timers = MANAGED_TIMERS if is_v22 else V21_MANAGED_TIMERS
     forbidden_timers = V21_RETIRED_TIMERS if is_v22 else V22_ONLY_TIMERS
-    expected_oneshots = V22_ONLY_SERVICES if is_v22 else ()
+    expected_oneshots = tuple(t[:-len(".timer")] + ".service" for t in MANAGED_TIMERS) if is_v22 else ()
     forbidden_services = V21_RETIRED_SERVICES if is_v22 else V22_ONLY_SERVICES
     daemons: dict[str, Any] = {}
     timers: dict[str, str] = {}
@@ -638,7 +637,32 @@ def _check_player_plan(
         "effective_at_ms": data.get("effective_at_ms"),
         "mode": data.get("mode"),
         "execution_allowed": False,
+        "plan_authority": "cognitive_non_executing",
         "dossier_root_checked": bool(compat.get("dossier_root_checked")),
+    }
+
+
+def check_cognitive_spec(release_root: Path) -> dict[str, Any]:
+    """Verify V2.2 `deploy/cognitive/active.json` JSON validity and bundled plugin entrypoint."""
+    spec_path = release_root / "deploy" / "cognitive" / "active.json"
+    spec, err = _read_json_file(spec_path)
+    if spec is None:
+        return {"ok": False, "reason": f"cognitive_spec_{err}", "path": str(spec_path)}
+    plugin = str(spec.get("plugin") or "").strip()
+    if not plugin or "/" in plugin or "\\" in plugin or ".." in plugin:
+        return {"ok": False, "reason": "cognitive_plugin_invalid", "plugin": plugin}
+    plugin_py = release_root / "tools" / "cognitive" / f"{plugin}.py"
+    if not plugin_py.is_file():
+        return {"ok": False, "reason": "cognitive_plugin_missing", "plugin": plugin, "path": str(plugin_py)}
+    prompt_rel = str(spec.get("prompt_file") or "").strip()
+    if prompt_rel:
+        if prompt_rel.startswith("/") or ".." in Path(prompt_rel).parts or not (release_root / prompt_rel).is_file():
+            return {"ok": False, "reason": "cognitive_prompt_file_missing", "prompt_file": prompt_rel}
+    return {
+        "ok": True,
+        "plugin": plugin,
+        "version": spec.get("version"),
+        "prompt_file": prompt_rel or None,
     }
 
 
@@ -735,7 +759,7 @@ def _check_execution_status(
     health = str(payload.get("health") or "")
     if health in {"DEGRADED", "STALE", "NAKED_SHORT_BREACH", "DISCONNECTED", "WRITE_DISABLED", "HALTED"}:
         return {"ok": False, "reason": f"execution_unhealthy:{health}", "health": health}
-    if health not in {"OK", "SHADOW_IDLE", "HEALTHY"}:
+    if health not in {"OK", "SHADOW_IDLE"}:
         return {"ok": False, "reason": f"execution_health_unrecognized:{health or 'empty'}", "health": health}
 
     ep_alerts = [str(a) for a in ((active or {}).get("alerts") or ())]
@@ -868,11 +892,12 @@ def run_health_check(
             )
     if release_dir is not None and (require_release_manifest or (release_dir / "RELEASE_MANIFEST.json").exists()):
         checks["release_manifest"] = check_release_manifest(release_dir)
+    if release_dir is not None and (release_dir / "tools" / "astra_deal_runner_v1.py").is_file():
+        checks["cognitive_spec"] = check_cognitive_spec(release_dir)
     if require_systemd and not skip_systemd:
         checks["systemd_units"] = _check_systemd_units(
             release_dir,
             include_execution=bool(exec_path_eff is not None),
-            expected_exec_mode=expected_exec_mode or "SHADOW_ONLY",
         )
 
     ok = all(item.get("ok") is True for item in checks.values())

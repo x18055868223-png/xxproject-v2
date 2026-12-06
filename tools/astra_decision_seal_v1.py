@@ -20,6 +20,12 @@ import time
 from typing import Any
 
 
+try:
+    from .astra_player_condition_v1 import CONTRACT_FIELDS
+except ImportError:
+    from astra_player_condition_v1 import CONTRACT_FIELDS
+
+
 VERDICT_SEAL = "financial-verdict-frozen@1"
 VERDICT_INTERFACE = "financial-instruction@2"
 DECISION_FIELDS = (
@@ -32,18 +38,6 @@ DECISION_FIELDS = (
     "recorded_at_ms",
     "channel",
     "model",
-)
-CONTRACT_FIELDS = (
-    "venue",
-    "underlying",
-    "settlement_currency",
-    "quantity_btc",
-    "side",
-    "short_instrument",
-    "long_instrument",
-    "short_strike_usd",
-    "long_strike_usd",
-    "expiry_ms",
 )
 VALID_M1_INVALIDATIONS = frozenset({"new_entry", "entry_not_returned"})
 HAND_LOCK_FILENAME = ".writer.lock"
@@ -146,6 +140,24 @@ def encode(value: Any) -> bytes:
     return (
         json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
     ).encode("utf-8")
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically via temporary file + fsync + replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{os.getpid()}-{time.time_ns() & 0xffffffff}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def key(value: str) -> str:
@@ -333,7 +345,9 @@ def extract_source_contract(source: Mapping[str, Any], side: str) -> tuple[dict[
     econ_vals = extract_case_entry(case, "L1.economics").get("values")
     c_ref: Decimal | None = None
     if isinstance(econ_vals, Mapping):
-        c_ref = _opt_decimal(econ_vals.get("net_credit_after_entry_fee_btc"))
+        c_net = _opt_decimal(econ_vals.get("net_credit_after_entry_fee_btc"))
+        if c_net is not None and qty > 0:
+            c_ref = (c_net / qty).quantize(Decimal("0.00000001"))
     return {k: contract[k] for k in CONTRACT_FIELDS if k in contract}, c_ref
 
 

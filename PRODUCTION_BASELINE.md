@@ -1,5 +1,9 @@
 # PRODUCTION_BASELINE — `xx-eu` Host Layout, Inheritance & Cutover Procedure
 
+## V2.2.5 Upgrade, Consolidation & Permission Boundary (Stage 1 Local Closure Verified)
+
+- **Production Status**: Stage 1 local V2.2.5 closure is verified with **0 failed** across all 18 Stage-1 suites + `tests/test_v225_closure_hardening.py` (`228 passed, 1 skipped in 361.38s`), 5 promoted suites (`52 passed in 48.20s`), and portable Areas 1/3/4 (`11 passed, 6 deselected in 4.54s`). `deploy_release.py` and `xxproject_server_health_v1.py` enforce shared tarball security-invariant validation, same-gen `--force-active-rollback` SQLite auditing, rollback plan compatibility, `--mode LIVE|SHADOW_ONLY` permission verification (`linux_security_verify.sh`), `deploy/cognitive/active.json` checks, and full 9-timer V2.2 verification (`astra-hold-reviewer.service --cooldown-ms 1800000`, `astra-kpf-light.service TimeoutStartSec=300`, cleaned `astra-deal-runner`/`settle`/`workbench` unit env).
+
 ## V2.2.4 Upgrade, Rollback & Permission Boundary (Stage 1 Local Closure Complete; Stage 2 Live `xx-eu` Cutover Pending)
 
 - **Production Status**: Stage 1 local V2.2.4 closure (`223 passed, 1 skipped, 0 failed` across 18 active suites) is verified; `xx-eu` live production was **not modified or cut over** during Stage 1. Stage 2 live `xx-eu` cutover runs only after Stage 1 handoff via explicit operator command during the quiet window (`08:35 UTC – 15:50 UTC`).

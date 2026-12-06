@@ -30,9 +30,9 @@ if __package__:
         PolicyAction,
         StepResult,
         ceil_1e8,
-        classify_trade_attribution,
-        classify_tx_log_attribution,
+        collect_episode_venue_ledgers,
         compute_contract_hash,
+        contract_hash_for_contract,
         compute_ep_max_price,
         compute_episode_expiry_settlement,
         compute_es_floor_price,
@@ -74,9 +74,9 @@ else:
         PolicyAction,
         StepResult,
         ceil_1e8,
-        classify_trade_attribution,
-        classify_tx_log_attribution,
+        collect_episode_venue_ledgers,
         compute_contract_hash,
+        contract_hash_for_contract,
         compute_ep_max_price,
         compute_episode_expiry_settlement,
         compute_es_floor_price,
@@ -144,16 +144,7 @@ def classify_p5_revoke_for_episode(
             and p5_contract.episode_id == episode.p5_episode_id
         )
         if identity_ok and p5_contract.facts_readable:
-            expected_chash = compute_contract_hash(
-                dossier_id=p5_contract.dossier_id,
-                hand_id=p5_contract.hand_id,
-                p5_episode_id=p5_contract.episode_id,
-                decision_sha256=p5_contract.decision_sha256,
-                condition_sha256=p5_contract.condition_sha256,
-                short_instrument=p5_contract.short_instrument,
-                long_instrument=p5_contract.long_instrument,
-                expiry_ms=p5_contract.expiry_ms,
-            )
+            expected_chash = contract_hash_for_contract(p5_contract)
             identity_ok = (
                 p5_contract.side == episode.side
                 and p5_contract.short_instrument == episode.short_instrument
@@ -320,16 +311,7 @@ def check_new_exposure_permission(
         if not p5_contract.facts_readable:
             return ExposurePermission(False, "P5_FACTS_UNREADABLE", halt_entry=True)
         if episode is not None:
-            expected_hash = compute_contract_hash(
-                dossier_id=p5_contract.dossier_id,
-                hand_id=p5_contract.hand_id,
-                p5_episode_id=p5_contract.episode_id,
-                decision_sha256=p5_contract.decision_sha256,
-                condition_sha256=p5_contract.condition_sha256,
-                short_instrument=p5_contract.short_instrument,
-                long_instrument=p5_contract.long_instrument,
-                expiry_ms=p5_contract.expiry_ms,
-            )
+            expected_hash = contract_hash_for_contract(p5_contract)
             if (
                 p5_contract.hand_id != episode.hand_id
                 or p5_contract.dossier_id != episode.dossier_id
@@ -369,16 +351,7 @@ def check_new_exposure_permission(
                 reval_min_ms = max(p5_contract.decided_at_ms, p5_contract.link_recorded_at_ms)
             entry_deadline_ms = anchor_ms + config.max_decision_age_ms
             if not (orig_dec_ok and orig_link_ok):
-                expected_chash = compute_contract_hash(
-                    dossier_id=p5_contract.dossier_id,
-                    hand_id=p5_contract.hand_id,
-                    p5_episode_id=p5_contract.episode_id,
-                    decision_sha256=p5_contract.decision_sha256,
-                    condition_sha256=p5_contract.condition_sha256,
-                    short_instrument=p5_contract.short_instrument,
-                    long_instrument=p5_contract.long_instrument,
-                    expiry_ms=p5_contract.expiry_ms,
-                )
+                expected_chash = contract_hash_for_contract(p5_contract)
                 reval_ts = p5_contract.entry_revalidated_at_ms
                 reval_age = (now_ms - reval_ts) if reval_ts is not None else None
                 reval_valid_identity = bool(
@@ -553,100 +526,21 @@ def _collect_episode_trade_and_stage1_ledgers(
     dict[str, Decimal],
 ]:
     """Build deduplicated episode-attributed trade maps & Stage-1 expiry totals for UNKNOWN verification."""
-    cmd_by_lbl = {c.label: c for c in commands}
-    cmd_by_oid = {c.venue_order_id: c for c in commands if c.venue_order_id}
-    trades_by_tid: dict[str, dict[str, Any]] = {}
-    ep_order_ids = set(cmd_by_oid.keys())
-    stage1_by_id: dict[int, dict[str, Any]] = {}
-
-    for ev in venue_events:
-        etype = ev.get("event_type")
-        raw = ev.get("raw") or {}
-        if etype == "USER_TRADE":
-            tid = str(raw["trade_id"])
-            trades_by_tid[tid] = dict(raw)
-            if raw.get("order_id"):
-                ep_order_ids.add(str(raw["order_id"]))
-        elif etype == "TX_LOG":
-            tx_t = str(raw.get("type") or "").lower()
-            if tx_t in {"expiry", "exercise", "assignment"} and raw.get("id") is not None:
-                stage1_by_id[int(raw["id"])] = dict(raw)
-
-    for tr in facts.recent_trades:
-        accepted, _ = classify_trade_attribution(
-            tr,
-            episode=episode,
-            cmd_by_label=cmd_by_lbl,
-            cmd_by_order_id=cmd_by_oid,
-            facts_subaccount_id=facts.subaccount_id,
-            foreign_event_uids=foreign_event_uids,
-            foreign_order_ids=foreign_order_ids,
-        )
-        if not accepted:
-            continue
-        if tr.order_id:
-            ep_order_ids.add(tr.order_id)
-        trades_by_tid.setdefault(
-            tr.trade_id,
-            {
-                "trade_id": tr.trade_id,
-                "order_id": tr.order_id,
-                "label": tr.label,
-                "instrument_name": tr.instrument_name,
-                "direction": tr.direction,
-                "amount": str(tr.amount),
-                "price": str(tr.price),
-                "fee": str(tr.fee),
-                "timestamp_ms": tr.timestamp_ms,
-            },
-        )
-
-    ep_trade_ids = set(trades_by_tid.keys())
-    for tx in facts.tx_logs:
-        accepted, role = classify_tx_log_attribution(
-            tx,
-            episode=episode,
-            ep_trade_ids=ep_trade_ids,
-            ep_order_ids=ep_order_ids,
-            facts_subaccount_id=facts.subaccount_id,
-            has_open_option_at_expiry=True,
-            foreign_event_uids=foreign_event_uids,
-            foreign_order_ids=foreign_order_ids,
-        )
-        if accepted and role == "stage1":
-            stage1_by_id.setdefault(
-                tx.id,
-                {
-                    "id": tx.id,
-                    "type": tx.type.lower(),
-                    "instrument_name": tx.instrument_name,
-                    "amount": str(tx.amount),
-                },
-            )
-
-    trades_by_lbl: dict[str, list[dict[str, Any]]] = {}
-    trades_by_oid: dict[str, list[dict[str, Any]]] = {}
-    ep_net_signed: dict[str, Decimal] = {}
-    for tr_raw in trades_by_tid.values():
-        lbl = str(tr_raw.get("label") or "")
-        oid = str(tr_raw.get("order_id") or "")
-        inst = str(tr_raw.get("instrument_name") or "")
-        amt = D(tr_raw["amount"])
-        direction = str(tr_raw.get("direction") or "").lower()
-        if lbl:
-            trades_by_lbl.setdefault(lbl, []).append(tr_raw)
-        if oid:
-            trades_by_oid.setdefault(oid, []).append(tr_raw)
-        signed = amt if direction == "buy" else -amt
-        ep_net_signed[inst] = ep_net_signed.get(inst, ZERO) + signed
-
-    stage1_abs_by_inst: dict[str, Decimal] = {}
-    for st1 in stage1_by_id.values():
-        inst = str(st1.get("instrument_name") or "")
-        amt = abs(D(st1.get("amount") or 0))
-        stage1_abs_by_inst[inst] = stage1_abs_by_inst.get(inst, ZERO) + amt
-
-    return trades_by_lbl, trades_by_oid, ep_net_signed, stage1_abs_by_inst
+    ledgers = collect_episode_venue_ledgers(
+        episode,
+        commands,
+        venue_events,
+        facts=facts,
+        foreign_event_uids=foreign_event_uids,
+        foreign_order_ids=foreign_order_ids,
+        assume_open_at_expiry=True,
+    )
+    return (
+        ledgers["trades_by_lbl"],
+        ledgers["trades_by_oid"],
+        ledgers["ep_net_signed"],
+        ledgers["stage1_abs_by_inst"],
+    )
 
 
 def _reconcile_commands(
@@ -850,144 +744,20 @@ def _aggregate_episode_fills(
     foreign_event_uids: Collection[str] = (),
     foreign_order_ids: Collection[str] = (),
 ) -> dict[str, Any]:
-    cmd_by_lbl = {c.label: c for c in commands}
-    cmd_by_oid = {c.venue_order_id: c for c in commands if c.venue_order_id}
-    user_trades: dict[str, dict[str, Any]] = {}
-    tx_trade: dict[str, dict[str, Any]] = {}
-    stage1_rows: list[dict[str, Any]] = []
-    stage2_rows: list[dict[str, Any]] = []
-    ep_order_ids = set(cmd_by_oid.keys())
-
-    for ev in venue_events:
-        etype = ev.get("event_type")
-        raw = ev.get("raw") or {}
-        if etype == "USER_TRADE":
-            user_trades[str(raw["trade_id"])] = raw
-            if raw.get("order_id"):
-                ep_order_ids.add(str(raw["order_id"]))
-        elif etype == "TX_LOG":
-            tx_type = str(raw.get("type") or "").lower()
-            if tx_type == "trade" and raw.get("trade_id"):
-                tx_trade[str(raw["trade_id"])] = raw
-                if raw.get("order_id"):
-                    ep_order_ids.add(str(raw["order_id"]))
-            elif tx_type in {"expiry", "exercise", "assignment"}:
-                stage1_rows.append(raw)
-            elif tx_type == "delivery" and (
-                matches_episode_future(str(raw.get("instrument_name") or ""), episode.short_instrument)
-                or str(raw.get("instrument_name") or "") in {episode.short_instrument, episode.long_instrument}
-            ):
-                stage2_rows.append(raw)
-
-    for tr in facts.recent_trades:
-        accepted, _ = classify_trade_attribution(
-            tr,
-            episode=episode,
-            cmd_by_label=cmd_by_lbl,
-            cmd_by_order_id=cmd_by_oid,
-            facts_subaccount_id=facts.subaccount_id,
-            foreign_event_uids=foreign_event_uids,
-            foreign_order_ids=foreign_order_ids,
-        )
-        if not accepted:
-            continue
-        if tr.order_id:
-            ep_order_ids.add(tr.order_id)
-        user_trades.setdefault(
-            tr.trade_id,
-            {
-                "trade_id": tr.trade_id,
-                "order_id": tr.order_id,
-                "label": tr.label,
-                "instrument_name": tr.instrument_name,
-                "direction": tr.direction,
-                "amount": str(tr.amount),
-                "price": str(tr.price),
-                "fee": str(tr.fee),
-                "timestamp_ms": tr.timestamp_ms,
-            },
-        )
-
-    pre_ep_qty = ZERO
-    pre_es_qty = ZERO
-    pre_close_short = ZERO
-    pre_lx_qty = ZERO
-    latest_ep_trade_ms: int | None = None
-    earliest_es_trade_ms: int | None = None
-    for tid in sorted(user_trades):
-        tr = user_trades[tid]
-        purpose = trade_purpose_for_episode(tr, episode=episode, cmd_by_label=cmd_by_lbl, cmd_by_order_id=cmd_by_oid)
-        q = D(tr["amount"])
-        if purpose == "EP":
-            pre_ep_qty += q
-            ts_tr = int(tr.get("timestamp_ms") or 0)
-            if ts_tr > 0:
-                latest_ep_trade_ms = max(latest_ep_trade_ms or 0, ts_tr)
-        elif purpose == "ES":
-            pre_es_qty += q
-            ts_tr = int(tr.get("timestamp_ms") or 0)
-            if q > ZERO and ts_tr > 0:
-                earliest_es_trade_ms = ts_tr if earliest_es_trade_ms is None else min(earliest_es_trade_ms, ts_tr)
-        elif purpose in {"TP", "RX"}:
-            pre_close_short += q
-        elif purpose == "LX":
-            pre_lx_qty += q
-    has_open_at_expiry = (pre_ep_qty > pre_lx_qty) or (pre_es_qty > pre_close_short) or bool(stage1_rows)
-    ep_trade_ids = set(user_trades.keys())
-
-    for tx in facts.tx_logs:
-        accepted, tx_role = classify_tx_log_attribution(
-            tx,
-            episode=episode,
-            ep_trade_ids=ep_trade_ids,
-            ep_order_ids=ep_order_ids,
-            facts_subaccount_id=facts.subaccount_id,
-            has_open_option_at_expiry=has_open_at_expiry,
-            foreign_event_uids=foreign_event_uids,
-            foreign_order_ids=foreign_order_ids,
-        )
-        if not accepted:
-            continue
-        tx_type = tx.type.lower()
-        inst = tx.instrument_name
-        if tx_role == "trade" and tx.trade_id:
-            tx_trade.setdefault(
-                tx.trade_id,
-                {
-                    "id": tx.id,
-                    "trade_id": tx.trade_id,
-                    "order_id": tx.order_id,
-                    "instrument_name": inst,
-                    "amount": str(tx.amount),
-                    "price": str(tx.price) if tx.price is not None else "0",
-                    "commission": str(tx.commission),
-                    "cashflow": str(tx.cashflow),
-                    "change": str(tx.change),
-                },
-            )
-        elif tx_role == "stage1":
-            has_open_at_expiry = True
-            if not any(int(r.get("id", -1)) == tx.id for r in stage1_rows):
-                stage1_rows.append(
-                    {
-                        "id": tx.id,
-                        "type": tx_type,
-                        "instrument_name": inst,
-                        "amount": str(tx.amount),
-                        "timestamp_ms": tx.timestamp_ms,
-                    }
-                )
-        elif tx_role == "stage2":
-            if not any(int(r.get("id", -1)) == tx.id for r in stage2_rows):
-                stage2_rows.append(
-                    {
-                        "id": tx.id,
-                        "type": tx_type,
-                        "instrument_name": inst,
-                        "amount": str(tx.amount),
-                        "timestamp_ms": tx.timestamp_ms,
-                    }
-                )
+    ledgers = collect_episode_venue_ledgers(
+        episode,
+        commands,
+        venue_events,
+        facts=facts,
+        foreign_event_uids=foreign_event_uids,
+        foreign_order_ids=foreign_order_ids,
+    )
+    cmd_by_lbl = ledgers["cmd_by_lbl"]
+    cmd_by_oid = ledgers["cmd_by_oid"]
+    user_trades = ledgers["user_trades"]
+    tx_trade = ledgers["tx_trade"]
+    stage1_rows = ledgers["stage1_rows"]
+    stage2_rows = ledgers["stage2_rows"]
 
     totals: dict[str, Any] = {
         "ep_qty": ZERO,
@@ -1006,8 +776,8 @@ def _aggregate_episode_fills(
         "lx_gross": ZERO,
         "lx_fee": ZERO,
         "missing_tx_count": 0,
-        "latest_ep_trade_ms": latest_ep_trade_ms,
-        "earliest_es_trade_ms": earliest_es_trade_ms,
+        "latest_ep_trade_ms": ledgers["latest_ep_trade_ms"],
+        "earliest_es_trade_ms": ledgers["earliest_es_trade_ms"],
     }
     for tid in sorted(set(user_trades) | set(tx_trade)):
         tr = user_trades.get(tid) or {}
@@ -1274,13 +1044,11 @@ def evaluate_step(
         elif cand_ep_ms > last_ep_fill_at_ms:
             last_ep_fill_at_ms = cand_ep_ms
 
+    # Anchor ES first-fill timestamp unconditionally on es_filled > 0 so P5 hold reviewer
+    # can verify post-ES touch timing even when m1_invalidation is unset.
     m1_entry_at_ms = episode.m1_entry_at_ms
     m1_entry_index_usd = episode.m1_entry_index_usd
-    if (
-        episode.m1_invalidation in {"new_entry", "entry_not_returned"}
-        and m1_entry_at_ms is None
-        and es_filled > ZERO
-    ):
+    if m1_entry_at_ms is None and es_filled > ZERO:
         earliest_es_tr_ms = int(fills.get("earliest_es_trade_ms") or 0)
         cmd_ts_cands = [
             c.updated_at_ms or c.created_at_ms

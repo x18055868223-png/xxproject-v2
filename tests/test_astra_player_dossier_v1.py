@@ -174,10 +174,23 @@ def test_short_buyback_long_survives_and_native_cash(tmp_path):
 
 
 def test_writer_excludes_other_writer_and_releases(tmp_path):
+    import threading
+
     with dossier.writer(tmp_path):
-        with pytest.raises(OSError):
-            with dossier.writer(tmp_path):
-                pytest.fail('second writer acquired lock')
+        errors: list[BaseException] = []
+
+        def _contend() -> None:
+            try:
+                with dossier.writer(tmp_path, timeout_s=0.0):
+                    pass
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_contend)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], OSError)
     with dossier.writer(tmp_path):
         pass
 
