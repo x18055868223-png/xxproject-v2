@@ -90,11 +90,14 @@ def extract_proven_absent_sides_from_view(
     for side in ("put", "call"):
         item = next((c for c in cand_list if c.get("side") == side), None)
         disc_side = disc_cands.get(side) if isinstance(disc_cands.get(side), Mapping) else None
-        if isinstance(disc_side, Mapping) and not _target_matches(disc_side.get("short_delta_target_abs"), expected_short_delta_target_abs):
-            return {}
+        if isinstance(disc_side, Mapping):
+            raw_ds = disc_side.get("short_delta_target_abs")
+            if raw_ds is not None and not _target_matches(raw_ds, expected_short_delta_target_abs):
+                return {}
         if isinstance(item, Mapping):
             item_disc = item.get("discovery") if isinstance(item.get("discovery"), Mapping) else {}
-            if not _target_matches(item_disc.get("short_delta_target_abs"), expected_short_delta_target_abs):
+            raw_id = item_disc.get("short_delta_target_abs")
+            if raw_id is not None and not _target_matches(raw_id, expected_short_delta_target_abs):
                 return {}
         snap = item.get("snapshot") if isinstance(item, Mapping) and isinstance(item.get("snapshot"), Mapping) else None
         contract = snap.get("contract") if isinstance(snap, Mapping) and isinstance(snap.get("contract"), Mapping) else {}

@@ -1175,6 +1175,28 @@ def test_v230_formal_deal_strict_target_identity_no_missing_or_035_leakage(tmp_p
         missing_dt_view, target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms, expected_short_delta_target_abs=0.24,
     ) == {}
 
+    # Real producer discovery.discover() with genuine single-side gap emits short_delta_target_abs=0.24 & passes absence proof!
+    put_only_chain = [
+        {**disc_rel._opt(45500, "put", expiry=exp_ms, label="8DEC26"), "delta": -0.24, "delta_observed_at_ms": now_ms - 1_000, "delta_source": "deribit_public_order_book"},
+        {**disc_rel._opt(43500, "put", expiry=exp_ms, label="8DEC26"), "delta": -0.10, "delta_observed_at_ms": now_ms - 1_000, "delta_source": "deribit_public_order_book"},
+    ]
+    real_disc_single = discovery.discover(put_only_chain, 47_265.0, now_ms - 1_000)
+    assert real_disc_single["short_delta_target_abs"] == pytest.approx(0.24)
+    assert real_disc_single["candidates"]["call"]["status"] == "gap"
+    assert real_disc_single["candidates"]["call"]["short_delta_target_abs"] == pytest.approx(0.24)
+    real_single_view = {
+        "updated_at_ms": now_ms - 1_000,
+        "discovery_status": {"capture_state": "COMPLETE", "upstream_code": None},
+        "discovery": {**real_disc_single, "capture_state": "COMPLETE"},
+        "candidates": [
+            {"side": "call", "status": "gap", "discovery": real_disc_single["candidates"]["call"]},
+        ],
+    }
+    proven_real = market_snap.extract_proven_absent_sides_from_view(
+        real_single_view, target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms, expected_short_delta_target_abs=0.24,
+    )
+    assert "call" in proven_real
+
     # P0-3: _slot_case with sole 0.35 or target-missing case returns None when 0.24 is expected (no len>1 bypass)
     arch_p03 = tmp_path / "arch_p03"
     cdir = arch_p03 / "cases" / "2026-12-07"
@@ -1242,8 +1264,8 @@ def test_v230_formal_deal_strict_target_identity_no_missing_or_035_leakage(tmp_p
             return {}
 
     fetched_calls: list[str] = []
-    # 0.35, missing target, held_capture, and ineligible must NOT trigger case fetch/freeze
-    for bad_view in (_mk_view(0.35), _mk_view(None), _mk_view(0.24, held=True), _mk_view(0.24, eligible=False)):
+    # 0.35, missing target, dict-valued held_capture (real Workbench shape), and ineligible must NOT trigger case fetch/freeze
+    for bad_view in (_mk_view(0.35), _mk_view(None), {**_mk_view(0.24), "candidates": [{**_mk_view(0.24)["candidates"][0], "held_capture": {"age_ms": 5000}}]}, _mk_view(0.24, eligible=False)):
         archive_mod.tick(
             arch_obj,
             now_ms=slot_ms + 20 * 60_000,

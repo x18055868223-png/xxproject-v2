@@ -320,10 +320,13 @@ class _SideTailTracker:
 
 def _gap(side: str, reasons: list[str], *, expiry_ms: int | None,
          remaining_hours: float | None,
-         delta_population: Mapping[str, Any] | None = None) -> dict[str, Any]:
+         delta_population: Mapping[str, Any] | None = None,
+         short_delta_target_abs: float | None = None) -> dict[str, Any]:
     out = {"status": "gap", "side": side, "candidate": None, "metadata": None,
            "expiry_ms": expiry_ms, "remaining_hours": remaining_hours,
            "gap_reasons": sorted(set(reasons))}
+    if short_delta_target_abs is not None:
+        out["short_delta_target_abs"] = short_delta_target_abs
     if delta_population is not None:
         out["delta_population"] = dict(delta_population)
     return out
@@ -372,7 +375,8 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
                  "delta_missing_or_invalid": [], "unacquired": [], "complete": False}
     if not side_chain:
         return _gap(side, ["side_chain_missing"], expiry_ms=selected_expiry_ms,
-                    remaining_hours=remaining_hours, delta_population=empty_pop)
+                    remaining_hours=remaining_hours, delta_population=empty_pop,
+                    short_delta_target_abs=delta_target_abs)
     if side == "put":
         short_strikes = [strike for strike in side_chain if strike < index_price]
         target_long_strike = lambda strike: strike - width_usd
@@ -383,7 +387,8 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
         missing_reason = "short_call_strict_otm_missing"
     if not short_strikes:
         return _gap(side, [missing_reason], expiry_ms=selected_expiry_ms,
-                    remaining_hours=remaining_hours, delta_population=empty_pop)
+                    remaining_hours=remaining_hours, delta_population=empty_pop,
+                    short_delta_target_abs=delta_target_abs)
     short_strikes.sort(key=lambda s: (abs(s - index_price), s))
     rejected_reasons: list[str] = []
     unacquired: list[str] = []
@@ -449,16 +454,16 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
         # Missing acquired legs make ranking across the qualified population incomplete.
         return _gap(side, ["delta_population_capture_incomplete"],
                     expiry_ms=selected_expiry_ms, remaining_hours=remaining_hours,
-                    delta_population=population)
+                    delta_population=population, short_delta_target_abs=delta_target_abs)
     if delta_missing_or_invalid:
         # Unknown/missing/stale/invalid delta cannot be silently dropped from ranking.
         return _gap(side, [*rejected_reasons, "delta_population_greeks_incomplete"],
                     expiry_ms=selected_expiry_ms, remaining_hours=remaining_hours,
-                    delta_population=population)
+                    delta_population=population, short_delta_target_abs=delta_target_abs)
     if not choices:
         return _gap(side, rejected_reasons or ["short_delta_candidate_missing"],
                     expiry_ms=selected_expiry_ms, remaining_hours=remaining_hours,
-                    delta_population=population)
+                    delta_population=population, short_delta_target_abs=delta_target_abs)
     _, _, _, _, short, long, delta = min(choices, key=lambda item: item[:4])
     return _candidate(side, short, long, quantity_btc, width_usd, index_price,
                       remaining_hours, delta, delta_target_abs, delta_max_abs,
@@ -505,8 +510,8 @@ def discover(instruments: Any, index_price: Any, captured_ts_ms: Any, *,
                 "short_delta_max_abs": delta_max, "delta_max_age_ms": delta_age,
                 "selected_expiry_ms": None,
                 "remaining_hours": None, "entry_mode": "parallel_read_only_no_side_selection",
-                "candidates": {"put": _gap("put", ["expiry_missing"], expiry_ms=None, remaining_hours=None),
-                               "call": _gap("call", ["expiry_missing"], expiry_ms=None, remaining_hours=None)},
+                "candidates": {"put": _gap("put", ["expiry_missing"], expiry_ms=None, remaining_hours=None, short_delta_target_abs=delta_target),
+                               "call": _gap("call", ["expiry_missing"], expiry_ms=None, remaining_hours=None, short_delta_target_abs=delta_target)},
                 "gap_reasons": ["expiry_missing"],
                 "input_summary": {"instrument_count": len(instruments), "valid_count": 0,
                                   "invalid_count": len(invalid), "invalid_instruments": invalid[:20]}}

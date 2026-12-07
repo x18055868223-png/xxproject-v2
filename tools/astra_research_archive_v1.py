@@ -1480,7 +1480,7 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
         slot_key = f"{hour}|{side}"
         cur_target = (item.get("discovery") or {}).get("short_delta_target_abs")
         if (
-            item.get("held_capture") is True
+            bool(item.get("held_capture"))
             or item.get("formal_evidence_eligible") is False
             or not _same_delta_target(cur_target, discovery.DEFAULT_SHORT_DELTA_TARGET_ABS)
         ):

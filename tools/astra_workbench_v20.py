@@ -5954,7 +5954,10 @@ class AstraWorkbench:
                 )
                 item_disc = item.get("discovery") if isinstance(item, Mapping) and isinstance(item.get("discovery"), Mapping) else {}
                 item_target_ok = _delta_target_matches(item_disc.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
-                disc_side_target_ok = (disc_side is None) or _delta_target_matches(disc_side.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
+                raw_ds_target = disc_side.get("short_delta_target_abs") if isinstance(disc_side, Mapping) else None
+                disc_side_absent_ok = raw_ds_target is None or _delta_target_matches(raw_ds_target, DISCOVERY_CAPTURE_SCOPE["delta_target"])
+                raw_item_target = item_disc.get("short_delta_target_abs")
+                item_absent_ok = raw_item_target is None or _delta_target_matches(raw_item_target, DISCOVERY_CAPTURE_SCOPE["delta_target"])
                 formal_ok = bool(
                     isinstance(item, Mapping)
                     and item.get("formal_evidence_eligible") is True
@@ -6009,7 +6012,7 @@ class AstraWorkbench:
                     and disc_status.get("upstream_code") is None
                     and disc_side_status == "gap"
                 )
-                absent_target_ok = disc_target_ok and disc_side_target_ok and (not item_disc or item_target_ok)
+                absent_target_ok = disc_target_ok and disc_side_absent_ok and item_absent_ok
                 structural_absent_by_side[side] = (
                     (not formal_ok)
                     and (not has_capture_err)
