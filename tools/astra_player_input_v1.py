@@ -10,6 +10,8 @@ from collections.abc import Mapping
 import gzip
 import json
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+import math
 from pathlib import Path
 
 try:
@@ -34,7 +36,7 @@ _SPOT_END_CLOCK_KEYS = ('end_ts_ms', 'complete_ts_ms', 'window_end_ms', 'end_ms'
 INPUT_PROFILE_LEGACY = 'legacy_v1'
 INPUT_PROFILE_P0_STRICT = 'p0_strict@1'
 SUPPORTED_INPUT_PROFILES = (INPUT_PROFILE_LEGACY, INPUT_PROFILE_P0_STRICT)
-RENDER_VERSION = 'player_input_p0_strict@1.1'
+RENDER_VERSION = 'player_input_p0_strict@1.2'
 ARD_READING = ('\n\nARD责任判读：责任边界→入区前路径→短腿穿越与回收→ARD→量价反证→两侧择优→条件冻结。'
                '读取可得的贴近、离返、迁移事实，结合Pin相对两侧短腿的位置、当前余量与剩余期限，'
                '分别说明它支持、削弱或限制哪项承担条件；若关系延续或破坏，哪侧责任更不利。'
@@ -58,6 +60,57 @@ def fmt(value):
 
 def stamp(ms):
     return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _fmt_rel_duration_s(delta_s: int) -> str:
+    secs = max(0, int(delta_s))
+    if secs == 0:
+        return "0分钟"
+    hours, rem = divmod(secs, 3600)
+    mins, sec = divmod(rem, 60)
+    if sec == 0:
+        if hours and mins:
+            return f"{hours}小时{mins}分钟"
+        if hours:
+            return f"{hours}小时"
+        return f"{mins}分钟"
+    if hours:
+        return f"{hours}小时{mins}分{sec:02d}秒"
+    if mins:
+        return f"{mins}分{sec:02d}秒"
+    return f"{sec}秒"
+
+
+def _rel_time_note(event_ms: int, *, chart_last_ms: int, cutoff_ms: int) -> str:
+    if event_ms > chart_last_ms or chart_last_ms > cutoff_ms:
+        raise ValueError('future event in frozen path')
+    d_chart_s = max(0, (int(chart_last_ms) // 1000) - (int(event_ms) // 1000))
+    d_read_s = max(0, (int(cutoff_ms) // 1000) - (int(event_ms) // 1000))
+    return f"（距图表末点{_fmt_rel_duration_s(d_chart_s)}、距读取{_fmt_rel_duration_s(d_read_s)}）"
+
+
+def _unsigned_cross_source_spread_note(ob_price, latest_elig, *, leg_label: str) -> str:
+    if latest_elig is None:
+        return ''
+    chart_ts, chart_px = latest_elig
+    if (
+        not isinstance(ob_price, (int, float))
+        or isinstance(ob_price, bool)
+        or not math.isfinite(float(ob_price))
+        or ob_price <= 0
+    ):
+        return ''
+    if (
+        not isinstance(chart_px, (int, float))
+        or isinstance(chart_px, bool)
+        or not math.isfinite(float(chart_px))
+        or chart_px <= 0
+    ):
+        return ''
+    spread = abs(Decimal(str(ob_price)) - Decimal(str(chart_px))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if spread == 0:
+        spread = Decimal("0.00")
+    return f"，{leg_label}与同侧合格图表末点{fmt(chart_px)}（标签{stamp(chart_ts)}）跨源无符号差幅{spread:,.2f} USD"
 
 
 def side_of(index, level):
@@ -382,7 +435,7 @@ def continuous(points, start, end):
             and all(0 < b[0]-a[0] <= 60_000 for a,b in zip(points,points[1:])))
 
 
-def short_path_text(level, points, contract, index, cutoff, scale, *, report_protection=False, chart_end_ms=None, disclose_full_extremum=False):
+def short_path_text(level, points, contract, index, cutoff, scale, *, report_protection=False, chart_end_ms=None, disclose_full_extremum=False, include_relative_times=False):
     """Responsibility-relative entry/recovery, or a timed closest approach."""
     k = contract['short_strike_usd']
     direction = -1 if contract['side'] == 'put' else 1
@@ -428,6 +481,8 @@ def short_path_text(level, points, contract, index, cutoff, scale, *, report_pro
             text += f'覆盖不足，无法确认全窗是否曾触及保护腿{fmt(protection)}。'
         return (text+f'24小时覆盖不足：可见采样{stamp(points[0][0])}至{stamp(points[-1][0])}；'
                 +'无法可靠比较最近接近后的余量，或确认全窗最近进入/返回与完整入区过程。'+now)
+    chart_last_ms = points[-1][0]
+    rel = (lambda t: _rel_time_note(t, chart_last_ms=chart_last_ms, cutoff_ms=cutoff)) if include_relative_times else (lambda _t: '')
     trace=responsibility_trace(points,contract['side'],k)
     episodes=trace['episodes']
     if not episodes:
@@ -437,7 +492,7 @@ def short_path_text(level, points, contract, index, cutoff, scale, *, report_pro
         text='本窗口采样未见进入责任区。'
         if trace['touches']:
             text+='曾恰好触及短腿，未记为进入。'
-        text+=f'窗口最接近采样为{stamp(at)}，指数{fmt(price)}，距短腿{fmt(near)} USD。'
+        text+=f'窗口最接近采样为{stamp(at)}{rel(at)}，指数{fmt(price)}，距短腿{fmt(near)} USD。'
         if index!=points[-1][1]:
             text+='读取指数与路径末点不一致，无法比较其后余量。'
         else:
@@ -445,6 +500,8 @@ def short_path_text(level, points, contract, index, cutoff, scale, *, report_pro
             text+=f'至读取距离{fmt(current)} USD，较该采样{movement}'
             text+=(f'{fmt(abs(change))} USD。' if change else '。')
             text+='这是端点比较，不表示此后单调远离或压力解除。'
+        if include_relative_times:
+            text += f"（相对时长参照合格图表末点{stamp(chart_last_ms)}与读取{stamp(cutoff)}，仅为端点间隔，不推断中间连续路径或停留时长。）"
         return text+now
     text='窗口采样曾在短腿责任内'
     text+= '，其后有回到责任外的记录。' if any(e['returned_ms'] for e in episodes) else '，未见返回责任外。'
@@ -453,13 +510,13 @@ def short_path_text(level, points, contract, index, cutoff, scale, *, report_pro
         first_t,first_p=points[0]
         text+=f'窗口首个采样{stamp(first_t)}指数{fmt(first_p)}，{responsibility_zone(first_p,contract)}，该段进入时刻未覆盖。'
     if last['entered_ms'] is not None:
-        text+=f"最近一次进入的采样确认时间{stamp(last['entered_ms'])}。"
+        text+=f"最近一次进入的采样确认时间{stamp(last['entered_ms'])}{rel(last['entered_ms'])}。"
     returns=[e['returned_ms'] for e in episodes if e['returned_ms'] is not None]
     if returns:
-        text+=f'最近一次返回责任外的采样确认时间{stamp(returns[-1])}'
+        text+=f'最近一次返回责任外的采样确认时间{stamp(returns[-1])}{rel(returns[-1])}'
         text+= '（早于最近一次再进入）。' if last['entered_ms'] and returns[-1]<last['entered_ms'] else '。'
     scope='该次进入后' if last['entered_ms'] is not None else '已覆盖的责任内片段'
-    text+=f"{scope}最深采样{stamp(last['peak_ms'])}，指数{fmt(last['peak_price'])}，深入责任{fmt(last['depth_usd'])} USD；"
+    text+=f"{scope}最深采样{stamp(last['peak_ms'])}{rel(last['peak_ms'])}，指数{fmt(last['peak_price'])}，深入责任{fmt(last['depth_usd'])} USD；"
     text+= '该次已返回责任外。' if last['returned_ms'] is not None else '截至路径末点未见返回责任外。'
     width=abs(k-contract['long_strike_usd'])
     if (any(e['depth_usd']>width for e in episodes[:-1]) and last['depth_usd']<=width
@@ -471,15 +528,17 @@ def short_path_text(level, points, contract, index, cutoff, scale, *, report_pro
         text += f'窗口采样{stamp(extreme[0])}指数{fmt(protection)}，曾恰好触及保护腿。'
     if disclose_full_extremum and extreme is not None:
         if extreme[0] != last['peak_ms'] and abs(extreme[1] - last['peak_price']) > 1e-6:
-            text += f"全窗已覆盖采样最深于{stamp(extreme[0])}，指数{fmt(extreme[1])}（深入短腿{fmt(abs(extreme[1]-k))} USD）。"
+            text += f"全窗已覆盖采样最深于{stamp(extreme[0])}{rel(extreme[0])}，指数{fmt(extreme[1])}（深入短腿{fmt(abs(extreme[1]-k))} USD）。"
         if direction * (extreme[1] - protection) < 0:
             text += f"全窗已覆盖分钟采样未触及保护腿{fmt(protection)}。"
     if index!=points[-1][1]:
         text+='路径末点与读取指数不同，上述时序仅截至'+stamp(points[-1][0])+'；末点至读取过程未覆盖。'
+    if include_relative_times:
+        text += f"（相对时长参照合格图表末点{stamp(chart_last_ms)}与读取{stamp(cutoff)}，仅为端点间隔，不推断中间连续路径或停留时长。）"
     return text+now
 
 
-def path_section(case, card, contract, scale, roles, zones, index_path, *, report_protection=False, boundary_replaced=None, disclose_full_extremum=False):
+def path_section(case, card, contract, scale, roles, zones, index_path, *, report_protection=False, boundary_replaced=None, disclose_full_extremum=False, include_relative_times=False):
     index, cutoff, side = card["index_usd"], card["read_at_ms"], contract["side"]
     rows = {r["k"]: r for r in card.get("levels") or []}
     intro = "读取前24小时的已发生路径"
@@ -521,7 +580,8 @@ def path_section(case, card, contract, scale, roles, zones, index_path, *, repor
                  + f"；Call/Put OI {fmt(oi.get('c'))}/{fmt(oi.get('p'))} BTC。"
                  + short_path_text(level, points, contract, index, cutoff, scale,
                                    report_protection=report_protection, chart_end_ms=chart_end_ms,
-                                   disclose_full_extremum=disclose_full_extremum) + flow_text(level))
+                                   disclose_full_extremum=disclose_full_extremum,
+                                   include_relative_times=include_relative_times) + flow_text(level))
     interior = [k for k in major if min(short, long) < k < max(short, long)]
     if interior:
         k = min(interior, key=lambda k: abs(k-short))
@@ -868,9 +928,12 @@ def _format_dual_asof_notes(boundary_replaced, chart_audits, l2_obs, contracts, 
                     f"{sn.title()}短腿{fmt(c['short_strike_usd'])}{responsibility_zone(lp, c)}（距{fmt(abs(lp - c['short_strike_usd']))} USD）"
                     for sn, c in contracts.items()
                 ]
+                spread_note = _unsigned_cross_source_spread_note(
+                    lp, (chart_audits.get(s) or {}).get('latest_eligible'), leg_label='保护腿盘口'
+                )
                 obs_items.append(
                     f"{s.title()}保护腿原生盘口{stamp(obs['long_observed_ms'])}（取得{stamp(obs['long_acquired_ms'])}）"
-                    f"见指数{lp:,.2f} USD（短腿盘口未就绪；{'；'.join(rel_parts)}）"
+                    f"见指数{lp:,.2f} USD（短腿盘口未就绪；{'；'.join(rel_parts)}{spread_note}）"
                 )
                 continue
             price = obs['price_usd']
@@ -888,12 +951,19 @@ def _format_dual_asof_notes(boundary_replaced, chart_audits, l2_obs, contracts, 
                     f"，保护腿盘口{stamp(obs['long_observed_ms'])}见指数{obs['long_price_usd']:,.2f} USD"
                     f"（串行两腿时差{obs['leg_skew_ms']}ms、价差{obs['leg_price_delta_usd']:+.2f} USD）"
                 )
+            if strict:
+                item += _unsigned_cross_source_spread_note(
+                    price, (chart_audits.get(s) or {}).get('latest_eligible'), leg_label='短腿盘口'
+                )
             obs_items.append(item)
         if obs_items:
-            parts.append(
-                "Deribit原生盘口独立观测：" + "；".join(obs_items)
-                + "。盘口观测与图表分钟标签分源记录、跨源先后不可证实，不拼成单一时间线。"
+            disclaimer = (
+                "盘口观测与图表分钟标签分源记录、跨源先后不可证实，不拼成单一时间线；"
+                "跨源无符号差幅仅作分源口径对照，不代表实际价格运动、方向、先后或因果。"
+                if strict else
+                "盘口观测与图表分钟标签分源记录、跨源先后不可证实，不拼成单一时间线。"
             )
+            parts.append("Deribit原生盘口独立观测：" + "；".join(obs_items) + "。" + disclaimer)
     return " ".join(parts)
 
 
@@ -1157,7 +1227,8 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
         s: path_section(cases[s], cards[s], contracts[s], scales[s], *groups[s], index_path,
                         report_protection=include_ard,
                         boundary_replaced=boundary_replaced.get(s),
-                        disclose_full_extremum=strict_profile)
+                        disclose_full_extremum=strict_profile,
+                        include_relative_times=strict_profile)
         for s in cases
     }
     row = entry(primary_case, 'L5.volume_price')
@@ -1371,8 +1442,12 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
         else '破坏规则须写清UTC检查锚点及间隔、采用哪个指数采样、触及/严格进入/返回的边界和确认方式；“进入且仍未返回”只能在预先固定的时点判断，不能让每次续判另选时间。一次触及、一次进入、连续采样留区内是不同事实；'
     )
     exit_review_note = (
-        '若入场后出现新增重大反证或安全余量实质消耗，可由独立持仓复核（P5）按冻结条件审查并留痕；'
-        '机械M1独立触发且不等待模型确认，P5虽不必等待M1触发，但实盘短腿建仓后的实际退出仍须同时满足程序核验通过的入场后触腿事实与合格C条款破坏证据，'
+        '入场后存在两条彼此独立的异常退出通道，不得混同：'
+        '（1）机械M1通道：按冻结规则（new_entry 为任一合格1分钟采样严格越过短腿即触发，'
+        'entry_not_returned 为严格进入且至固定5分钟检查点仍未严格返回；仅精确触及短腿不算M1触发）'
+        '独立触发机械退出，无须C条款破坏证据，也不等待模型确认；'
+        '（2）独立持仓复核（P5）通道：若出现新增重大反证或安全余量实质消耗，可按冻结C条款审查并留痕，'
+        '不必等待M1触发；但经P5触发实盘平仓须同时满足程序核验通过的入场后确认触腿事实与合格独立C条款破坏证据。'
         '认知复核、风险提醒或承担条件失效判断本身不构成实际退出权限。'
         if strict_profile
         else '若入场后出现新增重大反证或安全余量实质消耗，将由事中事件门独立审查原承担条件是否仍成立（并不必等到机械越界才退出）。'

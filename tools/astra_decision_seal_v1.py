@@ -50,6 +50,47 @@ P5_PIN_SOURCE = "deribit_public/get_book_summary_by_currency"
 P5_RV_SOURCE = "deribit_public/get_tradingview_chart_data"
 P5_REF_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_:-]{1,47}$")
 _C_ID_RE = re.compile(r"\bC\d+\b", re.IGNORECASE)
+_MAX_EXPLICIT_C = 20
+_MAX_ORDINAL_C = 12
+_MIN_ORDINAL_SEG_CHARS = 5
+_MAX_ORDINAL_PREAMBLE_RATIO = 0.45
+_CLAUSE_BOUNDARY = r"(?:^|(?<=[\n\r])|(?<=[。；;！!？?：:】\]」』”’]))[ \t]*"
+_C_EXPL_HEADER_RE = re.compile(
+    _CLAUSE_BOUNDARY
+    + r"(?:[-*•][ \t]+)?(?:\*\*)?(?:[【\[\(（][ \t]*)?"
+    + r"(C(?:\s*[\(（][1-9]\d?[\)）]|[1-9]\d?))"
+    + r"(?=(?:\*\*)?(?:[\s:：、.．\)）】\]\-—–·•]|[\u4e00-\u9fff]|$))",
+    re.IGNORECASE,
+)
+_C_ITEM_LEAD_RE = re.compile(
+    r"^[ \t]*(?:[-*•][ \t]+)?(?:\*\*)?(?:[【\[\(（][ \t]*)?"
+    + r"(C(?:\s*[\(（][1-9]\d?[\)）]|[1-9]\d?))"
+    + r"(?=(?:\*\*)?(?:[\s:：、.．\)）】\]\-—–·•]|[\u4e00-\u9fff]|$))",
+    re.IGNORECASE,
+)
+_C_NUM_RE = re.compile(r"([1-9]\d?)")
+_ORDINAL_FAMILIES = (
+    (
+        "paren_strict",
+        re.compile(r"(?:^|(?<=[\n\r])|(?<=[。！!？?：:】\]」』”’]))[ \t]*(?:[-*•][ \t]+)?(\([1-9]\d?\)|（[1-9]\d?）)"),
+    ),
+    (
+        "paren_semi",
+        re.compile(r"(?:^|(?<=[\n\r])|(?<=[。；;！!？?：:】\]」』”’]))[ \t]*(?:[-*•][ \t]+)?(\([1-9]\d?\)|（[1-9]\d?）)"),
+    ),
+    (
+        "rparen_strict",
+        re.compile(r"(?:^|(?<=[\n\r])|(?<=[。！!？?：:】\]」』”’]))[ \t]*(?:[-*•][ \t]+)?([1-9]\d?[\)）])"),
+    ),
+    (
+        "rparen_semi",
+        re.compile(r"(?:^|(?<=[\n\r])|(?<=[。；;！!？?：:】\]」』”’]))[ \t]*(?:[-*•][ \t]+)?([1-9]\d?[\)）])"),
+    ),
+    (
+        "line_dot",
+        re.compile(r"(?:^|(?<=[\n\r]))[ \t]*([1-9]\d?[\.、])(?!\d)"),
+    ),
+)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _INVALID_PROVENANCE_TOKENS = frozenset({"unknown", "none", "null", "n/a", "na", "unset"})
 
@@ -488,25 +529,145 @@ def verify_linked_condition_matches_sealed(cond: Mapping[str, Any], sealed: Mapp
         raise ValueError("frozen execution conditions differ from sealed responsibility at T0")
 
 
-def extract_frozen_c_ids(raw_conditions: Any) -> tuple[str, set[str]]:
-    """Extract canonical frozen C-clause text and valid C-clause IDs (C1, C2, ...)."""
+def c_clause_sort_key(cid: str) -> tuple[int, str]:
+    """Sort canonical C-clause IDs numerically (C1, C2, ..., C10) with lexicographic tie-breaker."""
+    s = str(cid or "").strip().upper()
+    if s.startswith("C") and s[1:].isdigit():
+        return (int(s[1:]), s)
+    return (10**9, s)
+
+
+def _extract_c_num(token: str) -> int:
+    return int(_C_NUM_RE.search(token).group(1))
+
+
+def _slice_clauses_from_hits(text: str, hits: Sequence[tuple[int, str, str]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for idx, (slice_start, cid, marker) in enumerate(hits):
+        end = hits[idx + 1][0] if idx + 1 < len(hits) else len(text)
+        out.append({"id": cid, "marker": marker, "text": text[slice_start:end].strip()})
+    return out
+
+
+def _pick_ordinal_chain(text: str, pat: re.Pattern[str]) -> list[dict[str, str]] | None:
+    raw = [(m.start(1), _extract_c_num(m.group(1)), m.group(1)) for m in pat.finditer(text)]
+    if len(raw) < 2:
+        return None
+    chain: list[tuple[int, str, str]] = []
+    expected = 1
+    for start, num, tok in raw:
+        if num == expected and num <= _MAX_ORDINAL_C:
+            chain.append((start, f"C{num}", tok))
+            expected += 1
+    if len(chain) < 2:
+        return None
+    slices = _slice_clauses_from_hits(text, chain)
+    if any(len(cl["text"]) - len(cl["marker"]) < _MIN_ORDINAL_SEG_CHARS for cl in slices):
+        return None
+    chosen_starts = {start for start, _, _ in chain}
+    first_pos, last_pos = chain[0][0], chain[-1][0]
+    for start, num, _ in raw:
+        if start not in chosen_starts and 2 <= num <= len(chain) and first_pos < start < last_pos:
+            return None
+    if len(text[:first_pos].strip()) >= len(text) * _MAX_ORDINAL_PREAMBLE_RATIO:
+        return None
+    return slices
+
+
+def parse_frozen_c_clauses(raw_conditions: Any) -> tuple[str, list[dict[str, str]]]:
+    """Parse frozen C-clauses into verbatim text and ordered `{id, marker, text}` descriptors."""
     if isinstance(raw_conditions, str):
         stripped = raw_conditions.strip()
         cond_list = [stripped] if stripped and stripped.upper() != "NOT_RECORDED" else []
     elif isinstance(raw_conditions, Sequence) and not isinstance(raw_conditions, (bytes, bytearray)):
         cond_list = [
-            s for s in (str(x).strip() for x in raw_conditions)
+            s
+            for s in (str(x).strip() for x in raw_conditions if x is not None and not isinstance(x, bool))
             if s and s.upper() != "NOT_RECORDED"
         ]
     else:
         cond_list = []
     if not cond_list:
-        return "", set()
+        return "", []
     c_text = "\n".join(cond_list)
-    explicit = {m.upper() for m in _C_ID_RE.findall(c_text)}
-    if explicit:
-        return c_text, explicit
-    return c_text, {f"C{i + 1}" for i in range(len(cond_list))}
+
+    if len(cond_list) >= 2:
+        lead_ids: list[str] = []
+        lead_markers: list[str] = []
+        all_ok = True
+        for item in cond_list:
+            m = _C_ITEM_LEAD_RE.match(item)
+            if not m:
+                all_ok = False
+                break
+            num = _extract_c_num(m.group(1))
+            if not (1 <= num <= _MAX_EXPLICIT_C):
+                all_ok = False
+                break
+            cid = f"C{num}"
+            if cid in lead_ids:
+                all_ok = False
+                break
+            lead_ids.append(cid)
+            lead_markers.append(m.group(1).strip())
+        if all_ok:
+            return c_text, [
+                {"id": cid, "marker": mk, "text": item}
+                for cid, mk, item in zip(lead_ids, lead_markers, cond_list)
+            ]
+        out: list[dict[str, str]] = []
+        for idx, item in enumerate(cond_list):
+            m = _C_ITEM_LEAD_RE.match(item)
+            mk = m.group(1).strip() if (m and _extract_c_num(m.group(1)) == idx + 1) else ""
+            out.append({"id": f"C{idx + 1}", "marker": mk, "text": item})
+        return c_text, out
+
+    text = cond_list[0]
+    expl_raw: list[tuple[int, int, str]] = []
+    for m in _C_EXPL_HEADER_RE.finditer(text):
+        num = _extract_c_num(m.group(1))
+        if 1 <= num <= _MAX_EXPLICIT_C:
+            st = m.start()
+            while st < m.start(1) and text[st] in " \t":
+                st += 1
+            expl_raw.append((st, num, m.group(1).strip()))
+    if expl_raw:
+        c1_idx = next((i for i, (_, num, _) in enumerate(expl_raw) if num == 1), None)
+        if c1_idx is not None:
+            contig: list[tuple[int, str, str]] = []
+            expected = 1
+            for st, num, tok in expl_raw[c1_idx:]:
+                if num == expected:
+                    contig.append((st, f"C{num}", tok))
+                    expected += 1
+            if len(contig) >= 2:
+                slices = _slice_clauses_from_hits(text, contig)
+                if all(len(cl["text"]) > len(cl["marker"]) for cl in slices):
+                    return c_text, slices
+
+            inc: list[tuple[int, str, str]] = []
+            prev_num = 0
+            for st, num, tok in expl_raw[c1_idx:]:
+                if num > prev_num:
+                    inc.append((st, f"C{num}", tok))
+                    prev_num = num
+            if len(inc) >= 2:
+                slices = _slice_clauses_from_hits(text, inc)
+                if all(len(cl["text"]) - len(cl["marker"]) >= _MIN_ORDINAL_SEG_CHARS for cl in slices):
+                    return c_text, slices
+
+    for _fname, pat in _ORDINAL_FAMILIES:
+        slices = _pick_ordinal_chain(text, pat)
+        if slices is not None:
+            return c_text, slices
+
+    return c_text, [{"id": "C1", "marker": "", "text": text}]
+
+
+def extract_frozen_c_ids(raw_conditions: Any) -> tuple[str, set[str]]:
+    """Extract canonical frozen C-clause text and valid C-clause IDs (C1, C2, ...)."""
+    c_text, clauses = parse_frozen_c_clauses(raw_conditions)
+    return c_text, {cl["id"] for cl in clauses}
 
 
 def p5_revoke_evidence_digest(auth_fields: Mapping[str, Any]) -> str:

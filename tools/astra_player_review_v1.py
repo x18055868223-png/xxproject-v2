@@ -15,11 +15,13 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 
 try:
+    from . import astra_decision_seal_v1 as seal
     from . import astra_financial_instruction as instruction
     from . import astra_evidence_qual_v1 as evidence_qual
     from . import astra_player_dossier_v1 as dossier
     from . import signal_llm_review
 except ImportError:
+    import astra_decision_seal_v1 as seal
     import astra_financial_instruction as instruction
     import astra_evidence_qual_v1 as evidence_qual
     import astra_player_dossier_v1 as dossier
@@ -3538,13 +3540,11 @@ def build_entry_decision_basis(
     contract = frozen_condition.get("contract") if isinstance(frozen_condition.get("contract"), Mapping) else {}
     chosen_side = str(judgment.get("side") or contract.get("side") or "").lower()
     raw_conds = frozen_condition.get("accepted_conditions")
-    if isinstance(raw_conds, str) and raw_conds.strip():
-        cond_list = [raw_conds.strip()]
-    elif isinstance(raw_conds, Sequence) and not isinstance(raw_conds, (bytes, bytearray)):
-        cond_list = [str(x).strip() for x in raw_conds if isinstance(x, str) and x.strip()] or ["NOT_RECORDED"]
+    _, c_clauses = seal.parse_frozen_c_clauses(raw_conds)
+    if c_clauses:
+        conditions = {cl["id"]: cl["text"] for cl in c_clauses}
     else:
-        cond_list = ["NOT_RECORDED"]
-    conditions = {f"C{i + 1}": text for i, text in enumerate(cond_list)}
+        conditions = {"C1": "NOT_RECORDED"}
 
     interval_ms = ((frozen_condition.get("check_clock") or {}).get("interval_ms")
                    if isinstance(frozen_condition.get("check_clock"), Mapping) else None)
