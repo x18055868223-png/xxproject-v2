@@ -6,16 +6,34 @@ without importing Workbench, LockedCandidateStore, or ResearchArchive.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import json
 import math
-from typing import Any
+import os
+from pathlib import Path
+import time
+from typing import Any, Callable
 
 try:
+    from . import astra_case_file_v1 as case_file_core
+    from . import astra_deribit_public_v1 as deribit_public
+    from . import astra_event_calendar_v1 as event_calendar
     from . import astra_evidence_qual_v1 as evidence_qual
+    from . import astra_expiry_gamma_v1 as expiry_gamma
     from . import astra_underwriting_discovery_v20 as discovery
+    from . import astra_underwriting_fact_context_v20 as fact_context
+    from . import astra_underwriting_public_quote_v20 as public_quote
+    from . import astra_underwriting_v20 as underwriting_core
 except ImportError:
+    import astra_case_file_v1 as case_file_core
+    import astra_deribit_public_v1 as deribit_public
+    import astra_event_calendar_v1 as event_calendar
     import astra_evidence_qual_v1 as evidence_qual
+    import astra_expiry_gamma_v1 as expiry_gamma
     import astra_underwriting_discovery_v20 as discovery
+    import astra_underwriting_fact_context_v20 as fact_context
+    import astra_underwriting_public_quote_v20 as public_quote
+    import astra_underwriting_v20 as underwriting_core
 
 DEFAULT_DEAL_INPUT_PROFILE = "p0_strict@1"
 DEFAULT_SHORT_DELTA_TARGET_ABS = discovery.DEFAULT_SHORT_DELTA_TARGET_ABS
@@ -55,7 +73,7 @@ def extract_proven_absent_sides_from_view(
     quote_hold_ms: int = evidence_qual.DEFAULT_DEAL_QUOTE_HOLD_MS,
     expected_short_delta_target_abs: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Extract verified single-side market absence proofs from read-only `/api/workbench?view=full`.
+    """Extract verified single-side market absence proofs from discovery/candidate view structure.
 
     Strictly distinguishes proven market absence (complete discovery with 0 eligible strikes or
     structural no-spread with clean upstream) from missing, stale, pre-slot, wrong-expiry, or
@@ -336,4 +354,388 @@ def qualify_foreground_deal_pair(
         "absent_sides": eff_absent,
         "qualification": qual,
         "reason_codes": [],
+    }
+
+
+def _client_raw_get(client: Any, method: str, params: Mapping[str, Any] | None = None, *, min_interval_s: float | None = None) -> Any:
+    if hasattr(client, "_raw_get"):
+        if min_interval_s is not None:
+            try:
+                return client._raw_get(method, params, min_interval_s=min_interval_s)
+            except TypeError:
+                pass
+        return client._raw_get(method, params)
+    p = dict(params or {})
+    if method == "public/get_index_price":
+        return {"index_price": float(client.get_index_price(str(p.get("index_name") or "btc_usd")))}
+    if method == "public/get_instruments":
+        expired_val = str(p.get("expired") or "false").lower() in {"1", "true"} if not isinstance(p.get("expired"), bool) else p["expired"]
+        return client.get_instruments(
+            currency=str(p.get("currency") or "BTC"),
+            kind=str(p.get("kind") or "option"),
+            expired=expired_val,
+        )
+    if method == "public/get_instrument":
+        return client.get_instrument(str(p["instrument_name"]))
+    if method == "public/get_order_book":
+        return client.get_order_book(str(p["instrument_name"]), depth=int(p.get("depth") or 5))
+    if method == "public/get_book_summary_by_currency":
+        return client.get_book_summary_by_currency(currency=str(p.get("currency") or "BTC"), kind=str(p.get("kind") or "option"))
+    if method == "public/get_tradingview_chart_data":
+        return client.get_tradingview_chart_data(
+            instrument_name=str(p.get("instrument_name") or "BTC-PERPETUAL"),
+            resolution=str(p.get("resolution") or "60"),
+            start_timestamp=int(p["start_timestamp"]),
+            end_timestamp=int(p["end_timestamp"]),
+        )
+    raise ValueError(f"unsupported_client_method:{method}")
+
+
+def collect_direct_expiry_gamma(
+    public_client: Any,
+    *,
+    expiry_ms: int | None,
+    now_ms: int,
+    clock_ms: Callable[[], int] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch option book summary & perp RV directly from Deribit without Workbench."""
+    if public_client is None:
+        return None, "public_client_missing"
+    eval_clock = clock_ms or (lambda: int(time.time() * 1000))
+
+    def _get_json(url: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        if hasattr(public_client, "expiry_gamma_get_json"):
+            return dict(public_client.expiry_gamma_get_json(url, params))
+        path = str(url).strip()
+        method = path.split("/api/v2/", 1)[1].lstrip("/") if "/api/v2/" in path else path.lstrip("/")
+        return {"result": _client_raw_get(public_client, method, params)}
+
+    try:
+        raw = expiry_gamma.collect(_get_json, int(now_ms), clock_ms=eval_clock)
+    except Exception as exc:
+        return None, f"{type(exc).__name__}:{exc}"[:200]
+    if not isinstance(raw, Mapping):
+        return None, "expiry_gamma_invalid_result"
+    if raw.get("status") == "fetch_failed":
+        return None, f"expiry_gamma_fetch_failed:{raw.get('error_type') or 'unknown'}"
+
+    post_now = max(int(now_ms), int(eval_clock()))
+    by_expiry: dict[str, Any] = {}
+    exp_map = raw.get("expiries") if isinstance(raw.get("expiries"), Mapping) else {}
+    for row in exp_map.values():
+        if isinstance(row, Mapping) and evidence_qual.is_clock(row.get("expiry_ms")):
+            prof = expiry_gamma.for_expiry(raw, int(row["expiry_ms"]), now_ms=post_now)
+            if prof is not None:
+                by_expiry[prof["expiry"]] = prof
+    if evidence_qual.is_clock(expiry_ms):
+        prof = expiry_gamma.for_expiry(raw, int(expiry_ms), now_ms=post_now)
+        if prof is not None:
+            by_expiry[prof["expiry"]] = prof
+
+    view = {
+        "schema": raw.get("schema") or expiry_gamma.SCHEMA,
+        "status": raw.get("status"),
+        "computed_at_ms": raw.get("computed_at_ms"),
+        "available_at_ms": raw.get("available_at_ms"),
+        "by_expiry": by_expiry,
+        "realized_vol": raw.get("realized_vol"),
+    }
+    return view, None
+
+
+def load_optional_kpf_basin_references(
+    current_map_path: Path | str | None,
+    *,
+    now_ms: int,
+    max_age_ms: int = 172_800_000,
+) -> tuple[dict[str, Any] | None, str]:
+    """Best-effort read-only KPF_BASIN reference_pool extraction; never blocks on missing/stale sidecars."""
+    if not current_map_path:
+        return None, "map_path_unconfigured"
+    path = Path(current_map_path)
+    if not path.is_file():
+        return None, "map_file_missing"
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return None, f"map_file_unreadable:{type(exc).__name__}"
+    if not isinstance(loaded, Mapping):
+        return None, "map_file_not_mapping"
+    btc_map = loaded.get("btc_map") if isinstance(loaded.get("btc_map"), Mapping) else loaded
+    cutoff = btc_map.get("cutoff_at_ms")
+    if not evidence_qual.is_clock(cutoff) or int(cutoff) > int(now_ms):
+        return None, "map_cutoff_invalid_or_future"
+    if (int(now_ms) - int(cutoff)) > int(max_age_ms):
+        return None, "map_stale"
+    raw_pool = btc_map.get("reference_pool")
+    if not isinstance(raw_pool, list):
+        return None, "map_reference_pool_missing"
+    qualified_pool: list[dict[str, Any]] = []
+    for row in raw_pool:
+        if not isinstance(row, Mapping):
+            continue
+        if (
+            row.get("role") == "KPF_BASIN"
+            and row.get("quality") == "OK"
+            and row.get("coordinate_qualification") == "COMPARABLE"
+            and isinstance(row.get("usage_decision"), Mapping)
+            and row["usage_decision"].get("can_use") is True
+            and evidence_qual.is_clock(row.get("observation_end_ms"))
+            and int(row["observation_end_ms"]) <= int(now_ms)
+        ):
+            qualified_pool.append(dict(row))
+    if not qualified_pool:
+        return None, "map_kpf_basin_none_comparable"
+    return {
+        "cutoff_at_ms": int(cutoff),
+        "reference_pool": qualified_pool,
+        "presentation": dict(btc_map.get("presentation")) if isinstance(btc_map.get("presentation"), Mapping) else {},
+        "co_location": dict(btc_map.get("co_location")) if isinstance(btc_map.get("co_location"), Mapping) else {},
+    }, "ok"
+
+
+def extract_proven_absent_sides_from_discovery(
+    discovered: Mapping[str, Any] | None,
+    *,
+    candidate_items: Sequence[Mapping[str, Any]],
+    target_expiry_ms: int,
+    slot_ms: int,
+    now_ms: int,
+    quote_hold_ms: int = evidence_qual.DEFAULT_DEAL_QUOTE_HOLD_MS,
+    expected_short_delta_target_abs: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Extract proven single-side absence directly from discovery output without Workbench view."""
+    if not isinstance(discovered, Mapping):
+        return {}
+    cap_ts = discovered.get("captured_ts_ms")
+    view_updated_ms = int(cap_ts) if evidence_qual.is_clock(cap_ts) and int(cap_ts) <= int(now_ms) else int(now_ms)
+    synthetic_view = {
+        "updated_at_ms": view_updated_ms,
+        "discovery_status": {
+            "capture_state": discovered.get("capture_state"),
+            "upstream_code": discovered.get("upstream_status"),
+        },
+        "discovery": dict(discovered),
+        "candidates": [dict(c) for c in candidate_items if isinstance(c, Mapping)],
+    }
+    return extract_proven_absent_sides_from_view(
+        synthetic_view,
+        target_expiry_ms=target_expiry_ms,
+        slot_ms=slot_ms,
+        now_ms=now_ms,
+        quote_hold_ms=quote_hold_ms,
+        expected_short_delta_target_abs=expected_short_delta_target_abs,
+    )
+
+
+def capture_foreground_deal_cases(
+    *,
+    target_expiry_ms: int,
+    slot_ms: int,
+    now_ms: int,
+    plan_doc: Mapping[str, Any] | None = None,
+    public_client: Any | None = None,
+    deribit_base_url: str | None = None,
+    cooldown_path: str | None = None,
+    snapshots_jsonl: Path | str | None = None,
+    current_map_path: Path | str | None = None,
+    clock: Callable[[], int] | None = None,
+    width_usd: float = discovery.DEFAULT_WIDTH_USD,
+    max_discovery_round_s: float = 45.0,
+) -> dict[str, Any]:
+    """Directly capture 0.24Δ candidate pair, books, expiry_gamma, optional FMZ/KPF, and build case_file@0.1."""
+    exp_target = resolve_expected_short_delta_target(plan_doc)
+    eval_now = (
+        (lambda: max(int(now_ms), int(clock())))
+        if clock is not None
+        else (lambda: max(int(now_ms), int(time.time() * 1000)))
+    )
+    client = public_client or deribit_public.DeribitPublicClient(
+        base_url=deribit_base_url or os.environ.get("ASTRA_DERIBIT_PUBLIC_URL") or deribit_public.MAINNET_BASE_URL,
+        timeout_s=12.0,
+        cooldown_path=cooldown_path,
+    )
+    cap_diag: dict[str, Any] = {}
+
+    def _disc_transport(_base: str, path: str, params: Mapping[str, Any], _timeout: float) -> dict[str, Any]:
+        res = _client_raw_get(client, path.lstrip("/"), params, min_interval_s=0.05)
+        return {
+            "result": res,
+            "data_engine_receipt": {"retrieved_at_ms": eval_now()},
+        }
+
+    discovered = discovery.capture_public_deribit_discovery(
+        base_url=deribit_base_url or discovery.DERIBIT_BASE_URL,
+        timeout_s=10.0,
+        captured_ts_ms=int(now_ms),
+        quantity_btc=discovery.DEFAULT_QUANTITY_BTC,
+        width_usd=width_usd,
+        short_delta_target_abs=exp_target,
+        transport=_disc_transport,
+        min_interval_s=0.0,
+        max_round_s=max_discovery_round_s,
+    )
+    if discovered.get("selected_expiry_ms") != target_expiry_ms:
+        cap_diag["discovery_expiry_mismatch"] = {
+            "expected": target_expiry_ms,
+            "actual": discovered.get("selected_expiry_ms"),
+        }
+        return {"cases_by_side": {}, "absent_sides": {}, "discovered": discovered, "expiry_gamma": None, "diagnostics": cap_diag}
+    if not _target_matches(discovered.get("short_delta_target_abs"), exp_target):
+        cap_diag["discovery_target_mismatch"] = {
+            "expected": exp_target,
+            "actual": discovered.get("short_delta_target_abs"),
+        }
+        return {"cases_by_side": {}, "absent_sides": {}, "discovered": discovered, "expiry_gamma": None, "diagnostics": cap_diag}
+
+    eg_view, eg_err = collect_direct_expiry_gamma(
+        client,
+        expiry_ms=target_expiry_ms,
+        now_ms=eval_now(),
+        clock_ms=eval_now,
+    )
+    if eg_err:
+        cap_diag["expiry_gamma_error"] = eg_err
+
+    opt_btc_map, map_status = load_optional_kpf_basin_references(
+        current_map_path,
+        now_ms=eval_now(),
+    )
+    cap_diag["kpf_map_ref_status"] = map_status
+
+    def _quote_transport(path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        # Keep paired leg book reads back-to-back within 2s skew while foreground slot yields background.
+        res = _client_raw_get(
+            client,
+            path.lstrip("/"),
+            params,
+            min_interval_s=0.0 if path == "public/get_order_book" else 0.05,
+        )
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    cases_by_side: dict[str, dict[str, Any]] = {}
+    candidate_items: list[dict[str, Any]] = []
+    disc_cands = discovered.get("candidates") if isinstance(discovered.get("candidates"), Mapping) else {}
+
+    for side in ("put", "call"):
+        cand_info = disc_cands.get(side)
+        if not isinstance(cand_info, Mapping) or cand_info.get("status") != "candidate":
+            candidate_items.append(
+                {
+                    "side": side,
+                    "status": cand_info.get("status") if isinstance(cand_info, Mapping) else "missing",
+                    "discovery": dict(cand_info) if isinstance(cand_info, Mapping) else {},
+                    "snapshot": None,
+                    "formal_evidence_eligible": False,
+                    "live_lock_eligible": False,
+                    "capture_gaps": [],
+                }
+            )
+            continue
+        if not _target_matches(cand_info.get("short_delta_target_abs"), exp_target):
+            cap_diag[f"{side}_target_mismatch"] = cand_info.get("short_delta_target_abs")
+            candidate_items.append(
+                {
+                    "side": side,
+                    "status": "error",
+                    "discovery": dict(cand_info),
+                    "snapshot": None,
+                    "formal_evidence_eligible": False,
+                    "live_lock_eligible": False,
+                    "capture_gaps": ["upstream_target_mismatch"],
+                }
+            )
+            continue
+        try:
+            cand_contract = cand_info.get("candidate") if isinstance(cand_info.get("candidate"), Mapping) else {}
+            short_inst = str(cand_contract["short_instrument"])
+            long_inst = str(cand_contract["long_instrument"])
+            payload = public_quote.capture_candidate(
+                short_inst,
+                long_inst,
+                discovery.DEFAULT_QUANTITY_BTC,
+                transport=_quote_transport,
+                clock_ms=eval_now,
+            )
+            quote_val_ms = int(payload["market"]["valuation_ts_ms"])
+            payload["origins"] = ["fixed_round"]
+            if snapshots_jsonl:
+                snap_path = Path(snapshots_jsonl)
+                if snap_path.is_file():
+                    try:
+                        cand_fact = fact_context.latest_from_jsonl(snap_path, quote_val_ms)
+                        if isinstance(cand_fact, Mapping):
+                            payload["fmz_fact_context"] = dict(cand_fact)
+                            cap_diag[f"fmz_fact_status_{side}"] = cand_fact.get("status")
+                    except Exception as exc:
+                        cap_diag[f"fmz_fact_error_{side}"] = f"{type(exc).__name__}:{exc}"[:160]
+                else:
+                    cap_diag[f"fmz_fact_status_{side}"] = "snapshots_jsonl_missing"
+
+            snapshot = underwriting_core.evaluate(payload)
+            if opt_btc_map is not None:
+                snapshot.setdefault("data_identity", {})["btc_map"] = dict(opt_btc_map)
+
+            try:
+                exog_events = event_calendar.contract_events(quote_val_ms, target_expiry_ms)
+            except Exception:
+                exog_events = None
+
+            item = {
+                "side": side,
+                "status": "snapshot",
+                "snapshot": snapshot,
+                "discovery": dict(cand_info),
+                "exogenous_events": exog_events,
+                "capture_gaps": list(payload.get("capture_gaps") or []),
+                "formal_evidence_eligible": True,
+                "live_lock_eligible": True,
+            }
+            case_doc = case_file_core.build(
+                snapshot=snapshot,
+                raw_market=payload["market"],
+                asof_ms=quote_val_ms,
+                item=item,
+                view={"expiry_gamma": eg_view or {}, "gaps": []},
+                dp_reading=None,
+                research_readings=None,
+                selection=None,
+                built_at_ms=eval_now(),
+            )
+            cases_by_side[side] = case_doc
+            candidate_items.append(item)
+        except Exception as exc:
+            cap_diag[f"capture_error_{side}"] = f"{type(exc).__name__}:{exc}"[:200]
+            candidate_items.append(
+                {
+                    "side": side,
+                    "status": "error",
+                    "discovery": dict(cand_info),
+                    "snapshot": None,
+                    "formal_evidence_eligible": False,
+                    "live_lock_eligible": False,
+                    "capture_gaps": [f"upstream_quote_capture_error:{type(exc).__name__}"],
+                }
+            )
+
+    absent_sides: dict[str, dict[str, Any]] = {}
+    if len(cases_by_side) < 2:
+        proven = extract_proven_absent_sides_from_discovery(
+            discovered,
+            candidate_items=candidate_items,
+            target_expiry_ms=target_expiry_ms,
+            slot_ms=slot_ms,
+            now_ms=eval_now(),
+            expected_short_delta_target_abs=exp_target,
+        )
+        for abs_side, proof in proven.items():
+            if abs_side not in cases_by_side:
+                absent_sides[abs_side] = proof
+
+    return {
+        "cases_by_side": cases_by_side,
+        "absent_sides": absent_sides,
+        "discovered": discovered,
+        "expiry_gamma": eg_view,
+        "diagnostics": cap_diag,
     }

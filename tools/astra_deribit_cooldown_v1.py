@@ -62,9 +62,24 @@ def _normalize_lane(lane: str | None) -> str:
 
 def _infer_legacy_lane(source: str) -> str:
     low = str(source or "").lower().replace("-", "_")
-    if any(tok in low for tok in ("signal_producer", "gex", "research_archive", "discovery", "expiry_gamma", "background")):
+    if any(tok in low for tok in ("signal_producer", "gex", "research_archive", "discovery", "expiry_gamma", "workbench", "background")):
         return "background"
     return "foreground"
+
+
+def _try_flock_ex(fd: int, *, timeout_s: float = 0.5) -> bool:
+    """Acquire non-blocking POSIX flock within timeout_s; return False on contention timeout."""
+    if _fcntl is None:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def _read_single_cooldown(
@@ -259,7 +274,8 @@ def record_cooldown(
                 os.chmod(pacer_path, 0o664)
             except OSError:
                 pass
-            _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+            if not _try_flock_ex(lock_fd, timeout_s=0.5):
+                return None
             # Re-read under lock so concurrent lane writers never clobber one another.
             if target.is_file():
                 try:
@@ -281,10 +297,11 @@ def record_cooldown(
                             if isinstance(u_self, int) and not isinstance(u_self, bool) and u_self > effective_until and u_self <= now + MAX_COOLDOWN_MS:
                                 effective_until = u_self
                                 lanes[eff_lane]["cooldown_until_ms"] = effective_until
-                                fg_u = int(lanes["foreground"]["cooldown_until_ms"]) if "foreground" in lanes else 0
-                                bg_u = int(lanes["background"]["cooldown_until_ms"]) if "background" in lanes else 0
-                                payload["lanes"] = lanes
-                                payload["cooldown_until_ms"] = fg_u if fg_u > now else max(fg_u, bg_u, effective_until)
+                        fg_u = int(lanes["foreground"]["cooldown_until_ms"]) if "foreground" in lanes else 0
+                        bg_u = int(lanes["background"]["cooldown_until_ms"]) if "background" in lanes else 0
+                        payload["lanes"] = lanes
+                        payload["lane"] = "foreground" if fg_u > now else eff_lane
+                        payload["cooldown_until_ms"] = fg_u if fg_u > now else max(fg_u, bg_u, effective_until)
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     pass
         tmp_path = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.time_ns()}")
@@ -329,6 +346,24 @@ def _parse_pacer_state(raw: str) -> tuple[int, int, int]:
     if len(parts) == 1:
         return int(parts[0]), 0, 0
     return 0, 0, 0
+
+
+def foreground_active(path: str | Path | None = None, *, now_ms: int | None = None) -> bool:
+    """Best-effort read-only check of whether the foreground lane recently claimed a pacer window."""
+    target = resolve_path(path)
+    if target is None:
+        return False
+    slot_path = _pacer_lock_path(target)
+    now = _now_ms(now_ms)
+    if _fcntl is None:
+        _bg, fg_until, _fg = _LOCAL_SLOT_STATE.get(str(slot_path), (0, 0, 0))
+        return fg_until > now
+    try:
+        raw = slot_path.read_bytes()[:128].decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    _bg, fg_until, _fg = _parse_pacer_state(raw)
+    return now < fg_until <= now + 30_000
 
 
 def reserve_slot(
@@ -393,16 +428,17 @@ def reserve_slot(
                     os.chmod(slot_path, 0o664)
                 except OSError:
                     pass
-                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                if not _try_flock_ex(lock_fd_inner := fd, timeout_s=0.5):
+                    return 0.0
                 try:
-                    raw = os.pread(fd, 128, 0).decode("utf-8", errors="ignore")
+                    raw = os.pread(lock_fd_inner, 128, 0).decode("utf-8", errors="ignore")
                     bg_next, fg_until, fg_next = _parse_pacer_state(raw)
                     now = _now_ms(now_ms)
                     wait_ms, new_bg, new_fg_until, new_fg_next = _compute(bg_next, fg_until, fg_next, now)
-                    os.ftruncate(fd, 0)
-                    os.pwrite(fd, f"{new_bg} {new_fg_until} {new_fg_next}\n".encode("ascii"), 0)
+                    os.ftruncate(lock_fd_inner, 0)
+                    os.pwrite(lock_fd_inner, f"{new_bg} {new_fg_until} {new_fg_next}\n".encode("ascii"), 0)
                 finally:
-                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                    _fcntl.flock(lock_fd_inner, _fcntl.LOCK_UN)
             finally:
                 os.close(fd)
         except OSError:

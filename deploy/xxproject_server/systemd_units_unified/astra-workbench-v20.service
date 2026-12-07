@@ -20,8 +20,8 @@ Environment=ASTRA_AI_SHADOW_EXPERIMENT=1
 Environment=ASTRA_AI_SHADOW_DOSSIER_ROOT=/var/lib/xxproject/workbench/shadow_dossiers
 Environment=ASTRA_RESEARCH_MAX_BYTES=2147483648
 Environment=ASTRA_RESEARCH_MAX_SAMPLES=20000
-Environment=ASTRA_WORKBENCH_MEMORY_SOFT_MB=3584
-Environment=ASTRA_WORKBENCH_MEMORY_HARD_MB=4608
+Environment=ASTRA_WORKBENCH_MEMORY_SOFT_MB=2560
+Environment=ASTRA_WORKBENCH_MEMORY_HARD_MB=3072
 ExecStart=/usr/bin/env ASTRA_WORKBENCH_FRONTEND_DIR=/opt/xxproject/current/deploy/astra_workbench_v3 /usr/bin/python3 /opt/xxproject/current/tools/astra_workbench_v20.py --host 127.0.0.1 --port 8895
 Restart=on-failure
 RestartSec=5
@@ -31,9 +31,13 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/xxproject/workbench /var/lib/xxproject/llm
-MemoryHigh=5G
-MemoryMax=6G
-CPUQuota=200%
+MemoryHigh=3584M
+MemoryMax=4G
+Nice=10
+CPUWeight=40
+IOWeight=30
+OOMScoreAdjust=300
+CPUQuota=100%
 
 [Install]
 WantedBy=multi-user.target

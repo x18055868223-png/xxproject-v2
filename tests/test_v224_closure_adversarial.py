@@ -44,10 +44,10 @@ from tests.test_v22_inprocess_m1 import _ChartMockAdapter, _step_m1_sync
 from tests.test_v222_migration_integrity import (
     OFFICIAL_COG_SPEC,
     OFFICIAL_PLAN_PATH,
+    _install_hold_direct_evidence,
     _make_p0_case,
     _make_wb_view,
     _mock_deribit_http_server,
-    _readonly_workbench_server,
     _write_archive_case,
     _write_plan_for_slot,
 )
@@ -231,25 +231,27 @@ def _produce_valid_cli_revoke(
         time.sleep(0.01)
     wall_now = int(time.time() * 1000)
     touch_ts = es_ts + 10
-    fresh_view = _make_wb_view(
-        now_ms=wall_now,
-        flow_end_ms=es_ts + 20,
-        expiry_ms=ep.expiry_ms,
-        pin_computed_ms=es_ts + 25,
-    )
     cd_file = tmp_path / f"cd_{tag}.json"
     with _responses_server(_hold_sse_response("REVOKE")) as (ep_url, posted):
         monkeypatch.setenv("LLM_API_KEY", "test-key")
         monkeypatch.setenv("LLM_BASE_URL", ep_url)
         monkeypatch.setenv("LLM_MODEL", "gpt-test")
         with _mock_deribit_http_server(58_000.0, [[touch_ts, 58_000.0]]) as deribit_url:
-            with _readonly_workbench_server(fresh_view, {}) as wb_url:
+            with monkeypatch.context() as mc:
+                snap_file = _install_hold_direct_evidence(
+                    mc,
+                    tmp_path / f"snap_{tag}.jsonl",
+                    now_ms=wall_now,
+                    flow_end_ms=es_ts + 20,
+                    expiry_ms=ep.expiry_ms,
+                    pin_computed_ms=es_ts + 25,
+                )
                 rc = hold_reviewer.main([
                     "--exec-status", str(status_path),
                     "--dossier-root", str(dos_root),
                     "--cooldown-file", str(cd_file),
                     "--deribit-base-url", deribit_url,
-                    "--workbench-url", wb_url,
+                    "--snapshots-jsonl", str(snap_file),
                 ])
                 assert rc == 0
                 out = json.loads(capsys.readouterr().out.strip())
@@ -755,14 +757,14 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
             monkeypatch.setenv("LLM_BASE_URL", ep_url)
             monkeypatch.setenv("LLM_MODEL", "gpt-test")
 
-            # 2) Workbench unavailable -> AI_HOLD_UNVERIFIED_EVIDENCE, does NOT clear HOLD_REVIEW_LLM_UNAVAILABLE,
+            # 2) Objective evidence unavailable -> AI_HOLD_UNVERIFIED_EVIDENCE, does NOT clear HOLD_REVIEW_LLM_UNAVAILABLE,
             #    surfaces HOLD_REVIEW_EVIDENCE_UNAVAILABLE + p5_status in public_status.json!
             rc1 = hold_reviewer.main([
                 "--exec-status", str(status_path),
                 "--dossier-root", str(dos_root),
                 "--cooldown-file", str(cd_file),
                 "--deribit-base-url", deribit_url,
-                "--workbench-url", "http://127.0.0.1:9",
+                "--snapshots-jsonl", str(tmp_path / "missing_snapshots.jsonl"),
                 "--cooldown-ms", "0",
             ])
             assert rc1 == 0
@@ -784,7 +786,7 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
                 "--dossier-root", str(dos_root),
                 "--cooldown-file", str(cd_file),
                 "--deribit-base-url", deribit_url,
-                "--workbench-url", "http://127.0.0.1:9",
+                "--snapshots-jsonl", str(tmp_path / "missing_snapshots.jsonl"),
                 "--cooldown-ms", "0",
             ])
             assert rc2 == 0
@@ -796,19 +798,24 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
             assert "HOLD_REVIEW_EVIDENCE_UNAVAILABLE" in ep2.alerts
 
             wall_now = int(time.time() * 1000)
-            fresh_view = _make_wb_view(
-                now_ms=wall_now, flow_end_ms=es_ts + 20, expiry_ms=ep.expiry_ms, pin_computed_ms=es_ts + 25,
-            )
 
             # 4) Unverified REVOKE (spot at 61000 > 58000) -> does NOT clear HOLD_REVIEW_LLM_UNAVAILABLE
             mode_box["verdict"] = "REVOKE"
-            with _readonly_workbench_server(fresh_view, {}) as wb_url:
+            with monkeypatch.context() as mc:
+                snap_fresh = _install_hold_direct_evidence(
+                    mc,
+                    tmp_path / "snap_unver.jsonl",
+                    now_ms=wall_now,
+                    flow_end_ms=es_ts + 20,
+                    expiry_ms=ep.expiry_ms,
+                    pin_computed_ms=es_ts + 25,
+                )
                 rc3 = hold_reviewer.main([
                     "--exec-status", str(status_path),
                     "--dossier-root", str(dos_root),
                     "--cooldown-file", str(cd_file),
                     "--deribit-base-url", deribit_url,
-                    "--workbench-url", wb_url,
+                    "--snapshots-jsonl", str(snap_fresh),
                     "--cooldown-ms", "0",
                 ])
                 assert rc3 == 0
@@ -818,13 +825,21 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
 
             # 5) Valid full-evidence AI_HOLD -> clears BOTH HOLD_REVIEW_LLM_UNAVAILABLE and HOLD_REVIEW_EVIDENCE_UNAVAILABLE!
             mode_box["verdict"] = "HOLD"
-            with _readonly_workbench_server(fresh_view, {}) as wb_url:
+            with monkeypatch.context() as mc:
+                snap_fresh = _install_hold_direct_evidence(
+                    mc,
+                    tmp_path / "snap_hold.jsonl",
+                    now_ms=wall_now,
+                    flow_end_ms=es_ts + 20,
+                    expiry_ms=ep.expiry_ms,
+                    pin_computed_ms=es_ts + 25,
+                )
                 rc4 = hold_reviewer.main([
                     "--exec-status", str(status_path),
                     "--dossier-root", str(dos_root),
                     "--cooldown-file", str(cd_file),
                     "--deribit-base-url", deribit_url,
-                    "--workbench-url", wb_url,
+                    "--snapshots-jsonl", str(snap_fresh),
                     "--cooldown-ms", "0",
                 ])
                 assert rc4 == 0
@@ -926,7 +941,7 @@ def test_five_state_freeze_crash_recovery_os_race_and_v21_compat(
                 (h_pc / "evidence" / "source.json").write_bytes(orig_src_bytes)
             assert deal_runner._freeze_state(h_pc) == "PARTIAL_CORRUPT"
             assert deal_runner.main([
-                "--root", str(dos_pc), "--archive", str(arch), "--workbench-url", "none",
+                "--root", str(dos_pc), "--archive", str(arch), "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]) == 0
             assert not (h_pc / "expected.json").exists()
@@ -945,17 +960,16 @@ def test_five_state_freeze_crash_recovery_os_race_and_v21_compat(
         })
         (h_rec / "evidence" / "identity.json").write_bytes(id_b)
         assert deal_runner._freeze_state(h_rec, expected_expiry_ms=expiry_ms) == "PARTIAL_RECOVERABLE"
-        wb_hits: list[str] = []
-        orig_http_get = deal_runner._http_get_json
+        live_cap_hits: list[dict[str, Any]] = []
 
-        def _counting_get(url, **kw):
-            wb_hits.append(url)
-            return orig_http_get(url, **kw)
+        def _counting_capture(**kw):
+            live_cap_hits.append(dict(kw))
+            return {"cases_by_side": {}, "absent_sides": {}, "diagnostics": {}}
 
-        monkeypatch.setattr(deal_runner, "_http_get_json", _counting_get)
-        with _readonly_workbench_server({"candidates": []}, {}) as wb_empty:
+        with monkeypatch.context() as mc:
+            mc.setattr(deal_runner.market_snap, "capture_foreground_deal_cases", _counting_capture)
             assert deal_runner.main([
-                "--root", str(dos_rec), "--archive", str(tmp_path / "no_arch"), "--workbench-url", wb_empty,
+                "--root", str(dos_rec), "--archive", str(tmp_path / "no_arch"),
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]) == 0
             assert (h_rec / "evidence" / "input.md").read_bytes() == in_b
@@ -963,7 +977,7 @@ def test_five_state_freeze_crash_recovery_os_race_and_v21_compat(
             assert (h_rec / "evidence" / "identity.json").read_bytes() == id_b
             assert (h_rec / "decision.json").is_file()
             assert len(posted) == 1
-            assert wb_hits == []
+            assert live_cap_hits == []
 
     # 4) Crash between attempt.json and decision.json -> RECOVERED_DECISION_PROJECTION keeping original ordinal
     dos_proj = tmp_path / "dos_proj"
@@ -1067,7 +1081,7 @@ def test_five_state_freeze_crash_recovery_os_race_and_v21_compat(
             })
             cmd = [
                 sys.executable, str(ROOT / "tools" / "astra_deal_runner_v1.py"),
-                "--root", str(dos_mp), "--archive", str(arch), "--workbench-url", "none",
+                "--root", str(dos_mp), "--archive", str(arch), "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]
             p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)

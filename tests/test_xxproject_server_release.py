@@ -312,8 +312,26 @@ def test_server_health_checker_green_and_failure_paths(tmp_path: Path):
     kpf_72h = {"generated_at_ms": now_ms - (72 * 3_600_000), "status": "READY", "version_id": "kpf-test"}
     kpf_current.write_text(json.dumps(kpf_72h), encoding="utf-8")
     r_kpf_stale = run_check()
-    assert r_kpf_stale["ok"] is False
+    assert r_kpf_stale["core_ok"] is True
+    assert r_kpf_stale["ok"] is True
+    assert r_kpf_stale["observation_ok"] is False
     assert r_kpf_stale["checks"]["kpf_light"]["reason"] == "kpf_stale"
+    assert health_check.run_health_check(
+        signal_logs_dir=sig_logs,
+        signal_state_dir=sig_state,
+        gex_url="http://127.0.0.1:8000",
+        workbench_url="http://127.0.0.1:8895",
+        workbench_env=None,
+        map_current=map_current,
+        kpf_current=kpf_current,
+        archive_root=archive_root,
+        player_plan=plan_copy,
+        release_dir=release_dir,
+        skip_network=True,
+        require_release_manifest=True,
+        require_observation=True,
+        now_ms=now_ms,
+    )["ok"] is False
 
     kpf_current.write_text(
         json.dumps({"generated_at_ms": now_ms - 5_000, "status": "READY", "version_id": "kpf-test"}),
@@ -477,8 +495,27 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
         now_ms=now_ms,
         http_get=fake_http,
     )
-    assert no_auth["ok"] is False
+    assert no_auth["core_ok"] is True
+    assert no_auth["ok"] is True
+    assert no_auth["observation_ok"] is False
     assert no_auth["checks"]["workbench"]["reason"] == "workbench_token_unreadable_or_missing"
+    assert health_check.run_health_check(
+        signal_logs_dir=sig_logs,
+        signal_state_dir=sig_state,
+        gex_url="http://127.0.0.1:8000",
+        workbench_url="http://127.0.0.1:8895",
+        workbench_env=tmp_path / "missing.env",
+        map_current=map_current,
+        kpf_current=kpf_current,
+        archive_root=archive_root,
+        player_plan=plan_copy,
+        release_dir=None,
+        skip_network=False,
+        require_workbench_auth=True,
+        require_observation=True,
+        now_ms=now_ms,
+        http_get=fake_http,
+    )["ok"] is False
 
     # 3. Fail on execution_allowed=True or stale GEX /v1/info
     wb_exec_allowed[0] = True
@@ -499,6 +536,7 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
         http_get=fake_http,
     )
     assert bad_wb["ok"] is False
+    assert bad_wb["core_ok"] is False
     assert bad_wb["checks"]["workbench"]["reason"] == "workbench_execution_allowed_must_be_false"
 
     wb_exec_allowed[0] = False
@@ -519,8 +557,27 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
         now_ms=now_ms,
         http_get=fake_http,
     )
-    assert bad_gex["ok"] is False
+    assert bad_gex["core_ok"] is True
+    assert bad_gex["ok"] is True
+    assert bad_gex["observation_ok"] is False
     assert bad_gex["checks"]["gexmonitorapi"]["reason"] == "gexmonitorapi_not_ready_or_stale"
+    assert health_check.run_health_check(
+        signal_logs_dir=sig_logs,
+        signal_state_dir=sig_state,
+        gex_url="http://127.0.0.1:8000",
+        workbench_url="http://127.0.0.1:8895",
+        workbench_env=wb_env,
+        map_current=map_current,
+        kpf_current=kpf_current,
+        archive_root=archive_root,
+        player_plan=plan_copy,
+        release_dir=None,
+        skip_network=False,
+        require_workbench_auth=True,
+        require_observation=True,
+        now_ms=now_ms,
+        http_get=fake_http,
+    )["ok"] is False
 
 
 def test_deploy_release_fail_before_mutate_dropin_backup_and_window_guard(
@@ -552,15 +609,15 @@ def test_deploy_release_fail_before_mutate_dropin_backup_and_window_guard(
     archived = prefix / "opt" / "xxproject" / "unit_backups" / r1["release_id"] / "astra-workbench-v20.service.d" / "50-legacy.conf"
     assert archived.is_file()
 
-    # 2. Missing host GEX venv fails BEFORE mutating releases/, current pointer, or units
+    # 2. Missing host GEX venv fails under require_observation=True BEFORE mutating releases/, current pointer, or units
     monkeypatch.setattr(deployer.os, "name", "posix")
     with pytest.raises(RuntimeError, match="MISSING_HOST_GEX_RUNTIME_VENV"):
-        deployer.cmd_install(pkg_v2, prefix, apply_units=True, no_systemd=False)
+        deployer.cmd_install(pkg_v2, prefix, apply_units=True, no_systemd=False, require_observation=True)
     assert deployer.cmd_status(prefix)["current"] == r1["release_id"]
     assert r2["release_id"] not in deployer.cmd_status(prefix)["available_releases"]
 
     with pytest.raises(RuntimeError, match="MISSING_HOST_GEX_RUNTIME_VENV"):
-        deployer.cmd_rollback(prefix, to_release=r1["release_id"], apply_units=True, no_systemd=False)
+        deployer.cmd_rollback(prefix, to_release=r1["release_id"], apply_units=True, no_systemd=False, require_observation=True)
     assert deployer.cmd_status(prefix)["current"] == r1["release_id"]
 
     # 3. Root settlement (08:00 UTC) and auto-deal (16:00 UTC) windows refuse un-overridden deploy

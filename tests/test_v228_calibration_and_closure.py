@@ -1001,16 +1001,16 @@ def test_v228_p1_sweep_cooldown_and_js_window_labels(tmp_path: Path, monkeypatch
         "get_index_chart_data",
         lambda *_a, **_kw: ((now_ms - 30_000, 62000.0), (now_ms - 1_000, 62000.0)),
     )
-    rc_hr = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--workbench-url", "off"])
+    rc_hr = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence"])
     assert rc_hr == 0
     hr_out = json.loads(capsys.readouterr().out.strip())
     assert hr_out["status"] == "SKIPPED_COOLDOWN" and hr_out["cooldown_ms"] == hold_reviewer.DEFAULT_HOLD_REVIEW_COOLDOWN_MS
     # Explicit --cooldown-ms 0 or --force bypasses cooldown cleanly (no paid LLM; fails closed cleanly on mock port 9)
-    rc_hr0 = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--workbench-url", "off", "--cooldown-ms", "0"])
+    rc_hr0 = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence", "--cooldown-ms", "0"])
     assert rc_hr0 == 0
     assert json.loads(capsys.readouterr().out.strip())["status"] != "SKIPPED_COOLDOWN"
     monkeypatch.setenv("ASTRA_HOLD_REVIEW_COOLDOWN_MS", "0")
-    rc_hre = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--workbench-url", "off"])
+    rc_hre = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence"])
     assert rc_hre == 0
     assert json.loads(capsys.readouterr().out.strip())["status"] != "SKIPPED_COOLDOWN"
 
@@ -1757,4 +1757,4 @@ def test_v228_r3_entry_diag_ghost_book_and_hold_cooldown(tmp_path: Path, monkeyp
     for bad_env in ("abc", "-5"):
         monkeypatch.setenv("ASTRA_HOLD_REVIEW_COOLDOWN_MS", bad_env)
         with pytest.raises(ValueError, match="ASTRA_HOLD_REVIEW_COOLDOWN_MS|negative_cooldown"):
-            hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(tmp_path), "--workbench-url", "off"])
+            hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(tmp_path), "--no-incremental-evidence"])

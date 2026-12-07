@@ -14,12 +14,14 @@ from typing import Any
 if __package__:
     from . import astra_data_engine_v23 as data
     from . import astra_data_projection_v23 as data_projection
+    from . import astra_deribit_cooldown_v1 as deribit_cooldown
     from . import astra_underwriting_fact_context_v20 as facts
     from . import astra_map_projection_v24 as projection
     from . import astra_map_sources_v24 as sources
 else:
     import astra_data_engine_v23 as data
     import astra_data_projection_v23 as data_projection
+    import astra_deribit_cooldown_v1 as deribit_cooldown
     import astra_underwriting_fact_context_v20 as facts
     import astra_map_projection_v24 as projection
     import astra_map_sources_v24 as sources
@@ -122,23 +124,26 @@ def collect(config: dict, *, now_ms: int | None = None, transport=None) -> dict:
     captured = sources.collect_sources(engine, began, transport=transport, config=source_cfg) if config.get("sources_enabled", True) else []
     price_record = None
     if config.get("sources_enabled", True) and config.get("index_enabled", True):
-        try:
-            def load_index():
-                body = sources._get_json("https://www.deribit.com/api/v2/public/ticker", {"instrument_name": "BTC-PERPETUAL"}, transport=transport)
-                result = body.get("result") or {}
-                price = projection._number(result.get("index_price"))
-                stamp = result.get("timestamp")
-                if price is None or price <= 0 or not isinstance(stamp, int) or isinstance(stamp, bool):
-                    raise ValueError("MAP_INDEX_PRICE_OR_CLOCK_MISSING")
-                retrieved = int(time.time()*1000) if now_ms is None else began
-                return {"values": {"price_usd": price, "price_basis": "DERIBIT_BTC_USD_INDEX",
-                                   "source": "deribit_public_ticker_index", "timestamp": stamp},
-                        "observation_end_ms": stamp, "retrieved_at_ms": retrieved,
-                        "source_revision": str(stamp), "data_state": "OK", "source_ref": "Deribit public/ticker BTC-PERPETUAL"}
-            price_record = engine.fetch(INDEX, load_index, now_ms=max(began,int(time.time()*1000) if now_ms is None else began))
-            captured.append(price_record)
-        except (data.DataEngineError, ValueError, OSError):
-            pass
+        bg_cd = (deribit_cooldown.remaining_ms(now_ms=began, lane="background") > 0) if transport is None else False
+        fg_busy = deribit_cooldown.foreground_active(now_ms=began) if transport is None else False
+        if not bg_cd and not fg_busy:
+            try:
+                def load_index():
+                    body = sources._get_json("https://www.deribit.com/api/v2/public/ticker", {"instrument_name": "BTC-PERPETUAL"}, transport=transport)
+                    result = body.get("result") or {}
+                    price = projection._number(result.get("index_price"))
+                    stamp = result.get("timestamp")
+                    if price is None or price <= 0 or not isinstance(stamp, int) or isinstance(stamp, bool):
+                        raise ValueError("MAP_INDEX_PRICE_OR_CLOCK_MISSING")
+                    retrieved = int(time.time()*1000) if now_ms is None else began
+                    return {"values": {"price_usd": price, "price_basis": "DERIBIT_BTC_USD_INDEX",
+                                       "source": "deribit_public_ticker_index", "timestamp": stamp},
+                            "observation_end_ms": stamp, "retrieved_at_ms": retrieved,
+                            "source_revision": str(stamp), "data_state": "OK", "source_ref": "Deribit public/ticker BTC-PERPETUAL"}
+                price_record = engine.fetch(INDEX, load_index, now_ms=max(began,int(time.time()*1000) if now_ms is None else began))
+                captured.append(price_record)
+            except (data.DataEngineError, ValueError, OSError):
+                pass
     # The freeze cutoff follows completed actual retrieval; starting the network
     # request does not make a subsequently obtained record available earlier.
     now = max([began, int(time.time() * 1000) if now_ms is None else began] +

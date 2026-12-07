@@ -5,6 +5,7 @@ Description=Refresh bounded Astra MAP data every five minutes
 OnBootSec=120
 OnUnitInactiveSec=300
 AccuracySec=5
+RandomizedDelaySec=20s
 Persistent=false
 Unit=astra-map-data.service
 

@@ -2,7 +2,8 @@
 Description=Run the research archive tick every 10 minutes
 
 [Timer]
-OnCalendar=*:03/10
+OnCalendar=*-*-* 00..15,17..23:03/10:00 UTC
+OnCalendar=*-*-* 16:33,43,53:00 UTC
 AccuracySec=30s
 Persistent=false
 

@@ -514,26 +514,17 @@ def test_regime_isolation_evidence_qual_deal_runner_archive_and_same_strike(tmp_
     arch_cdir.mkdir(parents=True, exist_ok=True)
     with gzip.open(arch_cdir / f"{slot_dt:%H}_put_{p35['case_id']}.json.gz", "wt", encoding="utf-8") as gf:
         json.dump(p35, gf)
-    wb_view = {
-        "updated_at_ms": now_ms,
-        "discovery": {"short_delta_target_abs": 0.24, "capture_state": "COMPLETE", "selected_expiry_ms": exp_ms, "candidates": {"put": {"status": "candidate"}, "call": {"status": "candidate"}}},
-        "discovery_status": {"capture_state": "COMPLETE", "upstream_code": None},
-        "candidates": [
-            {"side": "put", "formal_evidence_eligible": True, "discovery": {"short_delta_target_abs": 0.24}, "snapshot": {"snapshot_id": "snap_p24", "contract": {"expiry_ms": exp_ms}}},
-            {"side": "call", "formal_evidence_eligible": True, "discovery": {"short_delta_target_abs": 0.24}, "snapshot": {"snapshot_id": "snap_c24", "contract": {"expiry_ms": exp_ms}}},
-        ],
-    }
-    monkeypatch.setattr(
-        deal_runner,
-        "_http_get_json",
-        lambda url, **_kw: wb_view if url.endswith("/api/workbench") else (p24 if "snap_p24" in url else c24),
-    )
     collected = deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms,
         expiry_ms=exp_ms,
         now_ms=now_ms,
         archive_root=collect_arch,
-        workbench_url="http://127.0.0.1:18080",
+        live_capture=True,
+        live_capture_fn=lambda **_kw: {
+            "cases_by_side": {"put": p24, "call": c24},
+            "absent_sides": {},
+            "diagnostics": {},
+        },
         plan_doc=plan_24,
     )
     assert collected is not None and collected["readiness_status"] == "SOURCE_READY"

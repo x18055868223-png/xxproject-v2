@@ -11,7 +11,11 @@ WorkingDirectory=/opt/xxproject/current
 ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_map_data_server_v24.py --config /opt/astra-map-data/config.json
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
 Nice=10
+CPUWeight=30
+IOWeight=30
+OOMScoreAdjust=300
 CPUQuota=25%
 MemoryHigh=384M
 MemoryMax=512M

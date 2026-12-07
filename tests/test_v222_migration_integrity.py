@@ -42,6 +42,7 @@ from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_market_snapshot_v1 as market_snap
+from tools import astra_underwriting_fact_context_v20 as fact_context
 from tests import test_astra_exec_p2_integration as exec_p2
 from tests import test_p5_exec_unified_joint as joint
 from tests.test_v21_instruction_joint import _done, _response_event, _responses_server, _script
@@ -169,46 +170,84 @@ def _write_plan_for_slot(tmp_path: Path, name: str, slot_ms: int, *, expiry_offs
     return p
 
 
-@contextmanager
-def _readonly_workbench_server(view_payload: dict[str, Any], case_files: dict[str, dict[str, Any]]):
-    class _H(BaseHTTPRequestHandler):
-        def log_message(self, _fmt, *_args):
-            return
+def _write_hold_snapshots_jsonl(
+    path: Path,
+    *,
+    flow_end_ms: int,
+    spot_usd: float = 62_000.0,
+    flow_gap: bool = False,
+    flow_bar_complete: bool = True,
+    asof_ms: int | None = None,
+) -> Path:
+    ts = int(asof_ms if asof_ms is not None else flow_end_ms)
+    row = {
+        "schema_name": "EvaluationSnapshot",
+        "schema_version": "2.0.0",
+        "decision": {
+            "ts_ms": ts,
+            "demo_version": fact_context.REQUIRED_FMZ_VERSION,
+            "symbol": "BTC",
+            "runtime_facts": {
+                "runtime_mode": "live_public_read_only",
+                "current_price": spot_usd,
+                "current_price_source": "deribit_public_index",
+                "current_price_observed_ms": ts,
+                "source_quality": {"identity": "live_public", "production_eligible": True},
+            },
+        },
+        "factor_snapshot": {
+            "flow": {
+                "micro_flow": {
+                    "fast_4h": {
+                        "data_ready": True,
+                        "symbol": "BTCUSDT",
+                        "source": "binance_spot_aggtrades",
+                        "cvd_unit": "BTC",
+                        "cvd_sum": -420.5,
+                        "momentum_return_pct": -2.15,
+                        "bar_complete": flow_bar_complete,
+                        "gap": flow_gap,
+                        "window_start_ms": flow_end_ms - 4 * 3_600_000,
+                        "end_ts_ms": flow_end_ms,
+                        "available_at_ms": flow_end_ms,
+                    }
+                }
+            }
+        },
+    }
+    path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
 
-        def do_GET(self):
-            if self.path.startswith("/api/workbench/case-file/"):
-                sid = self.path.split("/api/workbench/case-file/", 1)[1].split("?", 1)[0]
-                doc = case_files.get(sid)
-                if doc is None:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                body = json.dumps(doc).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path.startswith("/api/workbench"):
-                body = json.dumps(view_payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            self.send_response(404)
-            self.end_headers()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
-        yield f"http://127.0.0.1:{srv.server_address[1]}"
-    finally:
-        srv.shutdown()
-        srv.server_close()
+def _install_hold_direct_evidence(
+    mc: pytest.MonkeyPatch,
+    snap_path: Path,
+    *,
+    now_ms: int,
+    flow_end_ms: int,
+    expiry_ms: int,
+    pin_computed_ms: int,
+    pin_stale: bool = False,
+    flow_gap: bool = False,
+    flow_bar_complete: bool = True,
+) -> Path:
+    _write_hold_snapshots_jsonl(
+        snap_path,
+        flow_end_ms=flow_end_ms,
+        flow_gap=flow_gap,
+        flow_bar_complete=flow_bar_complete,
+    )
+    eg_view = _make_wb_view(
+        now_ms=now_ms,
+        flow_end_ms=flow_end_ms,
+        expiry_ms=expiry_ms,
+        pin_computed_ms=pin_computed_ms,
+        pin_stale=pin_stale,
+        flow_gap=flow_gap,
+        flow_bar_complete=flow_bar_complete,
+    )["expiry_gamma"]
+    mc.setattr(hold_reviewer.market_snap, "collect_direct_expiry_gamma", lambda *_a, **_kw: (eg_view, None))
+    return snap_path
 
 
 def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
@@ -269,7 +308,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         _write_archive_case(arch_no_l4, slot_ms, "call", call_no_l4)
         assert deal_runner.main([
             "--root", str(tmp_path / "dos_no_l4"), "--archive", str(arch_no_l4),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert len(posted) == 0
 
@@ -279,7 +318,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         _write_archive_case(arch_bad_l4, slot_ms, "call", call_ok)
         assert deal_runner.main([
             "--root", str(tmp_path / "dos_bad_l4"), "--archive", str(arch_bad_l4),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert len(posted) == 0
 
@@ -288,7 +327,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         _write_archive_case(arch_unexp, slot_ms, "put", put_ok)
         assert deal_runner.main([
             "--root", str(tmp_path / "dos_unexp"), "--archive", str(arch_unexp),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert len(posted) == 0
 
@@ -306,14 +345,14 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         _write_archive_case(arch_stale, slot_ms, "call", call_wrong_exp)
         assert deal_runner.main([
             "--root", str(tmp_path / "dos_stale"), "--archive", str(arch_stale),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert len(posted) == 0
 
         old_plan = _write_plan_for_slot(tmp_path, "plan_expired.json", now_ms - 3_600_000, deal_grace_ms=1_800_000)
         assert deal_runner.main([
             "--root", str(tmp_path / "dos_outwin"), "--archive", str(arch_unexp),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(old_plan),
+            "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(old_plan),
         ]) == 0
         assert len(posted) == 0
 
@@ -332,7 +371,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
             monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
             assert deal_runner.main([
                 "--root", str(dos_ok), "--archive", str(arch_ok),
-                "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+                "--no-live-capture", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]) == 0
         assert len(posted) == 1
         exp_files = list((dos_ok / "dossiers").glob("Deribit_BTC_*/hands/hand_*/expected.json"))
@@ -383,12 +422,28 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         }
         with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
             monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
-            with _readonly_workbench_server(view_single, {"snap_put_1": put_ok}) as wb_url:
+            absent_single = market_snap.extract_proven_absent_sides_from_discovery(
+                view_single["discovery"],
+                candidate_items=view_single["candidates"],
+                target_expiry_ms=expiry_ms,
+                slot_ms=slot_ms,
+                now_ms=now_ms,
+                expected_short_delta_target_abs=0.24,
+            )
+            with monkeypatch.context() as mc:
+                mc.setattr(
+                    deal_runner.market_snap,
+                    "capture_foreground_deal_cases",
+                    lambda **_kw: {
+                        "cases_by_side": {"put": put_ok},
+                        "absent_sides": absent_single,
+                        "diagnostics": {},
+                    },
+                )
                 dos_single = tmp_path / "dos_single"
                 assert deal_runner.main([
                     "--root", str(dos_single),
                     "--archive", str(tmp_path / "missing_archive"),
-                    "--workbench-url", wb_url,
                     "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                     "--plan", str(plan_file),
                 ]) == 0
@@ -401,14 +456,32 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
 
         # 7) Upstream capture error masquerading as missing side -> BLOCKED (0 extra POSTs)
         view_err = json.loads(json.dumps(view_single))
+        view_err["discovery"]["capture_state"] = "PARTIAL"
         view_err["discovery_status"]["capture_state"] = "PARTIAL"
         view_err["discovery_status"]["upstream_code"] = 429
         view_err["candidates"][1]["capture_gaps"] = ["delta_population_capture_incomplete"]
-        with _readonly_workbench_server(view_err, {"snap_put_1": put_ok}) as wb_url_err:
+        absent_err = market_snap.extract_proven_absent_sides_from_discovery(
+            view_err["discovery"],
+            candidate_items=view_err["candidates"],
+            target_expiry_ms=expiry_ms,
+            slot_ms=slot_ms,
+            now_ms=now_ms,
+            expected_short_delta_target_abs=0.24,
+        )
+        assert absent_err == {}
+        with monkeypatch.context() as mc:
+            mc.setattr(
+                deal_runner.market_snap,
+                "capture_foreground_deal_cases",
+                lambda **_kw: {
+                    "cases_by_side": {"put": put_ok},
+                    "absent_sides": absent_err,
+                    "diagnostics": {},
+                },
+            )
             assert deal_runner.main([
                 "--root", str(tmp_path / "dos_err"),
                 "--archive", str(tmp_path / "missing_archive"),
-                "--workbench-url", wb_url_err,
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                 "--plan", str(plan_file),
             ]) == 0
@@ -493,7 +566,7 @@ def test_sec5_freeze_crash_and_mp_race(
         monkeypatch.setenv("LLM_MODEL", "gpt-test")
         for corrupt_tag in ("d1", "d2"):
             assert deal_runner.main([
-                "--root", str(tmp_path / corrupt_tag), "--archive", str(arch), "--workbench-url", "none",
+                "--root", str(tmp_path / corrupt_tag), "--archive", str(arch), "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]) == 0
             h_cor = tmp_path / corrupt_tag / "dossiers" / did / "hands" / hid
@@ -502,7 +575,7 @@ def test_sec5_freeze_crash_and_mp_race(
             assert len(posted) == 0
 
         rc = deal_runner.main([
-            "--root", str(dos_recover), "--archive", str(arch), "--workbench-url", "none",
+            "--root", str(dos_recover), "--archive", str(arch), "--no-live-capture",
             "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ])
         assert rc == 0 and len(posted) == 1
@@ -521,7 +594,7 @@ def test_sec5_freeze_crash_and_mp_race(
         (h_exp / "evidence").mkdir(parents=True, exist_ok=True)
         (h_exp / "evidence" / "identity.json").write_bytes(seal.encode({"input_sha256": "a", "source_sha256": "b"}))
         rc_exp = deal_runner.main([
-            "--root", str(dos_exp), "--archive", str(arch), "--workbench-url", "none",
+            "--root", str(dos_exp), "--archive", str(arch), "--no-live-capture",
             "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(exp_plan),
         ])
         assert rc_exp == 0 and len(posted) == 1
@@ -554,7 +627,7 @@ def test_sec5_freeze_crash_and_mp_race(
                 str(ROOT / "tools" / "astra_deal_runner_v1.py"),
                 "--root", str(dos_mp),
                 "--archive", str(arch),
-                "--workbench-url", "none",
+                "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                 "--plan", str(plan_file),
             ]
@@ -661,7 +734,7 @@ def test_sec5_post_commit_freeze_corruption_fails_closed(
             plugin=plugin, llm_config=cfg, clock=lambda: now_ms + 500, slot_ms=slot_ms,
         )["status"] == "FROZEN_EVIDENCE_CORRUPT"
         assert deal_runner.main([
-            "--root", str(dos_a), "--archive", str(arch), "--workbench-url", "none",
+            "--root", str(dos_a), "--archive", str(arch), "--no-live-capture",
             "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert _snapshot_tree(h_a) == snap_a
@@ -679,7 +752,7 @@ def test_sec5_post_commit_freeze_corruption_fails_closed(
 
         assert deal_runner._freeze_state(h_b) == "COMMITTED_CORRUPT"
         assert deal_runner.main([
-            "--root", str(dos_b), "--archive", str(arch), "--workbench-url", "none",
+            "--root", str(dos_b), "--archive", str(arch), "--no-live-capture",
             "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
         ]) == 0
         assert _snapshot_tree(h_b) == snap_b
@@ -946,7 +1019,7 @@ def test_section10_full_single_chain_official_plan_to_settlement(
             monkeypatch.setenv("LLM_BASE_URL", ep_url)
             monkeypatch.setenv("LLM_MODEL", "gpt-test")
             rc = deal_runner.main([
-                "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
+                "--root", str(dos_root), "--archive", str(arch_root), "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ])
             assert rc == 0 and len(posted) == 1
@@ -1123,7 +1196,7 @@ def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
         with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
             monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
             assert deal_runner.main([
-                "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
+                "--root", str(dos_root), "--archive", str(arch_root), "--no-live-capture",
                 "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
             ]) == 0
         monkeypatch.delenv("ASTRA_DERIBIT_PUBLIC_URL", raising=False)
@@ -1187,14 +1260,22 @@ def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
             cd_file = tmp_path / "cd.json"
 
             with _mock_deribit_http_server(58_000.0, [[touch_ts, 58_000.0]]) as deribit_url:
-                # Negative CLI run: pre-ES Workbench data -> AI_REVOKE_UNVERIFIED -> Coordinator ignores exit!
-                with _readonly_workbench_server(stale_view, {}) as wb_stale_url:
+                # Negative CLI run: pre-ES direct objective market data -> AI_REVOKE_UNVERIFIED -> Coordinator ignores exit!
+                with monkeypatch.context() as mc:
+                    snap_stale = _install_hold_direct_evidence(
+                        mc,
+                        tmp_path / "snap_stale.jsonl",
+                        now_ms=wall_now,
+                        flow_end_ms=es_ts - 60_000,
+                        expiry_ms=expiry_ms,
+                        pin_computed_ms=es_ts - 60_000,
+                    )
                     assert hold_reviewer.main([
                         "--exec-status", str(status_path),
                         "--dossier-root", str(dos_root),
                         "--cooldown-file", str(cd_file),
                         "--deribit-base-url", deribit_url,
-                        "--workbench-url", wb_stale_url,
+                        "--snapshots-jsonl", str(snap_stale),
                     ]) == 0
                     res_unver = json.loads(capsys.readouterr().out.strip())
                     assert res_unver["status"] == "AI_REVOKE_UNVERIFIED"
@@ -1203,14 +1284,22 @@ def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
                 assert ep_mid is not None and ep_mid.exit_latched is False
                 assert any("P5_UNVERIFIED_REVOKE_IGNORED" in a for a in ep_mid.alerts)
 
-                # Positive CLI run: qualified post-ES Workbench flow + pin -> AI_REVOKE_AUTHORIZED -> RX/LX -> Settled!
-                with _readonly_workbench_server(fresh_view, {}) as wb_fresh_url:
+                # Positive CLI run: qualified post-ES snapshots.jsonl flow + direct pin -> AI_REVOKE_AUTHORIZED -> RX/LX -> Settled!
+                with monkeypatch.context() as mc:
+                    snap_fresh = _install_hold_direct_evidence(
+                        mc,
+                        tmp_path / "snap_fresh.jsonl",
+                        now_ms=wall_now,
+                        flow_end_ms=es_ts + 20,
+                        expiry_ms=expiry_ms,
+                        pin_computed_ms=es_ts + 25,
+                    )
                     assert hold_reviewer.main([
                         "--exec-status", str(status_path),
                         "--dossier-root", str(dos_root),
                         "--cooldown-file", str(cd_file),
                         "--deribit-base-url", deribit_url,
-                        "--workbench-url", wb_fresh_url,
+                        "--snapshots-jsonl", str(snap_fresh),
                     ]) == 0
                     res_auth = json.loads(capsys.readouterr().out.strip())
                     assert res_auth["status"] == "AI_REVOKE_AUTHORIZED"

@@ -21,12 +21,16 @@ try:
     from . import astra_exec_contracts_v1 as contracts
     from . import astra_financial_instruction as instruction
     from . import astra_llm_transport_v1 as transport
+    from . import astra_market_snapshot_v1 as market_snap
+    from . import astra_underwriting_fact_context_v20 as fact_context
 except ImportError:
     import astra_decision_seal_v1 as seal
     import astra_evidence_qual_v1 as evidence_qual
     import astra_exec_contracts_v1 as contracts
     import astra_financial_instruction as instruction
     import astra_llm_transport_v1 as transport
+    import astra_market_snapshot_v1 as market_snap
+    import astra_underwriting_fact_context_v20 as fact_context
 
 
 HOLD_SYSTEM_PROMPT = (
@@ -49,7 +53,6 @@ class StaleExecStatusError(ValueError):
 
 
 _atomic_write_bytes = seal.atomic_write_bytes
-_http_get_json = transport.http_get_json
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -149,8 +152,8 @@ def qualify_p5_incremental_evidence_with_diag(
     es_fill_at_ms: int | None,
     now_ms: int,
     expiry_ms: int | None = None,
-    workbench_ok: bool | None = None,
-    workbench_error: str | None = None,
+    source_ok: bool | None = None,
+    source_error: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Qualify post-ES incremental evidence using evidence_qual@1 and return structured diagnostics."""
     diag: dict[str, Any] = {
@@ -158,13 +161,13 @@ def qualify_p5_incremental_evidence_with_diag(
         "now_ms": int(now_ms) if isinstance(now_ms, int) else None,
         "channels": {},
     }
-    if workbench_ok is not None:
-        diag["workbench_ok"] = bool(workbench_ok)
-    if workbench_error:
-        diag["workbench_error"] = str(workbench_error)
+    if source_ok is not None:
+        diag["source_ok"] = bool(source_ok)
+    if source_error:
+        diag["source_error"] = str(source_error)
 
     if raw_source is None or isinstance(raw_source, (str, bytes, bytearray)):
-        diag["reason"] = str(workbench_error or "no_qualified_evidence_source")
+        diag["reason"] = str(source_error or "no_qualified_evidence_source")
         diag["qualified_count"] = 0
         return [], diag
     if not evidence_qual.is_clock(now_ms):
@@ -187,7 +190,7 @@ def qualify_p5_incremental_evidence_with_diag(
     if isinstance(raw_source, Mapping):
         raw_updated = raw_source.get("updated_at_ms")
         if raw_updated is not None and (not evidence_qual.is_clock(raw_updated) or int(raw_updated) > int(now_ms)):
-            diag["reason"] = "future_or_invalid_workbench_updated_at_ms"
+            diag["reason"] = "future_or_invalid_source_updated_at_ms"
             diag["qualified_count"] = 0
             return [], diag
 
@@ -306,11 +309,11 @@ def qualify_p5_incremental_evidence_with_diag(
             )
         diag["qualified_count"] = len(out)
         if not out:
-            diag["reason"] = str(workbench_error or "no_post_es_qualified_evidence")
+            diag["reason"] = str(source_error or "no_post_es_qualified_evidence")
         return out, diag
 
     if not isinstance(raw_source, Sequence):
-        diag["reason"] = str(workbench_error or "invalid_evidence_source")
+        diag["reason"] = str(source_error or "invalid_evidence_source")
         diag["qualified_count"] = 0
         return [], diag
     seen_refs: set[str] = set()
@@ -378,7 +381,7 @@ def qualify_p5_incremental_evidence_with_diag(
         diag["rejected"] = rejected
     diag["qualified_count"] = len(out)
     if not out:
-        diag["reason"] = str(workbench_error or ("all_items_rejected" if rejected else "no_post_es_qualified_evidence"))
+        diag["reason"] = str(source_error or ("all_items_rejected" if rejected else "no_post_es_qualified_evidence"))
     return out, diag
 
 
@@ -400,74 +403,116 @@ def qualify_p5_incremental_evidence(
 
 
 def _fetch_incremental_market_context_detailed(
-    workbench_url: str | None,
     *,
+    snapshots_jsonl: Path | str | None = None,
+    public_client: Any | None = None,
     es_fill_at_ms: int | None = None,
     expiry_ms: int | None = None,
     now_ms: int | None = None,
-    token: str = "",
-    timeout_s: float = 15.0,
+    clock_ms: Callable[[], int] | None = None,
+    enabled: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Read-only fetch of qualified post-ES market context (flow/gamma/rv24) with workbench diagnostics."""
-    base = (workbench_url or "").strip().rstrip("/")
+    """Direct objective fetch of post-ES incremental evidence (snapshots.jsonl flow + Deribit pin/RV24) without Workbench."""
 
     def _eval_now() -> int:
-        return int(now_ms if now_ms is not None else time.time() * 1000)
+        if now_ms is not None:
+            return int(now_ms)
+        if clock_ms is not None:
+            return int(clock_ms())
+        return int(time.time() * 1000)
 
-    if not base or base.lower() in {"none", "off"}:
+    if not enabled or (not snapshots_jsonl and public_client is None):
         items, diag = qualify_p5_incremental_evidence_with_diag(
             None,
             es_fill_at_ms=es_fill_at_ms,
             now_ms=_eval_now(),
             expiry_ms=expiry_ms,
-            workbench_ok=False,
-            workbench_error="workbench_disabled",
+            source_ok=False,
+            source_error="incremental_evidence_disabled",
         )
         diag["prequalified"] = True
+        diag["source_mode"] = "direct_objective"
         return items, diag
-    try:
-        view = _http_get_json(f"{base}/api/workbench", token=token, timeout_s=timeout_s)
-        items, diag = qualify_p5_incremental_evidence_with_diag(
-            view,
-            es_fill_at_ms=es_fill_at_ms,
-            now_ms=_eval_now(),
+
+    pre_now = _eval_now()
+    source_errors: dict[str, str] = {}
+    m_ctx: dict[str, Any] = {}
+    if snapshots_jsonl:
+        snap_path = Path(snapshots_jsonl)
+        if snap_path.is_file():
+            try:
+                loaded_ctx = fact_context.latest_from_jsonl(snap_path, pre_now)
+                if isinstance(loaded_ctx, Mapping):
+                    m_ctx = dict(loaded_ctx)
+            except Exception as exc:
+                source_errors["spot_flow"] = f"{type(exc).__name__}:{exc}"[:160]
+        else:
+            source_errors["spot_flow"] = "snapshots_jsonl_missing"
+
+    eg_view: dict[str, Any] = {}
+    if public_client is not None:
+        fetched_eg, eg_err = market_snap.collect_direct_expiry_gamma(
+            public_client,
             expiry_ms=expiry_ms,
-            workbench_ok=True,
-            workbench_error=None,
+            now_ms=pre_now,
+            clock_ms=clock_ms or (lambda: int(time.time() * 1000)),
         )
-        diag["prequalified"] = True
-        return items, diag
-    except Exception as exc:
-        err = f"{type(exc).__name__}:{exc}"[:240]
-        items, diag = qualify_p5_incremental_evidence_with_diag(
-            None,
-            es_fill_at_ms=es_fill_at_ms,
-            now_ms=_eval_now(),
-            expiry_ms=expiry_ms,
-            workbench_ok=False,
-            workbench_error=err,
-        )
-        diag["prequalified"] = True
-        return items, diag
+        if isinstance(fetched_eg, Mapping):
+            eg_view = dict(fetched_eg)
+        if eg_err:
+            source_errors["expiry_gamma"] = str(eg_err)[:160]
+
+    # Refresh wall clock strictly AFTER all I/O completes (V2.2.6 P1-1 parity).
+    post_now = _eval_now()
+    if m_ctx:
+        snap_ts = m_ctx.get("snapshot_ts_ms")
+        if not evidence_qual.is_clock(snap_ts):
+            m_ctx = {}
+            source_errors["spot_flow"] = "snapshots_jsonl_empty_or_unusable"
+        elif int(snap_ts) > post_now:
+            m_ctx = {}
+            source_errors["spot_flow"] = "future_snapshot_ts_ms"
+
+    raw_source: dict[str, Any] | None = (
+        {"market_context": m_ctx, "expiry_gamma": eg_view}
+        if (m_ctx or eg_view)
+        else None
+    )
+    src_err_str = "; ".join(f"{k}:{v}" for k, v in sorted(source_errors.items())) if source_errors else None
+    items, diag = qualify_p5_incremental_evidence_with_diag(
+        raw_source,
+        es_fill_at_ms=es_fill_at_ms,
+        now_ms=post_now,
+        expiry_ms=expiry_ms,
+        source_ok=bool(m_ctx or eg_view),
+        source_error=src_err_str if not (m_ctx or eg_view) else None,
+    )
+    diag["prequalified"] = True
+    diag["source_mode"] = "direct_objective"
+    if source_errors:
+        diag["source_errors"] = source_errors
+    return items, diag
 
 
 def _fetch_incremental_market_context(
-    workbench_url: str | None,
     *,
+    snapshots_jsonl: Path | str | None = None,
+    public_client: Any | None = None,
     es_fill_at_ms: int | None = None,
     expiry_ms: int | None = None,
     now_ms: int | None = None,
-    token: str = "",
-    timeout_s: float = 15.0,
+    clock_ms: Callable[[], int] | None = None,
+    enabled: bool = True,
 ) -> list[dict[str, Any]]:
-    """Read-only fetch of qualified post-ES market context (flow/gamma/rv24) beyond raw spot touch."""
+    """Direct objective fetch of qualified post-ES market context (flow/gamma/rv24) beyond raw spot touch."""
     items, _ = _fetch_incremental_market_context_detailed(
-        workbench_url,
+        snapshots_jsonl=snapshots_jsonl,
+        public_client=public_client,
         es_fill_at_ms=es_fill_at_ms,
         expiry_ms=expiry_ms,
         now_ms=now_ms,
-        token=token,
-        timeout_s=timeout_s,
+        clock_ms=clock_ms,
+        enabled=enabled,
     )
     return items
 
@@ -701,15 +746,15 @@ def _review_active_episode_locked(
         qualified_items = [dict(it) for it in qualified_evidence if isinstance(it, Mapping)]
         merged_diag = {k: v for k, v in evidence_diag.items() if k != "prequalified"}
     else:
-        wb_ok_arg = evidence_diag.get("workbench_ok") if isinstance(evidence_diag, Mapping) else None
-        wb_err_arg = str(evidence_diag.get("workbench_error") or "") if isinstance(evidence_diag, Mapping) else None
+        src_ok_arg = evidence_diag.get("source_ok") if isinstance(evidence_diag, Mapping) else None
+        src_err_arg = str(evidence_diag.get("source_error") or "") if isinstance(evidence_diag, Mapping) else None
         qualified_items, computed_diag = qualify_p5_incremental_evidence_with_diag(
             qualified_evidence,
             es_fill_at_ms=es_fill_ms,
             now_ms=now_ms,
             expiry_ms=episode.expiry_ms,
-            workbench_ok=wb_ok_arg,
-            workbench_error=wb_err_arg or None,
+            source_ok=src_ok_arg,
+            source_error=src_err_arg or None,
         )
         merged_diag = dict(computed_diag)
         if isinstance(evidence_diag, Mapping):
@@ -1153,7 +1198,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dossier-root", required=True)
     parser.add_argument("--cooldown-file", default=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE"))
     parser.add_argument("--deribit-base-url", default=None)
-    parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
+    parser.add_argument(
+        "--snapshots-jsonl",
+        default=os.environ.get("ASTRA_WORKBENCH_SNAPSHOTS_JSONL") or "/var/lib/xxproject/signal_native/logs/snapshots.jsonl",
+    )
+    parser.add_argument("--no-incremental-evidence", action="store_true")
     parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
     parser.add_argument(
         "--cooldown-ms",
@@ -1316,13 +1365,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(fail_res, ensure_ascii=False))
         return 0
 
-    wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
     qual_ev, ev_diag = _fetch_incremental_market_context_detailed(
-        args.workbench_url,
+        snapshots_jsonl=args.snapshots_jsonl,
+        public_client=client,
         es_fill_at_ms=es_fill_ref_ms,
         expiry_ms=ep.expiry_ms,
-        token=wb_token,
-        timeout_s=15.0,
+        enabled=(not args.no_incremental_evidence),
     )
     res = review_active_episode(
         episode=ep,

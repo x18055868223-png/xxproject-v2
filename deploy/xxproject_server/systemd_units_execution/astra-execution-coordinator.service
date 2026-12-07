@@ -1,6 +1,6 @@
 [Unit]
 Description=xxproject Single-Writer Execution Coordinator (Default SHADOW_ONLY)
-After=network-online.target astra-signal-producer.service astra-workbench-v20.service
+After=network-online.target local-fs.target
 Wants=network-online.target
 
 [Service]
@@ -31,6 +31,10 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 MemoryHigh=256M
 MemoryMax=512M
+Nice=0
+CPUWeight=500
+IOWeight=500
+OOMScoreAdjust=0
 CPUQuota=100%
 
 [Install]

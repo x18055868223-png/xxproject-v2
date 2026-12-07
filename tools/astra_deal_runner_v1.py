@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
-from urllib.parse import quote
 
 try:
     from . import astra_anchor_relative_v1 as ard
@@ -39,11 +38,17 @@ except ImportError:
     import astra_market_snapshot_v1 as market_snap
 
 
-def _get_deribit_public_client() -> deribit_public.DeribitPublicClient:
+def _get_deribit_public_client(
+    *,
+    deribit_base_url: str | None = None,
+    cooldown_path: str | None = None,
+) -> deribit_public.DeribitPublicClient:
+    eff_url = (deribit_base_url or os.environ.get("ASTRA_DERIBIT_PUBLIC_URL") or deribit_public.MAINNET_BASE_URL).strip()
+    eff_cd = cooldown_path if cooldown_path is not None else (os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE") or None)
     return deribit_public.DeribitPublicClient(
-        base_url=os.environ.get("ASTRA_DERIBIT_PUBLIC_URL", deribit_public.MAINNET_BASE_URL),
+        base_url=eff_url,
         timeout_s=12.0,
-        cooldown_path=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE") or None,
+        cooldown_path=eff_cd,
     )
 
 
@@ -53,7 +58,6 @@ MIN_DEAL_DTE_MS = 30 * 60_000
 DAY_MS = 86_400_000
 
 _atomic_write_bytes = seal.atomic_write_bytes
-_http_get_json = transport.http_get_json
 
 
 def _read_json(path: Path) -> Any:
@@ -575,17 +579,20 @@ def _collect_scheduled_market_cases(
     expiry_ms: int,
     now_ms: int,
     archive_root: Path | None,
-    workbench_url: str | None,
-    workbench_token: str = "",
     plan_doc: Mapping[str, Any] | None = None,
     clock: Callable[[], int] | None = None,
     diagnostics: dict[str, Any] | None = None,
     public_client: Any = None,
+    snapshots_jsonl: Path | str | None = None,
+    current_map_path: Path | str | None = None,
+    deribit_base_url: str | None = None,
+    cooldown_path: str | None = None,
+    live_capture: bool = True,
+    live_capture_fn: Callable[..., Mapping[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Gather & qualify foreground put/call (or proven single-side) cases plus full objective evidence."""
+    """Gather & qualify foreground put/call (or proven single-side) cases directly from objective sources."""
     cases_by_side: dict[str, dict[str, Any]] = {}
     archive_sides: set[str] = set()
-    wb_sides: set[str] = set()
     exp_target = market_snap.resolve_expected_short_delta_target(plan_doc)
     slot_dt = dt.datetime.fromtimestamp(slot_ms / 1000.0, tz=dt.timezone.utc)
     if archive_root is not None:
@@ -602,7 +609,7 @@ def _collect_scheduled_market_cases(
                         if not isinstance(loaded, dict):
                             continue
                         # Keep only cases that pass single-side strict qualification for this slot/expiry
-                        # so stale or wrong-expiry archive files never shadow fresh read-only Workbench cases.
+                        # so stale or wrong-expiry archive files never shadow fresh foreground captures.
                         if market_snap.qualify_archive_single_side(
                             loaded,
                             side=side,
@@ -623,56 +630,79 @@ def _collect_scheduled_market_cases(
                     cases_by_side[side] = best_case
                     archive_sides.add(side)
 
-    absent_sides: dict[str, dict[str, Any]] = {}
-    wb_base = (workbench_url or "").strip().rstrip("/")
-    wb_view: Mapping[str, Any] | None = None
-    wb_cand_ids: dict[str, str] = {}
-    if wb_base and wb_base.lower() not in {"none", "off"} and len(cases_by_side) < 2:
+    client = (
+        public_client
+        if public_client is not None
+        else (
+            _get_deribit_public_client()
+            if (deribit_base_url is None and cooldown_path is None)
+            else _get_deribit_public_client(deribit_base_url=deribit_base_url, cooldown_path=cooldown_path)
+        )
+    )
+    direct_ran = False
+    direct_result: Mapping[str, Any] | None = None
+    direct_sides: set[str] = set()
+
+    def _run_direct_capture() -> Mapping[str, Any] | None:
+        nonlocal direct_ran, direct_result
+        if direct_ran:
+            return direct_result
+        direct_ran = True
+        cap_fn = live_capture_fn or market_snap.capture_foreground_deal_cases
         try:
-            view = _http_get_json(f"{wb_base}/api/workbench", token=workbench_token, timeout_s=15.0)
-            if isinstance(view, Mapping):
-                wb_view = view
-                for row in view.get("candidates") or []:
-                    if not isinstance(row, Mapping):
-                        continue
-                    side = row.get("side")
-                    if side not in {"put", "call"}:
-                        continue
-                    snap = row.get("snapshot") if isinstance(row.get("snapshot"), Mapping) else {}
-                    contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
-                    if contract_exp is not None and contract_exp != expiry_ms:
-                        continue
-                    row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
-                    row_dt = row_disc.get("short_delta_target_abs")
-                    if row_dt is None or isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6:
-                        continue
-                    sid = snap.get("snapshot_id")
-                    if isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
-                        wb_cand_ids.setdefault(side, sid)
-                        if side not in cases_by_side:
-                            case_doc = _http_get_json(
-                                f"{wb_base}/api/workbench/case-file/{quote(sid, safe='')}",
-                                token=workbench_token,
-                                timeout_s=15.0,
-                            )
-                            if isinstance(case_doc, dict):
-                                cases_by_side[side] = case_doc
-                                wb_sides.add(side)
-                if len(cases_by_side) < 2:
-                    view_now_ms = max(now_ms, int(clock())) if clock is not None else now_ms
-                    proven_abs = market_snap.extract_proven_absent_sides_from_view(
-                        view,
-                        target_expiry_ms=expiry_ms,
-                        slot_ms=slot_ms,
-                        now_ms=view_now_ms,
-                        expected_short_delta_target_abs=exp_target,
-                    )
-                    for abs_side, proof in proven_abs.items():
-                        if abs_side not in cases_by_side:
-                            absent_sides[abs_side] = proof
+            res = cap_fn(
+                target_expiry_ms=expiry_ms,
+                slot_ms=slot_ms,
+                now_ms=now_ms,
+                plan_doc=plan_doc,
+                public_client=client,
+                deribit_base_url=deribit_base_url,
+                cooldown_path=cooldown_path,
+                snapshots_jsonl=snapshots_jsonl,
+                current_map_path=current_map_path,
+                clock=clock,
+            )
+            direct_result = res if isinstance(res, Mapping) else None
+            if diagnostics is not None and isinstance(direct_result, Mapping):
+                sub_diag = direct_result.get("diagnostics")
+                if isinstance(sub_diag, Mapping) and sub_diag:
+                    diagnostics["direct_capture"] = dict(sub_diag)
+            return direct_result
         except Exception as exc:
             if diagnostics is not None:
-                diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
+                diagnostics["direct_capture_error"] = f"{type(exc).__name__}:{exc}"
+            direct_result = None
+            return None
+
+    def _case_matches_regime(case_doc: Any) -> bool:
+        if not isinstance(case_doc, dict):
+            return False
+        try:
+            l1 = seal.extract_case_entry(case_doc, "L1.contract").get("values") or {}
+            if l1.get("expiry_ms") != expiry_ms:
+                return False
+            l2_sel = seal.extract_case_entry(case_doc, "L2.selection").get("values") or {}
+            raw_dt = l2_sel.get("short_delta_target_abs")
+            if raw_dt is None or isinstance(raw_dt, bool) or not isinstance(raw_dt, (int, float)) or not math.isfinite(float(raw_dt)):
+                return False
+            return abs(float(raw_dt) - exp_target) <= 1e-6
+        except Exception:
+            return False
+
+    absent_sides: dict[str, dict[str, Any]] = {}
+    if live_capture and len(cases_by_side) < 2:
+        cap = _run_direct_capture()
+        if isinstance(cap, Mapping):
+            cap_cases = cap.get("cases_by_side") if isinstance(cap.get("cases_by_side"), Mapping) else {}
+            for side in ("put", "call"):
+                if side not in cases_by_side and _case_matches_regime(cap_cases.get(side)):
+                    cases_by_side[side] = dict(cap_cases[side])
+                    direct_sides.add(side)
+            if len(cases_by_side) < 2:
+                cap_abs = cap.get("absent_sides") if isinstance(cap.get("absent_sides"), Mapping) else {}
+                for abs_side, proof in cap_abs.items():
+                    if abs_side not in cases_by_side and isinstance(proof, Mapping):
+                        absent_sides[abs_side] = dict(proof)
 
     if not cases_by_side:
         return None
@@ -686,74 +716,43 @@ def _collect_scheduled_market_cases(
         allow_single_side=bool(absent_sides),
         plan=plan_doc,
     )
-    if not qual.get("ready") and archive_sides and wb_base and wb_base.lower() not in {"none", "off"}:
-        # Recover mixed archive+Workbench skew or stale archive pair by fetching fresh Workbench candidates lazily.
-        if wb_view is None:
-            try:
-                view = _http_get_json(f"{wb_base}/api/workbench", token=workbench_token, timeout_s=15.0)
-                if isinstance(view, Mapping):
-                    wb_view = view
-                    for row in view.get("candidates") or []:
-                        if not isinstance(row, Mapping):
-                            continue
-                        side = row.get("side")
-                        snap = row.get("snapshot") if isinstance(row.get("snapshot"), Mapping) else {}
-                        contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
-                        if contract_exp is not None and contract_exp != expiry_ms:
-                            continue
-                        row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
-                        row_dt = row_disc.get("short_delta_target_abs")
-                        if row_dt is None or isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6:
-                            continue
-                        sid = snap.get("snapshot_id")
-                        if side in {"put", "call"} and isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
-                            wb_cand_ids.setdefault(side, sid)
-            except Exception as exc:
-                if diagnostics is not None:
-                    diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
-        if any(s in wb_cand_ids for s in archive_sides):
-            wb_fallback_pair = dict(cases_by_side)
-            fetched_wb_sides = set(wb_sides)
-            for s in sorted(archive_sides):
-                sid = wb_cand_ids.get(s)
-                if not sid:
-                    continue
-                try:
-                    case_doc = _http_get_json(
-                        f"{wb_base}/api/workbench/case-file/{quote(sid, safe='')}",
-                        token=workbench_token,
-                        timeout_s=15.0,
-                    )
-                    if isinstance(case_doc, dict):
-                        wb_fallback_pair[s] = case_doc
-                        fetched_wb_sides.add(s)
-                except Exception as exc:
-                    if diagnostics is not None:
-                        diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
-            eval_now_ms = max(eval_now_ms, int(clock())) if clock is not None else eval_now_ms
-            retry_absent: dict[str, Any] = {}
-            if len(wb_fallback_pair) < 2 and isinstance(wb_view, Mapping):
-                wb_abs = market_snap.extract_proven_absent_sides_from_view(
-                    wb_view,
+    if not qual.get("ready") and archive_sides and live_capture:
+        # Recover mixed archive+live skew or stale archive pair via fresh direct objective capture.
+        cap = _run_direct_capture()
+        if isinstance(cap, Mapping):
+            cap_cases = cap.get("cases_by_side") if isinstance(cap.get("cases_by_side"), Mapping) else {}
+            fresh_pair = dict(cases_by_side)
+            replaced = False
+            retry_direct_sides: set[str] = set()
+            for s in ("put", "call"):
+                c_doc = cap_cases.get(s)
+                if _case_matches_regime(c_doc):
+                    fresh_pair[s] = dict(c_doc)
+                    retry_direct_sides.add(s)
+                    replaced = True
+            if replaced:
+                retry_absent: dict[str, Any] = {}
+                if len(fresh_pair) < 2:
+                    cap_abs = cap.get("absent_sides") if isinstance(cap.get("absent_sides"), Mapping) else {}
+                    retry_absent = {
+                        str(s_k): dict(p_v)
+                        for s_k, p_v in cap_abs.items()
+                        if s_k not in fresh_pair and isinstance(p_v, Mapping)
+                    }
+                eval_now_ms = max(eval_now_ms, int(clock())) if clock is not None else eval_now_ms
+                qual_retry = market_snap.qualify_foreground_deal_pair(
+                    fresh_pair,
+                    absent_sides=retry_absent or None,
                     target_expiry_ms=expiry_ms,
                     slot_ms=slot_ms,
                     now_ms=eval_now_ms,
-                    expected_short_delta_target_abs=exp_target,
+                    allow_single_side=bool(retry_absent),
+                    plan=plan_doc,
                 )
-                retry_absent = {s_k: p_v for s_k, p_v in wb_abs.items() if s_k not in wb_fallback_pair}
-            qual_wb = market_snap.qualify_foreground_deal_pair(
-                wb_fallback_pair,
-                absent_sides=retry_absent or None,
-                target_expiry_ms=expiry_ms,
-                slot_ms=slot_ms,
-                now_ms=eval_now_ms,
-                allow_single_side=bool(retry_absent),
-                plan=plan_doc,
-            )
-            if qual_wb.get("ready"):
-                qual = qual_wb
-                wb_sides = fetched_wb_sides
-                absent_sides = retry_absent
+                if qual_retry.get("ready"):
+                    qual = qual_retry
+                    absent_sides = retry_absent
+                    direct_sides = retry_direct_sides
 
     if not qual.get("ready"):
         if diagnostics is not None:
@@ -771,8 +770,6 @@ def _collect_scheduled_market_cases(
         reads.append(built_ts)
     min_read = min(reads)
     max_read = max(reads)
-
-    client = public_client if public_client is not None else _get_deribit_public_client()
     expected_legs: dict[str, tuple[str, float]] = {}
     for case in cases_list:
         l1_vals = seal.extract_case_entry(case, "L1.contract").get("values") or {}
@@ -970,7 +967,7 @@ def _collect_scheduled_market_cases(
                 key=lambda r: (r["from_ms"], r["to_ms"]),
             )
             walls = seal.extract_case_entry(case, "L3.expiry_walls").get("values") or {}
-            gap = "targeted_backfill_card_from_native_case" if side_str in wb_sides else "scheduled_card_from_native_case"
+            gap = "targeted_backfill_card_from_native_case" if side_str in direct_sides else "scheduled_card_from_native_case"
             card = levels.build_card(
                 expiry_ms=expiry_ms,
                 rnd=candidate_round,
@@ -1002,7 +999,7 @@ def _collect_scheduled_market_cases(
         "timestamp_semantics": "unverified_minute_label",
         "points": points,
     }
-    source_label = "targeted workbench verified native case + Deribit public read" if wb_sides else "native research archive + Deribit public read"
+    source_label = "direct objective capture + Deribit public read" if direct_ran else "native research archive + Deribit public read"
     out_doc: dict[str, Any] = {
         "cases": cases_list,
         "cards": cards_list,
@@ -1532,7 +1529,17 @@ def main(argv: list[str] | None = None) -> int:
         or os.environ.get("ASTRA_RESEARCH_ARCHIVE")
         or "/var/lib/xxproject/research_archive",
     )
-    parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
+    parser.add_argument(
+        "--snapshots-jsonl",
+        default=os.environ.get("ASTRA_WORKBENCH_SNAPSHOTS_JSONL") or "/var/lib/xxproject/signal_native/logs/snapshots.jsonl",
+    )
+    parser.add_argument(
+        "--current-map-path",
+        default=os.environ.get("ASTRA_MAP_PRODUCER_CURRENT_PATH") or "/opt/astra-map-data/state/current_map.json",
+    )
+    parser.add_argument("--deribit-base-url", default=None)
+    parser.add_argument("--cooldown-file", default=os.environ.get("ASTRA_DERIBIT_COOLDOWN_FILE"))
+    parser.add_argument("--no-live-capture", action="store_true")
     parser.add_argument("--cognitive-spec", default=None)
     parser.add_argument("--plan", default=None)
     parser.add_argument("--schedule", default=None)
@@ -1658,7 +1665,6 @@ def main(argv: list[str] | None = None) -> int:
             "system_prompt": str(plugin.system_prompt(ctx)),
         }
 
-    wb_token = str(os.environ.get("ASTRA_WORKBENCH_TOKEN") or "").strip()
     archive_root = Path(args.archive) if args.archive else None
     results = list(corrupt_results)
     for slot_ms, expiry_ms, did, hid, hdir in scheduled_recover:
@@ -1696,11 +1702,14 @@ def main(argv: list[str] | None = None) -> int:
                 expiry_ms=expiry_ms,
                 now_ms=now_ms,
                 archive_root=archive_root,
-                workbench_url=args.workbench_url,
-                workbench_token=wb_token,
                 plan_doc=plan_doc,
                 clock=lambda: int(time.time() * 1000),
                 diagnostics=mkt_diag,
+                snapshots_jsonl=args.snapshots_jsonl,
+                current_map_path=args.current_map_path,
+                deribit_base_url=args.deribit_base_url,
+                cooldown_path=args.cooldown_file,
+                live_capture=(not args.no_live_capture),
             )
             if src_doc is None:
                 entry: dict[str, Any] = {"status": "SCHEDULE_MARKET_NOT_READY", "hand_id": hid, "dossier_id": did}

@@ -76,6 +76,15 @@
 3. **仅类型化 Tool-Call 指令**：初始裁决（`financial-instruction@2` `deliver_verdict`）与 P5 复核（`hold-instruction@1` `deliver_hold_verdict`）共用 `astra_llm_transport_v1.py`，禁止新增自由文本解析器或平行仲裁器。
 4. **Deribit 前后台冷却隔离**：后台采集一律使用 `lane="background"`，正式发牌/复核/报价使用 `lane="foreground"`。
 5. **认知自由与市场准入边界**：FHS 先验、贝叶斯更新、EV 模型与 Prompt 变更仅在 `tools/cognitive/` 与 `deploy/cognitive/` 内实现 `CognitivePlugin`，不得侵入传输/封签/执行层；`p0_strict@1` 与 `MARKET_SINGLE_SIDE_ONLY` 证据封装于 `tools/astra_market_snapshot_v1.py`。
+6. **运行时故障域隔离（V2.3.1）**：正式发牌、P5 持仓复核与官方结算路径严禁通过 HTTP、环境变量或隐式顶层导入依赖 Workbench（`/api/workbench`、`ASTRA_WORKBENCH_*`）、KPF、GEX 或研究归档 sidecar；核心业务通过直采通道、`astra_deribit_public_v1`、`astra_deribit_cooldown_v1` 前台独占通道、`astra-map-data` 冷却避让、避开 `16:00–16:30 UTC` 的错峰 `astra-research-archive.timer` 以及分级 systemd/deploy/health 机制与展示层并行隔离。
+
+**V2.3.1 架构隔离六项必答审查问题**：
+1. 正式业务路径是否仍存在任何到 Workbench/KPF/GEX/研究归档的 HTTP、环境或模块依赖？
+2. 新增或修改的 Deribit 调用是否严格区分 `lane="foreground"` 与 `lane="background"`（含 `astra-map-data` 冷却避让）？
+3. 展示或观察计算失败/超时时，是否仅降级观察面而不阻断发牌、裁决、持仓、执行与结算？
+4. systemd unit、deploy 检查与健康门禁是否保持 `core` 与 `observation` 独立分级？
+5. 结算与恢复路径是否支持在研究归档/KPF/Workbench 缺失（如 `archive=None`）时继续完成？
+6. 删除共用 `workbench-v20.env` 后，目标主机 `/etc/signal-audit/llm.env` 是否显式覆盖了模型与凭据环境变量？
 
 **复杂度收束纪律**：删除优于新增，复用优于重写；严禁引入未被要求的抽象层、平行规则文档或重复 SSOT；不得破坏历史不可变对象（`daily_r16@2`、`daily_r16@3` 等）与已验证的主链路行为。
 

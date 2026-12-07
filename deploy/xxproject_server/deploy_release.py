@@ -46,14 +46,22 @@ DEPLOY_LOCK_FILENAME = ".deploy.lock"
 
 CORE_IMPORT_MODULES = [
     "astra_signal_producer_v1",
+    "xxproject_server_health_v1",
+]
+V22_CORE_IMPORT_MODULES = (
+    "astra_market_snapshot_v1",
+    "astra_deribit_public_v1",
+    "astra_expiry_gamma_v1",
+    "astra_case_file_v1",
+)
+OBSERVATION_IMPORT_MODULES = (
     "astra_workbench_v20",
     "astra_map_data_server_v24",
     "astra_kpf_light_v1",
     "astra_research_archive_v1",
     "astra_player_tracking_v13",
     "materialize_signal_cards",
-    "xxproject_server_health_v1",
-]
+)
 OPTIONAL_EXEC_IMPORT_MODULES = (
     "astra_execution_coordinator_v1",
     "astra_decision_seal_v1",
@@ -72,11 +80,24 @@ ENV_TEMPLATES = {
     "deploy/astra_map_data/config.example.json": "opt/astra-map-data/config.json",
 }
 
+CORE_DAEMON_SERVICES = (
+    "astra-signal-producer.service",
+)
+OBSERVATION_DAEMON_SERVICES = (
+    "astra-workbench-v20.service",
+    "gexmonitorapi.service",
+)
 MANAGED_DAEMON_SERVICES = (
     "gexmonitorapi.service",
     "astra-signal-producer.service",
     "astra-workbench-v20.service",
 )
+CORE_TIMERS = frozenset({
+    "astra-deal-runner.timer",
+    "astra-hold-reviewer.timer",
+    "astra-dossier-maintenance.timer",
+    "astra-player-settle.timer",
+})
 
 MANAGED_TIMERS = (
     "astra-deal-runner.timer",
@@ -226,16 +247,21 @@ def _validate_systemd_prereqs(
     apply_units: bool,
     no_systemd: bool,
     with_execution: bool = False,
-) -> None:
+    require_observation: bool = False,
+) -> list[str]:
     """Check host runtime prerequisites before mutating release symlinks or unit files."""
     if not apply_units or no_systemd or os.name == "nt":
-        return
+        return []
+    warnings: list[str] = []
     gex_venv_python = prefix / "opt" / "xxproject-runtime" / "venv" / "bin" / "python"
     if not gex_venv_python.is_file():
-        raise RuntimeError(f"MISSING_HOST_GEX_RUNTIME_VENV: {gex_venv_python}")
+        if require_observation:
+            raise RuntimeError(f"MISSING_HOST_GEX_RUNTIME_VENV: {gex_venv_python}")
+        warnings.append(f"OBSERVATION_GEX_VENV_MISSING:{gex_venv_python}")
     exec_active = bool(with_execution or (prefix / "etc" / "systemd" / "system" / "astra-execution-coordinator.service").exists())
     if exec_active:
         _validate_execution_os_isolation(prefix)
+    return warnings
 
 
 def _sha256(raw: bytes) -> str:
@@ -541,14 +567,16 @@ def _verify_release_dir(release_dir: Path) -> dict[str, Any]:
     return manifest
 
 
-def _run_import_smoke(release_dir: Path) -> None:
+def _run_import_smoke(release_dir: Path, *, strict_observation: bool = False) -> list[str]:
     tools_dir = release_dir / "tools"
-    modules = list(CORE_IMPORT_MODULES) + [
-        mod for mod in OPTIONAL_EXEC_IMPORT_MODULES if (tools_dir / f"{mod}.py").is_file()
-    ]
-    script = "; ".join(f"import {mod}" for mod in modules)
     active_spec = release_dir / "deploy" / "cognitive" / "active.json"
     is_v22 = _is_v22_release(release_dir) or (tools_dir / "cognitive").is_dir() or active_spec.is_file()
+    core_modules = list(CORE_IMPORT_MODULES) + (
+        list(V22_CORE_IMPORT_MODULES) if is_v22 else []
+    ) + [
+        mod for mod in OPTIONAL_EXEC_IMPORT_MODULES if (tools_dir / f"{mod}.py").is_file()
+    ]
+    script = "; ".join(f"import {mod}" for mod in core_modules)
     cmd_args = [sys.executable, "-c"]
     if is_v22:
         if not active_spec.is_file():
@@ -575,6 +603,24 @@ def _run_import_smoke(release_dir: Path) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"IMPORT_SMOKE_FAILED: {proc.stderr.strip()}")
+    obs_warnings: list[str] = []
+    for mod in OBSERVATION_IMPORT_MODULES:
+        if not (tools_dir / f"{mod}.py").is_file():
+            continue
+        obs_proc = subprocess.run(
+            [sys.executable, "-c", f"import {mod}"],
+            cwd=str(tools_dir),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(tools_dir)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if obs_proc.returncode != 0:
+            msg = f"OBSERVATION_IMPORT_FAILED:{mod}:{obs_proc.stderr.strip()[:160]}"
+            if strict_observation:
+                raise RuntimeError(msg)
+            obs_warnings.append(msg)
+    return obs_warnings
 
 
 def _switch_link(link_path: Path, target_dir: Path) -> str:
@@ -876,8 +922,8 @@ def _migrate_exec_shared_permissions(prefix: Path) -> None:
             if name == "sessions.json":
                 _chown_safe(child, user="astra-workbench", group="astra-workbench")
                 _chmod_posix(child, 0o600)
-            elif name == "deribit_cooldown.json":
-                _chown_safe(child, group=research_grp)
+            elif name in {"deribit_cooldown.json", ".deribit_cooldown.json.pacer"}:
+                _chown_safe(child, user="bitnami", group=research_grp)
                 _chmod_posix(child, 0o664)
             elif name == "shadow_dossiers":
                 repair_shadow_dossier_permissions(child, group=research_grp)
@@ -911,10 +957,10 @@ def _restore_pre_execution_workbench_permissions(prefix: Path) -> list[str]:
                 _chown_safe(child, user="bitnami", group="bitnami")
                 _chmod_posix(child, 0o600)
                 changes.append("restored:var/lib/xxproject/workbench/sessions.json")
-            elif name == "deribit_cooldown.json":
+            elif name in {"deribit_cooldown.json", ".deribit_cooldown.json.pacer"}:
                 _chown_safe(child, user="bitnami", group="bitnami")
                 _chmod_posix(child, 0o644)
-                changes.append("restored:var/lib/xxproject/workbench/deribit_cooldown.json")
+                changes.append(f"restored:var/lib/xxproject/workbench/{name}")
             else:
                 _walk_tree_no_symlinks(
                     child,
@@ -1023,21 +1069,27 @@ def _restart_managed_daemons(
     with_execution: bool = False,
     settle_timeout_s: float = 15.0,
     poll_interval_s: float = 0.2,
+    strict_observation: bool = False,
+    warnings: list[str] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     expected_release = (app_root / "releases" / release_id).resolve()
     root_prefix = Path("/") if prefix is None else prefix
-    units_to_restart = list(MANAGED_DAEMON_SERVICES)
+    # Restart CORE daemons FIRST so non-critical sidecar issues never block core execution restart.
+    core_units = list(CORE_DAEMON_SERVICES)
     has_exec_in_release = (
         expected_release / "deploy" / "xxproject_server" / "systemd_units_execution" / "astra-execution-coordinator.service"
     ).is_file()
     if has_exec_in_release and (
         with_execution or (root_prefix / "etc" / "systemd" / "system" / "astra-execution-coordinator.service").exists()
     ):
-        units_to_restart.append("astra-execution-coordinator.service")
+        core_units.append("astra-execution-coordinator.service")
+    obs_units = list(OBSERVATION_DAEMON_SERVICES)
+    gex_venv_python = root_prefix / "opt" / "xxproject-runtime" / "venv" / "bin" / "python"
     restarted: list[str] = []
     verified_pids: dict[str, int] = {}
     sleep_s = max(0.01, float(poll_interval_s))
-    for unit in units_to_restart:
+
+    def _restart_one(unit: str) -> int:
         subprocess.run(["systemctl", "enable", unit], check=True)
         restart_started_ms = int(time.time() * 1000)
         subprocess.run(["systemctl", "restart", unit], check=True)
@@ -1091,16 +1143,47 @@ def _restart_managed_daemons(
             if time.monotonic() >= deadline:
                 raise last_err
             time.sleep(sleep_s)
+        return pid
+
+    for unit in core_units:
+        pid = _restart_one(unit)
         restarted.append(unit)
         verified_pids[unit] = pid
+
+    for unit in obs_units:
+        if unit == "gexmonitorapi.service" and not gex_venv_python.is_file():
+            if warnings is not None:
+                warnings.append(f"SKIPPED_OBSERVATION_DAEMON:{unit}:missing_gex_venv")
+            if strict_observation:
+                raise RuntimeError(f"MISSING_HOST_GEX_RUNTIME_VENV: {gex_venv_python}")
+            continue
+        try:
+            pid = _restart_one(unit)
+            restarted.append(unit)
+            verified_pids[unit] = pid
+        except Exception as exc:
+            if strict_observation:
+                raise
+            if warnings is not None:
+                warnings.append(f"OBSERVATION_DAEMON_RESTART_DEGRADED:{unit}:{type(exc).__name__}:{exc}")
     return restarted, verified_pids
 
 
-def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefix: Path = Path("/")) -> list[str]:
+def _sync_managed_timers(
+    installed_units: list[str],
+    release_dir: Path,
+    *,
+    prefix: Path = Path("/"),
+    strict_observation: bool = False,
+    warnings: list[str] | None = None,
+) -> list[str]:
     del prefix
     synced: list[str] = []
     units_dir = release_dir / "deploy" / "xxproject_server" / "systemd_units_unified"
-    for timer in sorted(u for u in installed_units if u.endswith(".timer")):
+    all_timers = sorted(u for u in installed_units if u.endswith(".timer"))
+    ordered_timers = [t for t in all_timers if t in CORE_TIMERS] + [t for t in all_timers if t not in CORE_TIMERS]
+
+    def _sync_one(timer: str) -> None:
         subprocess.run(["systemctl", "enable", timer], check=True)
         cur = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         active_state = cur.stdout.strip()
@@ -1117,6 +1200,17 @@ def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefi
         if post_state != "active":
             raise RuntimeError(f"TIMER_NOT_ACTIVE_AFTER_SYNC: {timer} ({post_state})")
         synced.append(timer)
+
+    for timer in ordered_timers:
+        is_core = timer in CORE_TIMERS
+        if is_core or strict_observation:
+            _sync_one(timer)
+        else:
+            try:
+                _sync_one(timer)
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(f"OBSERVATION_TIMER_SYNC_DEGRADED:{timer}:{type(exc).__name__}:{exc}")
     return synced
 
 
@@ -1721,11 +1815,17 @@ def cmd_install(
     now_ms: int | None = None,
     exec_control_url: str | None = None,
     exec_control_token_file: Path | None = None,
+    require_observation: bool = False,
 ) -> dict[str, Any]:
     _validate_deploy_window(
         prefix, allow_window_override=allow_window_override, now_ms=now_ms, no_systemd=no_systemd
     )
-    _validate_systemd_prereqs(prefix, apply_units=apply_units, no_systemd=no_systemd, with_execution=with_execution)
+    obs_warnings = list(
+        _validate_systemd_prereqs(
+            prefix, apply_units=apply_units, no_systemd=no_systemd, with_execution=with_execution, require_observation=require_observation
+        )
+        or []
+    )
     app_root = _app_root(prefix)
     with _deploy_lock(app_root, action="install") as lock_path:
         exec_safety = _check_execution_deploy_safety(
@@ -1762,7 +1862,10 @@ def cmd_install(
                         "UNSAFE_CROSS_GEN_HOTFIX_REJECTED: cannot use --allow-active-episode-hotfix "
                         f"across generation boundary ({'V2.2' if host_v22 else 'V2.1'} -> {'V2.2' if target_v22 else 'V2.1'})"
                     )
-            _run_import_smoke(stage_dir)
+            obs_warnings.extend(
+                (_run_import_smoke(stage_dir, strict_observation=True) if require_observation else _run_import_smoke(stage_dir))
+                or []
+            )
             release_id = str(manifest["release_id"])
             target_dir = releases_dir / release_id
             if target_dir.exists():
@@ -1806,15 +1909,26 @@ def cmd_install(
                 with_execution=with_execution,
             )
             # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
-            synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
+            synced_timers = _sync_managed_timers(
+                player_timers, target_dir, prefix=prefix, strict_observation=require_observation, warnings=obs_warnings
+            ) if player_timers else []
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):
             restarted_services, verified_service_pids = _restart_managed_daemons(
-                app_root, release_id, prefix=prefix, with_execution=with_execution
+                app_root,
+                release_id,
+                prefix=prefix,
+                with_execution=with_execution,
+                strict_observation=require_observation,
+                warnings=obs_warnings,
             )
             synced_timers.extend(_sync_managed_timers(
-                [unit for unit in units if unit not in player_timers], target_dir, prefix=prefix
+                [unit for unit in units if unit not in player_timers],
+                target_dir,
+                prefix=prefix,
+                strict_observation=require_observation,
+                warnings=obs_warnings,
             ))
         keep_set = {x for x in (release_id, prev_id) if x} | _active_release_ids_in_use(app_root, prefix)
         pruned = _prune_old_releases(app_root, keep_ids=keep_set, keep_count=keep_releases)
@@ -1835,6 +1949,7 @@ def cmd_install(
             "restarted_services": restarted_services,
             "verified_service_pids": verified_service_pids,
             "synced_timers": synced_timers,
+            "observation_warnings": obs_warnings,
             "pruned_releases": pruned,
             "ok": True,
         }
@@ -1851,7 +1966,7 @@ def cmd_verify(prefix: Path, *, expected_core_version: str = "2.0.7") -> dict[st
     if cur_dir is None:
         raise RuntimeError(f"NO_ACTIVE_RELEASE: {app_root}")
     manifest = _verify_release_dir(cur_dir)
-    _run_import_smoke(cur_dir)
+    obs_warnings = list(_run_import_smoke(cur_dir) or [])
     cur_plans = {
         pf.name: json.loads(pf.read_text(encoding="utf-8-sig"))
         for pf in sorted((cur_dir / "deploy" / "player_dossier").glob("plan.daily_r16.*.json"))
@@ -1872,6 +1987,7 @@ def cmd_verify(prefix: Path, *, expected_core_version: str = "2.0.7") -> dict[st
         "fmz_robot_bundled": False,
         "ai_player_mode": "SHADOW_ONLY",
         "player_plan_compatibility": plan_compat,
+        "observation_warnings": obs_warnings,
     }
 
 
@@ -1888,12 +2004,18 @@ def cmd_rollback(
     now_ms: int | None = None,
     exec_control_url: str | None = None,
     exec_control_token_file: Path | None = None,
+    require_observation: bool = False,
 ) -> dict[str, Any]:
     """Roll back to previous (or named) release without touching /var/lib or /etc."""
     _validate_deploy_window(
         prefix, allow_window_override=allow_window_override, now_ms=now_ms, no_systemd=no_systemd
     )
-    _validate_systemd_prereqs(prefix, apply_units=apply_units, no_systemd=no_systemd, with_execution=with_execution)
+    obs_warnings = list(
+        _validate_systemd_prereqs(
+            prefix, apply_units=apply_units, no_systemd=no_systemd, with_execution=with_execution, require_observation=require_observation
+        )
+        or []
+    )
     app_root = _app_root(prefix)
     with _deploy_lock(app_root, action="rollback") as lock_path:
         pointers = _read_pointers(app_root)
@@ -1918,7 +2040,10 @@ def cmd_rollback(
             raise RuntimeError(f"ROLLBACK_TARGET_MISSING: {target_dir}")
 
         manifest = _verify_release_dir(target_dir)
-        _run_import_smoke(target_dir)
+        obs_warnings.extend(
+            (_run_import_smoke(target_dir, strict_observation=True) if require_observation else _run_import_smoke(target_dir))
+            or []
+        )
         target_dossier_dir = target_dir / "deploy" / "player_dossier"
         target_plans = {
             pf.name: json.loads(pf.read_text(encoding="utf-8-sig"))
@@ -1955,15 +2080,26 @@ def cmd_rollback(
                 with_execution=with_execution,
             )
             # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
-            synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
+            synced_timers = _sync_managed_timers(
+                player_timers, target_dir, prefix=prefix, strict_observation=require_observation, warnings=obs_warnings
+            ) if player_timers else []
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):
             restarted_services, verified_service_pids = _restart_managed_daemons(
-                app_root, str(target_id), prefix=prefix, with_execution=with_execution
+                app_root,
+                str(target_id),
+                prefix=prefix,
+                with_execution=with_execution,
+                strict_observation=require_observation,
+                warnings=obs_warnings,
             )
             synced_timers.extend(_sync_managed_timers(
-                [unit for unit in units if unit not in player_timers], target_dir, prefix=prefix
+                [unit for unit in units if unit not in player_timers],
+                target_dir,
+                prefix=prefix,
+                strict_observation=require_observation,
+                warnings=obs_warnings,
             ))
 
         receipt = {
@@ -1990,6 +2126,8 @@ def cmd_rollback(
             receipt["force_active_rollback"] = True
             if isinstance(cross_gen_guard, dict) and cross_gen_guard.get("unsettled_episodes"):
                 receipt["forced_unsettled_episodes"] = cross_gen_guard["unsettled_episodes"]
+        if obs_warnings:
+            receipt["observation_warnings"] = obs_warnings
         _append_receipt(app_root, receipt)
         return receipt
 
@@ -2034,6 +2172,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--allow-active-episode-hotfix", action="store_true")
     p_inst.add_argument("--exec-control-url", default=None)
     p_inst.add_argument("--exec-control-token-file", type=Path, default=None)
+    p_inst.add_argument("--require-observation", action="store_true")
 
     p_ver = sub.add_parser("verify")
     add_common(p_ver)
@@ -2050,6 +2189,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rb.add_argument("--force-active-rollback", action="store_true")
     p_rb.add_argument("--exec-control-url", default=None)
     p_rb.add_argument("--exec-control-token-file", type=Path, default=None)
+    p_rb.add_argument("--require-observation", action="store_true")
 
     p_st = sub.add_parser("status")
     add_common(p_st)
@@ -2078,6 +2218,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_active_episode_hotfix=args.allow_active_episode_hotfix,
             exec_control_url=args.exec_control_url,
             exec_control_token_file=args.exec_control_token_file,
+            require_observation=args.require_observation,
         )
     elif args.command == "verify":
         out = cmd_verify(prefix, expected_core_version=args.expected_core_version)
@@ -2093,6 +2234,7 @@ def main(argv: list[str] | None = None) -> int:
             force_active_rollback=args.force_active_rollback,
             exec_control_url=args.exec_control_url,
             exec_control_token_file=args.exec_control_token_file,
+            require_observation=args.require_observation,
         )
     elif args.command == "status":
         out = cmd_status(prefix)

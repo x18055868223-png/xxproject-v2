@@ -39,6 +39,7 @@ class DeribitPublicClient:
         timeout_s: float = 4.0,
         cooldown_path: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        min_interval_s: float = 0.15,
     ) -> None:
         parsed = urlparse(base_url.strip())
         self._scheme = parsed.scheme.lower()
@@ -48,13 +49,27 @@ class DeribitPublicClient:
         self._timeout_s = max(0.5, float(timeout_s))
         self._cooldown_path = cooldown_path
         self._ssl_ctx = ssl_context
+        self._min_interval_s = max(0.0, float(min_interval_s))
 
-    def _raw_get(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
+    def _raw_get(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        min_interval_s: float | None = None,
+    ) -> Any:
         now_ms = int(time.time() * 1000)
         rem_ms = cooldown.remaining_ms(self._cooldown_path, now_ms=now_ms, lane="foreground")
         if rem_ms > 0:
             raise PublicRateLimitError(f"foreground_cooldown_active:{rem_ms}ms", retry_after_ms=rem_ms)
-        cooldown.reserve_slot(self._cooldown_path, min_interval_s=0.15, max_wait_s=5.0, priority="foreground")
+        eff_interval = self._min_interval_s if min_interval_s is None else max(0.0, float(min_interval_s))
+        cooldown.reserve_slot(
+            self._cooldown_path,
+            min_interval_s=eff_interval,
+            max_wait_s=5.0,
+            priority="foreground",
+            yield_bg_ms=2_500,
+        )
 
         qs = urlencode(
             {
@@ -115,9 +130,68 @@ class DeribitPublicClient:
         res = self._raw_get("public/get_instruments", {"currency": currency, "kind": kind, "expired": expired})
         return list(res) if isinstance(res, list) else []
 
+    def get_instrument(self, instrument_name: str) -> dict[str, Any]:
+        res = self._raw_get("public/get_instrument", {"instrument_name": instrument_name})
+        return dict(res) if isinstance(res, Mapping) else {}
+
     def get_order_book(self, instrument_name: str, *, depth: int = 5) -> dict[str, Any]:
         res = self._raw_get("public/get_order_book", {"instrument_name": instrument_name, "depth": int(depth)})
         return dict(res) if isinstance(res, Mapping) else {}
+
+    def get_book_summary_by_currency(self, *, currency: str = "BTC", kind: str = "option") -> list[dict[str, Any]]:
+        res = self._raw_get("public/get_book_summary_by_currency", {"currency": currency, "kind": kind})
+        return [dict(r) for r in res if isinstance(r, Mapping)] if isinstance(res, list) else []
+
+    def get_tradingview_chart_data(
+        self,
+        *,
+        instrument_name: str = "BTC-PERPETUAL",
+        resolution: str = "60",
+        start_timestamp: int,
+        end_timestamp: int,
+    ) -> dict[str, Any]:
+        res = self._raw_get(
+            "public/get_tradingview_chart_data",
+            {
+                "instrument_name": instrument_name,
+                "resolution": resolution,
+                "start_timestamp": int(start_timestamp),
+                "end_timestamp": int(end_timestamp),
+            },
+        )
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def get_delivery_prices(
+        self,
+        index_name: str = "btc_usd",
+        *,
+        start_timestamp: int,
+        end_timestamp: int,
+        count: int = 10,
+    ) -> dict[str, Any]:
+        res = self._raw_get(
+            "public/get_delivery_prices",
+            {
+                "index_name": index_name,
+                "start_timestamp": int(start_timestamp),
+                "end_timestamp": int(end_timestamp),
+                "count": int(count),
+            },
+        )
+        return dict(res) if isinstance(res, Mapping) else {}
+
+    def expiry_gamma_get_json(self, url: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Adapter for `astra_expiry_gamma_v1.collect()` over the foreground client."""
+        parsed = urlparse(str(url).strip())
+        path = parsed.path
+        if "/api/v2/" in path:
+            method = path.split("/api/v2/", 1)[1].lstrip("/")
+        else:
+            method = path.lstrip("/")
+        if not method.startswith("public/"):
+            raise ValueError(f"unsupported_deribit_public_method:{method!r}")
+        res = self._raw_get(method, params)
+        return {"result": res}
 
     def get_index_chart_data(self, index_name: str = "btc_usd", range_name: str = "1d") -> tuple[tuple[int, float], ...]:
         res = self._raw_get("public/get_index_chart_data", {"index_name": index_name, "range": range_name})

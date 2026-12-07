@@ -1,6 +1,6 @@
 [Unit]
 Description=xxproject AI Player 08:00 UTC official expiry settlement
-After=network-online.target astra-workbench-v20.service
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -10,6 +10,10 @@ UMask=0027
 WorkingDirectory=/opt/xxproject/current/tools
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
+Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
 ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_player_dossier_v1.py --root /var/lib/xxproject/workbench/shadow_dossiers settle-due
 TimeoutStartSec=300
-Nice=10
+Nice=2
+CPUWeight=200
+IOWeight=200
+OOMScoreAdjust=100

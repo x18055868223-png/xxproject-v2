@@ -1,6 +1,6 @@
 [Unit]
 Description=xxproject V2.2 Direct Sealed Deal Runner (Direct Sealed)
-After=network-online.target astra-workbench-v20.service
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -11,8 +11,12 @@ WorkingDirectory=/opt/xxproject/current/tools
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
+Environment=ASTRA_PLAYER_TIMEOUT_SEC=600
+Environment=LLM_TIMEOUT_SEC=600
 EnvironmentFile=-/etc/signal-audit/llm.env
-EnvironmentFile=-/etc/signal-audit/workbench-v20.env
 ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_deal_runner_v1.py --root /var/lib/xxproject/workbench/shadow_dossiers --cognitive-spec /opt/xxproject/current/deploy/cognitive/active.json --plan /opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json --check-ntp
 TimeoutStartSec=900
-Nice=5
+Nice=1
+CPUWeight=300
+IOWeight=300
+OOMScoreAdjust=50

@@ -13,6 +13,11 @@ Restart=on-failure
 RestartSec=5
 MemoryHigh=450M
 MemoryMax=600M
+Nice=15
+CPUWeight=20
+CPUQuota=30%
+IOWeight=20
+OOMScoreAdjust=400
 NoNewPrivileges=true
 UMask=0077
 

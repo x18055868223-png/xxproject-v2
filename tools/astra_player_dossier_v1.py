@@ -14,26 +14,35 @@ import shutil
 import tempfile
 import time
 from typing import Any
-from urllib.parse import urlencode
-from urllib.request import urlopen
 
 try:
     from . import astra_decision_seal_v1 as _seal, astra_financial_instruction as instruction
     from . import astra_commercial_math_v17 as cash, astra_evidence_qual_v1 as evidence_qual
+    from . import astra_deribit_public_v1 as deribit_pub
     from . import astra_level_behaviour_v1 as levels
     from . import astra_player_condition_v1 as condition, astra_player_input_v1 as player
-    from . import astra_research_archive_v1 as archive
     from . import astra_underwriting_v20 as underwriting
+    try:
+        from . import astra_research_archive_v1 as archive
+    except Exception:
+        archive = None  # type: ignore[assignment]
 except ImportError:
     import astra_decision_seal_v1 as _seal
     import astra_financial_instruction as instruction
     import astra_commercial_math_v17 as cash
     import astra_evidence_qual_v1 as evidence_qual
+    import astra_deribit_public_v1 as deribit_pub
     import astra_level_behaviour_v1 as levels
     import astra_player_condition_v1 as condition
     import astra_player_input_v1 as player
-    import astra_research_archive_v1 as archive
     import astra_underwriting_v20 as underwriting
+    try:
+        import astra_research_archive_v1 as archive
+    except Exception:
+        archive = None  # type: ignore[assignment]
+
+_ORIG_ARCHIVE = archive
+_ORIG_ARCHIVE_INDEX_PATH = getattr(getattr(archive, "Deribit", None), "index_path", None)
 
 
 DAY, MINUTE = 86_400_000, 60_000
@@ -241,9 +250,27 @@ def _serialize_admission(method):
 def public(method, **params):
     if method not in {'get_instruments', 'get_index_chart_data', 'get_delivery_prices'}:
         raise ValueError('unsupported market data endpoint')
-    with urlopen(archive.PUBLIC + 'public/' + method + '?' + urlencode(params), timeout=15) as response:
-        result = json.load(response)
-    return result['result']
+    client = deribit_pub.DeribitPublicClient(
+        base_url=(os.environ.get('ASTRA_DERIBIT_PUBLIC_URL') or deribit_pub.MAINNET_BASE_URL),
+        timeout_s=15.0,
+    )
+    return client._raw_get('public/' + method, dict(params))
+
+
+def _fetch_index_path_points():
+    if archive is not None and (
+        archive is not _ORIG_ARCHIVE
+        or getattr(getattr(archive, 'Deribit', None), 'index_path', None) is not _ORIG_ARCHIVE_INDEX_PATH
+    ):
+        try:
+            return archive.Deribit().index_path(priority='foreground')
+        except TypeError:
+            return archive.Deribit().index_path()
+    client = deribit_pub.DeribitPublicClient(
+        base_url=(os.environ.get('ASTRA_DERIBIT_PUBLIC_URL') or deribit_pub.MAINNET_BASE_URL),
+        timeout_s=15.0,
+    )
+    return [list(pt) for pt in client.get_index_chart_data(index_name='btc_usd', range_name='2d')]
 
 
 DAILY_SCHEDULES = {
@@ -729,7 +756,7 @@ def collect(archive_root, expiry, slot, *, startup=False, clock=now_ms, band_sna
     if {r['instrument_name'] for r in instrument_proof if r.get('expiration_timestamp') == expiry
             and r.get('settlement_currency') == 'BTC' and r.get('is_active')} != wanted:
         raise LookupError('Deribit 未核实四条原生腿和目标到期' if len(expected_sides) == 2 else 'Deribit 未核实可用侧两条原生腿和目标到期')
-    points = archive.Deribit().index_path()
+    points = _fetch_index_path_points()
     received = clock()
     history = [_normalize_legacy_structure_row(r) for r in rows(archive_root / 'structure' / f'{day}.jsonl')
                if r.get('expiry_ms') == expiry and r['at_ms'] <= max(reads)]
@@ -1832,8 +1859,9 @@ class Dossiers:
             source['available_to_dossier_at_ms'] = self.clock()
         if path is None and price is not None:
             try:
-                path = dict(index_name='btc_usd', expiry_ms=expiry, points=[p for p in archive.Deribit().index_path() if p[0] <= expiry])
-            except (OSError, ValueError, KeyError):
+                pts = _fetch_index_path_points()
+                path = dict(index_name='btc_usd', expiry_ms=expiry, points=[p for p in pts if p[0] <= expiry])
+            except (OSError, ValueError, KeyError, RuntimeError):
                 source['path_gap'] = 'public minute path unavailable'
         if not price and verified:
             raise ValueError('official price unavailable, existing verified outcome retained')

@@ -144,16 +144,22 @@ def _check_signal_producer(
                 review_ok = False
                 review_reason = "corrupt_signal_review_tail"
     if not review_ok:
-        return {"ok": False, "reason": review_reason}
+        advisory = review_reason
+    else:
+        advisory = None
 
-    return {
+    out_sig = {
         "ok": True,
         "producer_age_ms": health_age,
         "snapshot_age_ms": ctx.get("age_ms"),
         "core_version": health.get("core_version"),
         "runtime_mode": ctx.get("runtime_mode"),
         "signal_review": review_reason,
+        "signal_review_ok": review_ok,
     }
+    if advisory:
+        out_sig["advisory_warnings"] = [advisory]
+    return out_sig
 
 
 def _check_gex_api(
@@ -452,11 +458,47 @@ def _check_archive(archive_root: Path, *, now_ms: int, max_age_ms: int = 1_800_0
     }
 
 
+CORE_DAEMON_SERVICES = (
+    "astra-signal-producer.service",
+    "astra-execution-coordinator.service",
+)
+OBSERVATION_DAEMON_SERVICES = (
+    "astra-workbench-v20.service",
+    "gexmonitorapi.service",
+)
 MANAGED_DAEMON_SERVICES = (
     "gexmonitorapi.service",
     "astra-signal-producer.service",
     "astra-workbench-v20.service",
 )
+CORE_TIMERS = (
+    "astra-deal-runner.timer",
+    "astra-hold-reviewer.timer",
+    "astra-dossier-maintenance.timer",
+    "astra-player-settle.timer",
+)
+OBSERVATION_TIMERS = (
+    "astra-research-archive.timer",
+    "astra-map-data.timer",
+    "astra-kpf-light.timer",
+    "astra-log-retention.timer",
+    "signal-audit-materialize.timer",
+)
+CORE_CHECK_KEYS = frozenset({
+    "signal_producer",
+    "player_plan",
+    "execution",
+    "release_manifest",
+    "cognitive_spec",
+    "systemd_units",
+})
+OBSERVATION_CHECK_KEYS = frozenset({
+    "map_data",
+    "kpf_light",
+    "research_archive",
+    "gexmonitorapi",
+    "workbench",
+})
 MANAGED_TIMERS = (
     "astra-research-archive.timer",
     "astra-deal-runner.timer",
@@ -506,9 +548,10 @@ def _check_systemd_units(
     *,
     include_execution: bool = False,
     systemd_dir: Path | None = None,
+    require_observation: bool = False,
 ) -> dict[str, Any]:
     if os.name == "nt":
-        return {"ok": True, "skipped": "windows"}
+        return {"ok": True, "core_ok": True, "observation_ok": True, "skipped": "windows"}
     expected_release = release_dir.resolve() if release_dir and release_dir.exists() else None
     is_v22 = (
         expected_release is None
@@ -519,11 +562,22 @@ def _check_systemd_units(
     forbidden_timers = V21_RETIRED_TIMERS if is_v22 else V22_ONLY_TIMERS
     expected_oneshots = tuple(t[:-len(".timer")] + ".service" for t in MANAGED_TIMERS) if is_v22 else ()
     forbidden_services = V21_RETIRED_SERVICES if is_v22 else V22_ONLY_SERVICES
+    obs_units = set(OBSERVATION_DAEMON_SERVICES) | set(OBSERVATION_TIMERS) | {
+        t[:-len(".timer")] + ".service" for t in OBSERVATION_TIMERS
+    }
     daemons: dict[str, Any] = {}
     timers: dict[str, str] = {}
     oneshot_services: dict[str, str] = {}
     retired_services: dict[str, str] = {}
-    failures: list[str] = []
+    core_failures: list[str] = []
+    observation_failures: list[str] = []
+
+    def _record_failure(unit_name: str, msg: str, *, always_core: bool = False) -> None:
+        if not always_core and unit_name in obs_units:
+            observation_failures.append(msg)
+        else:
+            core_failures.append(msg)
+
     daemon_list = list(MANAGED_DAEMON_SERVICES)
     if include_execution or (unit_etc_dir / "astra-execution-coordinator.service").exists():
         if "astra-execution-coordinator.service" not in daemon_list:
@@ -542,7 +596,7 @@ def _check_systemd_units(
         cwd_ok = True
         cwd_str = None
         if status != "active" or pid <= 0:
-            failures.append(f"daemon_inactive:{unit}:{status}")
+            _record_failure(unit, f"daemon_inactive:{unit}:{status}")
             cwd_ok = False
         elif expected_release is not None:
             perm_denied = False
@@ -556,10 +610,11 @@ def _check_systemd_units(
             except OSError:
                 cwd_ok = False
             if not cwd_ok:
-                failures.append(
+                _record_failure(
+                    unit,
                     f"daemon_cwd_permission_denied_requires_root:{unit}"
                     if perm_denied
-                    else f"daemon_release_mismatch:{unit}"
+                    else f"daemon_release_mismatch:{unit}",
                 )
         daemons[unit] = {"status": status, "pid": pid, "cwd": cwd_str, "cwd_ok": cwd_ok}
     for timer in expected_timers:
@@ -567,37 +622,44 @@ def _check_systemd_units(
         status = res.stdout.strip() or "unknown"
         timers[timer] = status
         if status != "active":
-            failures.append(f"timer_inactive:{timer}:{status}")
+            _record_failure(timer, f"timer_inactive:{timer}:{status}")
         if unit_etc_dir.is_dir() and not (unit_etc_dir / timer).is_file():
-            failures.append(f"timer_unit_missing:{timer}")
+            _record_failure(timer, f"timer_unit_missing:{timer}")
     for timer in forbidden_timers:
         res = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
         timers[timer] = status
         if status == "active":
-            failures.append(f"retired_timer_still_active:{timer}:{status}")
+            _record_failure(timer, f"retired_timer_still_active:{timer}:{status}", always_core=True)
         if unit_etc_dir.is_dir() and (unit_etc_dir / timer).is_file():
-            failures.append(f"retired_timer_unit_present:{timer}")
+            _record_failure(timer, f"retired_timer_unit_present:{timer}", always_core=True)
     for svc in expected_oneshots:
         res = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
         oneshot_services[svc] = status
         if status == "failed":
-            failures.append(f"oneshot_service_failed:{svc}:{status}")
+            _record_failure(svc, f"oneshot_service_failed:{svc}:{status}")
         if unit_etc_dir.is_dir() and not (unit_etc_dir / svc).is_file():
-            failures.append(f"oneshot_service_missing:{svc}")
+            _record_failure(svc, f"oneshot_service_missing:{svc}")
     for svc in forbidden_services:
         res = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
         retired_services[svc] = status
         if status in {"active", "activating"}:
-            failures.append(f"retired_service_still_active:{svc}:{status}")
+            _record_failure(svc, f"retired_service_still_active:{svc}:{status}", always_core=True)
         if unit_etc_dir.is_dir() and (unit_etc_dir / svc).is_file():
-            failures.append(f"retired_service_unit_present:{svc}")
+            _record_failure(svc, f"retired_service_unit_present:{svc}", always_core=True)
+    failures = core_failures + observation_failures
+    core_ok = not core_failures
+    observation_ok = not observation_failures
     return {
-        "ok": not failures,
+        "ok": (core_ok and observation_ok) if require_observation else core_ok,
+        "core_ok": core_ok,
+        "observation_ok": observation_ok,
         "generation": "v2.2" if is_v22 else "v2.1",
         "failures": failures,
+        "core_failures": core_failures,
+        "observation_failures": observation_failures,
         "daemons": daemons,
         "timers": timers,
         "oneshot_services": oneshot_services,
@@ -843,6 +905,7 @@ def run_health_check(
     max_archive_age_ms: int = 1_800_000,
     now_ms: int | None = None,
     http_get: Callable[..., tuple[int, Any]] = _http_get_json,
+    require_observation: bool = False,
 ) -> dict[str, Any]:
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     checks: dict[str, dict[str, Any]] = {
@@ -899,12 +962,47 @@ def run_health_check(
         checks["systemd_units"] = _check_systemd_units(
             release_dir,
             include_execution=bool(exec_path_eff is not None),
+            require_observation=require_observation,
         )
 
-    ok = all(item.get("ok") is True for item in checks.values())
+    wb_check = checks.get("workbench")
+    wb_exec_breach = isinstance(wb_check, Mapping) and wb_check.get("reason") == "workbench_execution_allowed_must_be_false"
+
+    core_ok = (not wb_exec_breach) and all(
+        checks[k].get("ok") is True for k in checks if k in CORE_CHECK_KEYS
+    )
+    if "systemd_units" in checks:
+        core_ok = core_ok and (checks["systemd_units"].get("core_ok", checks["systemd_units"].get("ok")) is True)
+
+    obs_ok = all(
+        checks[k].get("ok") is True for k in checks if k in OBSERVATION_CHECK_KEYS
+    )
+    if "systemd_units" in checks:
+        obs_ok = obs_ok and (checks["systemd_units"].get("observation_ok", True) is True)
+    sig_check = checks.get("signal_producer") or {}
+    if sig_check.get("signal_review_ok") is False:
+        obs_ok = False
+
+    advisory_warnings: list[str] = []
+    for k in sorted(checks):
+        item = checks[k]
+        if k in OBSERVATION_CHECK_KEYS and item.get("ok") is not True:
+            advisory_warnings.append(f"{k}:{item.get('reason') or 'not_ok'}")
+        for warn in item.get("advisory_warnings") or []:
+            advisory_warnings.append(f"{k}:{warn}")
+    if "systemd_units" in checks:
+        for f in checks["systemd_units"].get("observation_failures") or []:
+            advisory_warnings.append(f"systemd:{f}")
+
+    ok = (core_ok and obs_ok) if require_observation else core_ok
     return {
         "schema": SCHEMA,
         "ok": ok,
+        "core_ok": core_ok,
+        "observation_ok": obs_ok,
+        "observation_degraded": not obs_ok,
+        "require_observation": bool(require_observation),
+        "advisory_warnings": advisory_warnings,
         "checked_at_ms": now,
         "skip_network": bool(skip_network),
         "checks": checks,
@@ -958,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-map-age-ms", type=int, default=1_800_000)
     parser.add_argument("--max-kpf-age-ms", type=int, default=172_800_000)
     parser.add_argument("--max-archive-age-ms", type=int, default=1_800_000)
+    parser.add_argument("--require-observation", action="store_true")
     args = parser.parse_args(argv)
 
     auto_systemd = (
@@ -997,6 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
         max_map_age_ms=args.max_map_age_ms,
         max_kpf_age_ms=args.max_kpf_age_ms,
         max_archive_age_ms=args.max_archive_age_ms,
+        require_observation=args.require_observation,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1

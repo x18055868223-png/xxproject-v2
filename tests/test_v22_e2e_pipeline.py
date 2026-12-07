@@ -1001,7 +1001,7 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
                 [
                     "--root", str(dos_sched),
                     "--archive", str(arch_sched),
-                    "--workbench-url", "none",
+                    "--no-live-capture",
                     "--schedule", str(sched_file),
                 ]
             )

@@ -2116,7 +2116,7 @@ class AstraWorkbench:
         scope = dict(DISCOVERY_CAPTURE_SCOPE)
         cooldown = self.data_engine.provider_cooldown("deribit", now_ms=now_ms)
         if cooldown is None:
-            shared_cd = deribit_cooldown.read_cooldown(now_ms=now_ms)
+            shared_cd = deribit_cooldown.read_cooldown(now_ms=now_ms, lane="background")
             if shared_cd is not None:
                 cooldown = {
                     "until_ms": shared_cd["cooldown_until_ms"],
@@ -2148,10 +2148,9 @@ class AstraWorkbench:
                 # DataEngine JSON rewrites; _with_public_greeks handles pacing/retry.
                 self.data_engine.reserve_request("deribit.btc.option.order_book.v1", now_ms=self.clock_ms(), count=1)
                 if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
-                    prio = getattr(self._deribit_priority_local, "mode", "background")
                     deribit_cooldown.reserve_slot(
-                        min_interval_s=0.08 if prio == "foreground" else 1.05,
-                        priority=prio,
+                        min_interval_s=1.05,
+                        priority="background",
                     )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
@@ -2172,6 +2171,7 @@ class AstraWorkbench:
                             source="astra_workbench_discovery",
                             reason="DERIBIT_HTTP_429",
                             now_ms=now_cd,
+                            lane="background",
                         )
                     raise
                 received = self.clock_ms()
@@ -2189,16 +2189,15 @@ class AstraWorkbench:
 
             def acquire():
                 if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
-                    shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=self.clock_ms())
+                    shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=self.clock_ms(), lane="background")
                     if shared_cd_ms > 0:
                         exc_cd = discovery.DeribitPublicError("DERIBIT_HTTP_429", f"deribit shared cooldown active ({shared_cd_ms}ms)", status=429, retry_after_ms=shared_cd_ms)
                         last_inner_exc["exc"] = exc_cd
                         last_transport_error["exc"] = exc_cd
                         raise exc_cd
-                    prio = getattr(self._deribit_priority_local, "mode", "background")
                     deribit_cooldown.reserve_slot(
-                        min_interval_s=0.08 if prio == "foreground" else 1.05,
-                        priority=prio,
+                        min_interval_s=1.05,
+                        priority="background",
                     )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
@@ -2207,7 +2206,7 @@ class AstraWorkbench:
                         now_cd = self.clock_ms()
                         wait_ms = exc.retry_after_ms if isinstance(exc.retry_after_ms, int) and exc.retry_after_ms > 0 else 10_000
                         self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + wait_ms, reason="DERIBIT_HTTP_429", now_ms=now_cd)
-                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_discovery", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + wait_ms, source="astra_workbench_discovery", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                     last_inner_exc["exc"] = exc
                     last_transport_error["exc"] = exc
                     raise
@@ -2352,6 +2351,7 @@ class AstraWorkbench:
                     source="astra_workbench_discovery",
                     reason="DERIBIT_HTTP_429",
                     now_ms=now_cd,
+                    lane="background",
                 )
                 err = discovery.DeribitPublicError(
                     "DERIBIT_HTTP_429", "too_many_requests (discovery incomplete)",
@@ -2476,7 +2476,7 @@ class AstraWorkbench:
         now_ms: int,
         allow_partial: bool = False,
     ) -> Mapping[str, Any]:
-        shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=now_ms, lane="foreground")
+        shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=now_ms, lane="background")
         if shared_cd_ms > 0:
             raise discovery.DeribitPublicError(
                 "DERIBIT_HTTP_429",
@@ -2508,11 +2508,11 @@ class AstraWorkbench:
                 if budget_error is not None:
                     raise budget_error
                 if quote_pacing:
-                    deribit_cooldown.reserve_slot(
-                        min_interval_s=0.0,
-                        priority="foreground",
-                        yield_bg_ms=2_500,
-                    )
+                    if pair_credits[0] <= 0:
+                        deribit_cooldown.reserve_slot(
+                            min_interval_s=0.15,
+                            priority="background",
+                        )
                     mono_now = self._deribit_pacer._monotonic()
                     if pair_credits[0] <= 0:
                         ok, why = self._deribit_pacer.acquire(
@@ -2544,6 +2544,7 @@ class AstraWorkbench:
                             source="astra_workbench_quote",
                             reason="DERIBIT_HTTP_429",
                             now_ms=now_cd,
+                            lane="background",
                         )
                     raise
                 except discovery.DeribitPublicError as exc:
@@ -2558,6 +2559,7 @@ class AstraWorkbench:
                             source="astra_workbench_quote",
                             reason="DERIBIT_HTTP_429",
                             now_ms=now_cd,
+                            lane="background",
                         )
                     raise
             product = "deribit.btc.option.instrument.v1"
@@ -2566,9 +2568,8 @@ class AstraWorkbench:
             def loader():
                 if quote_pacing:
                     deribit_cooldown.reserve_slot(
-                        min_interval_s=0.08,
-                        priority="foreground",
-                        yield_bg_ms=2_000,
+                        min_interval_s=0.15,
+                        priority="background",
                     )
                 try:
                     values = public_quote.public_transport(path, params)
@@ -2576,14 +2577,14 @@ class AstraWorkbench:
                     if exc.code == 429:
                         now_cd = self.clock_ms()
                         self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
-                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                         raise
                     values = public_quote.public_transport(path, params)
                 except Exception as exc:
                     if getattr(exc, "is_rate_limit", False) or getattr(exc, "code", None) in {429, "DERIBIT_HTTP_429"} or "429" in str(exc):
                         now_cd = self.clock_ms()
                         self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
-                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd)
+                        deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                         raise
                     # One retry for a transient network error, inside the loader: once the
                     # engine records the failure, its backoff refuses an immediate re-fetch.
@@ -3233,19 +3234,26 @@ class AstraWorkbench:
             # Routine refreshes replace only the current cache. Persist actual
             # day/manual freezes, rather than every page/collector observation.
             snapshot = underwriting_core.evaluate(payload)
-            if isinstance(btc_map_projection, Mapping):
+            if isinstance(btc_map_projection, Mapping) and (btc_map_projection.get("btc_map") or {}).get("status") != "error":
                 try:
                     map_engine = self._map_engine_for_projection(quote_valuation_ms, btc_map_projection)
                 except map_projection.SourceConsumerError as exc:
                     # An atomic producer update during the quote capture must not
                     # mix MAP versions or erase already evaluated contract math.
-                    btc_map_projection = self._producer_failure_projection(quote_valuation_ms, candidate_fact, exc)
+                    try:
+                        btc_map_projection = self._producer_failure_projection(quote_valuation_ms, candidate_fact, exc)
+                    except Exception:
+                        btc_map_projection = None
                     map_engine = None
-                snapshot = map_projection.attach_candidate_map(
-                    map_engine,
-                    btc_map_projection,
-                    snapshot,
-                )
+                if isinstance(btc_map_projection, Mapping):
+                    try:
+                        snapshot = map_projection.attach_candidate_map(
+                            map_engine,
+                            btc_map_projection,
+                            snapshot,
+                        )
+                    except Exception:
+                        source_gaps = sorted(set(list(source_gaps) + ["btc_map_attach_failed"]))
             prior = self._ledger_review_index().get(snapshot["snapshot_id"])
             annex = ({"review_annex": deepcopy(prior.get("review")) or {"status": "not_attached"}}
                      if prior else {"review_annex": {"status": "not_attached"}})
@@ -3253,18 +3261,25 @@ class AstraWorkbench:
             if source_gaps:
                 review_gate["enabled"] = False
                 review_gate["reasons"] = sorted(set(review_gate["reasons"] + source_gaps))
-            reading_guidance = guidance.build_reading_guidance(snapshot, candidate_fact)
+            try:
+                reading_guidance = guidance.build_reading_guidance(snapshot, candidate_fact)
+            except Exception as exc:
+                reading_guidance = {"status": "error", "error": str(exc)[:160], "notes": []}
             risk_diagnosis = None
             if self.risk_provider is None:
-                risk_diagnosis = risk_qualification.diagnose(snapshot, self._risk_profile)
-                if self._risk_asset_error:
-                    risk_diagnosis["gap_reasons"] = ["risk_model_asset_unusable"]
-                    risk_diagnosis["asset_error_type"] = self._risk_asset_error
-                if self.config.risk_model_path or self.config.risk_protocol_path:
-                    reading_guidance["notes"].append({
-                        "kind": "risk_reference_gap", "ref": "risk_consumption_diagnosis",
-                        "text_cn": "配置的研究模型尚未通过当前合同消费资格；核对资产、期限、完整特征和价系绑定，μ仍缺失。",
-                    })
+                try:
+                    risk_diagnosis = risk_qualification.diagnose(snapshot, self._risk_profile)
+                    if self._risk_asset_error:
+                        risk_diagnosis["gap_reasons"] = ["risk_model_asset_unusable"]
+                        risk_diagnosis["asset_error_type"] = self._risk_asset_error
+                    if self.config.risk_model_path or self.config.risk_protocol_path:
+                        if isinstance(reading_guidance, dict) and isinstance(reading_guidance.get("notes"), list):
+                            reading_guidance["notes"].append({
+                                "kind": "risk_reference_gap", "ref": "risk_consumption_diagnosis",
+                                "text_cn": "配置的研究模型尚未通过当前合同消费资格；核对资产、期限、完整特征和价系绑定，μ仍缺失。",
+                            })
+                except Exception as exc:
+                    risk_diagnosis = {"status": "error", "gap_reasons": ["risk_diagnosis_error"], "error": str(exc)[:160]}
             if (gate.get("fmz_source_hash") != candidate_gate.get("fmz_source_hash")
                     or gate.get("state") != candidate_gate.get("state")):
                 review_gate["enabled"] = False
@@ -3324,16 +3339,16 @@ class AstraWorkbench:
             self._research_pending_payloads.clear()
             self._locked_payloads.clear()
             gaps: list[str] = []
-            fmz_fact = self.latest_fact(now)
+            try:
+                fmz_fact = self.latest_fact(now)
+            except Exception as exc:
+                gaps.append("fmz_fact_error")
+                fmz_fact = {"status": "unavailable", "gap_reasons": ["fmz_fact_error", type(exc).__name__], "market_facts": {}}
             gate = self.space_gate_view(fmz_fact, now)
-            self._record_space_gate_transition(gate, now)
-            btc_projection = self._build_btc_map_projection(
-                now,
-                fmz_fact,
-                collect_slow_sources=self.config.map_sources_enabled,
-                collect_local_artifacts=True,
-            )
-            mark("fact_gate_map")
+            try:
+                self._record_space_gate_transition(gate, now)
+            except Exception:
+                gaps.append("space_gate_transition_write_error")
             discovered: Mapping[str, Any] | None = None
             discovery_exc: Exception | None = None
             candidates: list[dict[str, Any]] = []
@@ -3365,9 +3380,45 @@ class AstraWorkbench:
                         fmz_fact,
                         gate,
                         now,
-                        btc_map_projection=btc_projection,
+                        btc_map_projection=None,
                     ))
             mark("candidates")
+            # Run display/observation BTC MAP AFTER candidate discovery & quote capture so slow or failing
+            # KPF/MAP observation sources never delay or prevent valid candidate publication.
+            try:
+                btc_projection = self._build_btc_map_projection(
+                    now,
+                    fmz_fact,
+                    collect_slow_sources=self.config.map_sources_enabled,
+                    collect_local_artifacts=True,
+                )
+            except Exception as exc:
+                gaps.append("btc_map_projection_error")
+                btc_projection = {
+                    "btc_map": {
+                        "status": "error",
+                        "error_type": type(exc).__name__,
+                        "error": str(exc)[:240],
+                        "reference_pool": [],
+                    },
+                    "gaps": ["btc_map_projection_error"],
+                }
+            if isinstance(btc_projection, Mapping) and (btc_projection.get("btc_map") or {}).get("status") != "error":
+                for item in candidates:
+                    if item.get("status") == "snapshot" and isinstance(item.get("snapshot"), Mapping):
+                        try:
+                            snap = item["snapshot"]
+                            val_ms = int((snap.get("market") or {}).get("valuation_ts_ms") or now)
+                            proj_use = btc_projection
+                            try:
+                                map_engine = self._map_engine_for_projection(val_ms, proj_use)
+                            except map_projection.SourceConsumerError as exc:
+                                proj_use = self._producer_failure_projection(val_ms, fmz_fact, exc)
+                                map_engine = None
+                            item["snapshot"] = map_projection.attach_candidate_map(map_engine, proj_use, snap)
+                        except Exception:
+                            item["capture_gaps"] = sorted(set(list(item.get("capture_gaps") or []) + ["btc_map_attach_failed"]))
+            mark("fact_gate_map")
             finished_at_ms = max(now, self.clock_ms())
             state_snapshot = self._read_state_cached()
             email_state = state_snapshot.get("email") or {}
@@ -3423,14 +3474,18 @@ class AstraWorkbench:
                 },
                 "gaps": sorted(set(gaps + list(gate.get("gap_reasons") or []) + list(btc_projection.get("gaps") or []))),
                 "llm_call_count": 0,
-                "data_health": self._data_health(finished_at_ms, btc_projection),
+                "data_health": self._safe_data_health(finished_at_ms, btc_projection),
             }
             mark("view_health")
-            if self.config.wpem_main_loop:
-                self._attach_wpem(view, finished_at_ms)
-                view["wpem_scope"] = {"mode": "main_loop"}
-            else:
-                view["wpem_scope"] = self._attach_wpem_for_locks(view, finished_at_ms)
+            try:
+                if self.config.wpem_main_loop:
+                    self._attach_wpem(view, finished_at_ms)
+                    view["wpem_scope"] = {"mode": "main_loop"}
+                else:
+                    view["wpem_scope"] = self._attach_wpem_for_locks(view, finished_at_ms)
+            except Exception:
+                view.setdefault("gaps", []).append("wpem_attach_error")
+                view["wpem_scope"] = {"mode": "error"}
             mark("wpem")
             if self._wpem_archive is not None and isinstance(view.get("data_health"), dict):
                 view["data_health"]["wpem_archive"] = {**self._wpem_archive.usage(),
@@ -3489,16 +3544,31 @@ class AstraWorkbench:
                     lambda state: state.setdefault("last_valid_candidates", {}).update(new_valid_summaries)
                 )
             if not self._sampler_running:
-                self._refresh_locked_candidates(view, finished_at_ms)
-            self._settle_expired_locks(finished_at_ms)
-            self._decision_path_housekeeping(finished_at_ms)
+                try:
+                    self._refresh_locked_candidates(view, finished_at_ms)
+                except Exception:
+                    view.setdefault("gaps", []).append("locked_refresh_error")
+            try:
+                self._settle_expired_locks(finished_at_ms)
+            except Exception:
+                view.setdefault("gaps", []).append("locked_settle_error")
+            try:
+                self._decision_path_housekeeping(finished_at_ms)
+            except Exception:
+                view.setdefault("gaps", []).append("decision_path_housekeeping_error")
             view["locked_candidates"] = self.locked_candidate_list()
             mark("locked")
             if record_daily:
-                self._maybe_record_daily_snapshot(view, finished_at_ms)
+                try:
+                    self._maybe_record_daily_snapshot(view, finished_at_ms)
+                except Exception:
+                    view.setdefault("gaps", []).append("daily_snapshot_error")
                 view["daily_snapshots"] = self.recent_daily_snapshots(limit=self.config.daily_snapshot_limit)
             if self.config.research_archive_enabled:
-                self._record_research_samples(view, finished_at_ms)
+                try:
+                    self._record_research_samples(view, finished_at_ms)
+                except Exception:
+                    view.setdefault("gaps", []).append("research_sample_error")
             mark("daily_research")
             view["refresh_timing"] = {"steps_ms": dict(timing), "total_ms": sum(timing.values()),
                                       "loop_wait_s": self.config.refresh_interval_s}
@@ -3521,13 +3591,27 @@ class AstraWorkbench:
                 self._held_snapshot_ids = held_ids
                 self._last_refresh_error = None
             self.invalidate_view_body()
-            self._store_btc_map_state(btc_projection.get("btc_map"))
+            try:
+                self._store_btc_map_state(btc_projection.get("btc_map"))
+            except Exception:
+                pass
             result = self._apply_current_review_availability(view, finished_at_ms)
             # the periodic chain-audit record reads memory from here (cached_view adds its own)
             result["runtime"] = {"memory": dict(self._memory), "threads": threading.active_count()}
             if self.chain_audit is not None:
-                self.chain_audit.observe(result, finished_at_ms)
+                try:
+                    self.chain_audit.observe(result, finished_at_ms)
+                except Exception:
+                    pass
         return result
+
+    def _safe_data_health(self, now_ms: int, projection: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            return self._data_health(now_ms, projection)
+        except Exception as exc:
+            health = self.data_engine.health(now_ms)
+            health["projection_health_error"] = f"{type(exc).__name__}:{exc}"[:160]
+            return health
 
     def _wpem_view_for_candidate(
         self,
@@ -5880,7 +5964,7 @@ class AstraWorkbench:
             else 0
         )
         pacer_ms = int(round(max(0.0, float(self._deribit_pacer.stats().get("cooldown_remaining_s") or 0.0)) * 1000))
-        return max(int(deribit_cooldown.remaining_ms(now_ms=now_ms)), pacer_ms, prov_ms)
+        return max(int(deribit_cooldown.remaining_ms(now_ms=now_ms, lane="background")), pacer_ms, prov_ms)
 
     def _prepare_shadow_deal(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_legacy_v21_allowed("prepare_deal")
@@ -6252,7 +6336,7 @@ class AstraWorkbench:
                     and state["deribit_cooldown_remaining_ms"] == 0
                 ):
                     prev_prio = getattr(self._deribit_priority_local, "mode", "background")
-                    self._deribit_priority_local.mode = "foreground"
+                    self._deribit_priority_local.mode = "background"
                     try:
                         if self.config.expiry_gamma_enabled:
                             l3_ch = state["channels"]["l3_expiry_gamma"]
@@ -7227,18 +7311,17 @@ class AstraWorkbench:
         now = self.clock_ms() if now_ms is None else now_ms
         if not force and not expiry_gamma.due(self._expiry_gamma, now):
             return self._expiry_gamma
-        if (deribit_cooldown.remaining_ms(now_ms=now) > 0
+        if (deribit_cooldown.remaining_ms(now_ms=now, lane="background") > 0
                 or self._deribit_pacer.stats().get("cooldown_remaining_s", 0.0) > 0.0
                 or self.data_engine.provider_cooldown("deribit", now_ms=now) is not None):
             return self._expiry_gamma
         def _paced_expiry_gamma_get_json(url: str, params: Mapping[str, Any]) -> Any:
             if self.expiry_gamma_get_json is cross_asset.default_get_json:
-                if deribit_cooldown.remaining_ms(now_ms=self.clock_ms()) > 0:
+                if deribit_cooldown.remaining_ms(now_ms=self.clock_ms(), lane="background") > 0:
                     raise discovery.DeribitPublicError("DERIBIT_HTTP_429", "deribit shared cooldown active", status=429)
-                prio = getattr(self._deribit_priority_local, "mode", "background")
                 deribit_cooldown.reserve_slot(
-                    min_interval_s=0.08 if prio == "foreground" else 1.05,
-                    priority=prio,
+                    min_interval_s=1.05,
+                    priority="background",
                 )
             try:
                 return self.expiry_gamma_get_json(url, params)
@@ -7292,18 +7375,28 @@ class AstraWorkbench:
         return result
 
     def expiry_gamma_view(self, candidates: Sequence[Mapping[str, Any]], now_ms: int) -> dict[str, Any]:
-        """This-expiry walls for the candidates' expiries only, plus realized volatility."""
+        """Walls for all collected active expiries (and candidate expiries), plus realized volatility."""
         current = self._expiry_gamma
         if not isinstance(current, Mapping):
             return {"schema": expiry_gamma.SCHEMA, "status": "not_collected" if self.config.expiry_gamma_enabled else "disabled"}
         by_expiry = {}
+        raw_expiries = current.get("expiries")
+        if isinstance(raw_expiries, Mapping):
+            for row in raw_expiries.values():
+                if isinstance(row, Mapping):
+                    exp_val = row.get("expiry_ms")
+                    if isinstance(exp_val, int) and not isinstance(exp_val, bool):
+                        profile = expiry_gamma.for_expiry(current, exp_val, now_ms=now_ms)
+                        if profile is not None:
+                            by_expiry[profile["expiry"]] = profile
         for item in candidates or []:
             expiry = ((item.get("snapshot") or {}).get("contract") or {}).get("expiry_ms") if isinstance(item, Mapping) else None
             profile = expiry_gamma.for_expiry(current, expiry, now_ms=now_ms)
             if profile is not None:
                 by_expiry[profile["expiry"]] = profile
         return {"schema": expiry_gamma.SCHEMA, "status": current.get("status"),
-                "computed_at_ms": current.get("computed_at_ms"), "last_attempt": current.get("last_attempt"),
+                "computed_at_ms": current.get("computed_at_ms"), "available_at_ms": current.get("available_at_ms"),
+                "last_attempt": current.get("last_attempt"),
                 "by_expiry": by_expiry, "realized_vol": current.get("realized_vol")}
 
     # ---------------------------------------------------------------- Decision Path
@@ -7428,20 +7521,40 @@ class AstraWorkbench:
                     # frozen only while it is the newest reading; a held one is never frozen late
                     raise WorkbenchError(409, "quote_held_not_current", "this capture is shown as an earlier reading")
                 point = deepcopy(self._lockable_points.get(snapshot_id))
+                cur = deepcopy(self._current_view) if isinstance(self._current_view, Mapping) else {}
             if not point:
                 raise WorkbenchError(404, "case_snapshot_unavailable", "this capture is no longer held; use a current one")
             packet = point.get("packet") or {}
             snapshot = packet.get("snapshot") or {}
             raw_market = ((packet.get("raw_payload") or {}).get("market")) or {}
-            # the served view: read-time layers (events, decision reduction, spatial position,
-            # expiry walls, cross asset) are attached when the view is served, not in the cache
-            view = self.cached_view() or {}
-            view["transitions"] = self.recent_transitions(limit=1000)
             now = self.clock_ms()
-            item = next((c for c in view.get("candidates") or []
+            cands_cur = list(cur.get("candidates") or [])
+            view = {
+                "schema": cur.get("schema") or SCHEMA,
+                "gaps": list(cur.get("gaps") or []),
+                "data_health": cur.get("data_health") or {},
+                "release_identity": cur.get("release_identity") or {},
+                "market_context": cur.get("market_context") or self.latest_fact(now),
+                "space_gate": cur.get("space_gate") or {},
+                "daily_snapshots": list(cur.get("daily_snapshots") or []),
+                "candidates": cands_cur,
+                "locked_candidates": self.locked_candidate_list(),
+                "expiry_gamma": self.expiry_gamma_view(cands_cur, now),
+            }
+            try:
+                view["transitions"] = self.recent_transitions(limit=1000)
+            except Exception:
+                view["transitions"] = list(cur.get("transitions") or [])
+            item = next((c for c in cands_cur
                          if ((c.get("snapshot") or {}).get("snapshot_id")) == snapshot_id), None)
             if item is None:
                 item = self._dp_item(point.get("candidate") or {}, now)
+            if isinstance(item, dict) and item.get("exogenous_events") is None:
+                exp_ms = ((snapshot.get("contract") or {}).get("expiry_ms"))
+                try:
+                    item["exogenous_events"] = event_calendar.contract_events(now, exp_ms)
+                except Exception:
+                    item["exogenous_events"] = None
             selection = None
             try:
                 dp_reading = decision_path.build(self._dp_frame(self._dp_item(item, now), now))

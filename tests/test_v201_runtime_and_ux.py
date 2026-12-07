@@ -83,7 +83,10 @@ def test_research_archive_timers_offset_off_zero_minute():
         "deploy/xxproject_server/systemd_units_unified/astra-research-archive.timer",
     ):
         txt = (ROOT / rel).read_text(encoding="utf-8")
-        assert "OnCalendar=*:03/10" in txt
+        assert "OnCalendar=*-*-* 00..15,17..23:03/10:00 UTC" in txt
+        assert "OnCalendar=*-*-* 16:33,43,53:00 UTC" in txt
+        assert "OnCalendar=UTC " not in txt
+        assert "OnCalendar=*:03/10" not in txt
 
 
 def test_fact_context_latest_from_jsonl_stat_cache_and_replay_safety(tmp_path):

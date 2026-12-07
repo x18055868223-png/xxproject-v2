@@ -54,7 +54,6 @@ from tests.test_v222_migration_integrity import (
     _make_p0_case,
     _make_wb_view,
     _mock_deribit_http_server,
-    _readonly_workbench_server,
     _write_plan_for_slot,
 )
 from tests.test_v224_closure_adversarial import _admit_and_enter_tp_managed, _hold_sse_response
@@ -194,35 +193,38 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
     ]
     with _mock_deribit_http_server(62_500.0, mock_pts, instruments=mock_inst) as d_url:
         monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
-        with _readonly_workbench_server(
-            view, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}
-        ) as wb_url:
-            diag: dict[str, Any] = {}
-            collected = deal_runner._collect_scheduled_market_cases(
-                slot_ms=slot_ms,
-                expiry_ms=expiry_ms,
-                now_ms=now_ms,
-                archive_root=tmp_path / "empty_arch",
-                workbench_url=wb_url,
-                plan_doc=json.loads((ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v8_financial_instruction.json").read_text(encoding="utf-8")),
-                clock=_advancing_clock,
-                diagnostics=diag,
-            )
-            assert collected is not None, diag
-            assert all(card["index_usd"] == 62_500.0 for card in collected["cards"])
+        diag: dict[str, Any] = {}
+        collected = deal_runner._collect_scheduled_market_cases(
+            slot_ms=slot_ms,
+            expiry_ms=expiry_ms,
+            now_ms=now_ms,
+            archive_root=tmp_path / "empty_arch",
+            live_capture=True,
+            live_capture_fn=lambda **_kw: {
+                "cases_by_side": {"put": put_case, "call": call_case},
+                "absent_sides": {},
+                "diagnostics": {},
+            },
+            plan_doc=json.loads((ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v8_financial_instruction.json").read_text(encoding="utf-8")),
+            clock=_advancing_clock,
+            diagnostics=diag,
+        )
+        assert collected is not None, diag
+        assert all(card["index_usd"] == 62_500.0 for card in collected["cards"])
 
-    # Workbench failure surfaces workbench_error in diagnostics rather than vanishing silently
+    # Direct capture failure surfaces direct_capture_error in diagnostics rather than vanishing silently
     err_diag: dict[str, Any] = {}
     res_err = deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms,
         expiry_ms=expiry_ms,
         now_ms=now_ms,
         archive_root=tmp_path / "empty_arch",
-        workbench_url="http://127.0.0.1:9",
+        live_capture=True,
+        live_capture_fn=lambda **_kw: (_ for _ in ()).throw(OSError("direct_capture_down")),
         clock=lambda: now_ms + 1_000,
         diagnostics=err_diag,
     )
-    assert res_err is None and "workbench_error" in err_diag
+    assert res_err is None and "direct_capture_error" in err_diag
 
     # B) Cognitive plugin fails closed on malformed stub (no raw JSON dump) & strips L8* cleanly on canonical case
     plugin = default_v1.DefaultCognitivePlugin()
@@ -854,7 +856,7 @@ def test_v225_hold_reviewer_invariants(
         hold_reviewer.main([
             "--exec-status", str(st_path),
             "--dossier-root", str(dos_root),
-            "--workbench-url", "off",
+            "--no-incremental-evidence",
             "--cooldown-ms", "1800000",
             "--force",
         ])
@@ -866,39 +868,39 @@ def test_v225_hold_reviewer_invariants(
     t_es = ep.m1_entry_at_ms or (now_ms - 5_000)
     t_http_base = (now_ms + 400_000) // 1000 * 1000
     fake_clock_s = {"t": t_http_base / 1000.0}
+    snap_p1 = tmp_path / "p1_snapshots.jsonl"
+    snap_p1.write_text("{}\n", encoding="utf-8")
     with monkeypatch.context() as mc:
         mc.setattr(hold_reviewer.time, "time", lambda: fake_clock_s["t"])
         wb_stamp_mode = {"delta_ms": 1_000}
 
-        def _fake_wb_get(_url, **_kw):
+        def _fake_snap_latest(_path, _now_ms, **_kw):
             fake_clock_s["t"] += 2.0
             return {
-                "updated_at_ms": t_http_base + wb_stamp_mode["delta_ms"],
-                "market_context": {
-                    "market_facts": {
-                        "volume_price": {
-                            "micro_flow": {
-                                "fast_4h": {
-                                    "data_ready": True,
-                                    "bar_complete": True,
-                                    "cvd_unit": "BTC",
-                                    "symbol": "BTCUSDT",
-                                    "source": "binance_spot_aggtrades",
-                                    "cvd_sum": -12.5,
-                                    "momentum_return_pct": -0.45,
-                                    "window_start_ms": t_es - 14_400_000 + 5_000,
-                                    "end_ts_ms": t_es + 1_000,
-                                    "available_at_ms": t_es + 1_000,
-                                }
+                "snapshot_ts_ms": t_http_base + wb_stamp_mode["delta_ms"],
+                "market_facts": {
+                    "volume_price": {
+                        "micro_flow": {
+                            "fast_4h": {
+                                "data_ready": True,
+                                "bar_complete": True,
+                                "cvd_unit": "BTC",
+                                "symbol": "BTCUSDT",
+                                "source": "binance_spot_aggtrades",
+                                "cvd_sum": -12.5,
+                                "momentum_return_pct": -0.45,
+                                "window_start_ms": t_es - 14_400_000 + 5_000,
+                                "end_ts_ms": t_es + 1_000,
+                                "available_at_ms": t_es + 1_000,
                             }
                         }
                     }
                 },
             }
 
-        mc.setattr(hold_reviewer, "_http_get_json", _fake_wb_get)
+        mc.setattr(hold_reviewer.fact_context, "latest_from_jsonl", _fake_snap_latest)
         items_ok, diag_ok = hold_reviewer._fetch_incremental_market_context_detailed(
-            "http://127.0.0.1:9", es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
+            snapshots_jsonl=snap_p1, es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
         )
         assert [it["ref_id"] for it in items_ok] == ["E_FLOW_4H"]
         assert diag_ok["now_ms"] == t_http_base + 2_000
@@ -906,9 +908,9 @@ def test_v225_hold_reviewer_invariants(
         fake_clock_s["t"] = (t_http_base + 10_000) / 1000.0
         wb_stamp_mode["delta_ms"] = 15_000
         items_fut, diag_fut = hold_reviewer._fetch_incremental_market_context_detailed(
-            "http://127.0.0.1:9", es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
+            snapshots_jsonl=snap_p1, es_fill_at_ms=t_es, expiry_ms=expiry_ms, now_ms=None
         )
-        assert items_fut == [] and diag_fut["reason"] == "future_or_invalid_workbench_updated_at_ms"
+        assert items_fut == [] and diag_fut["reason"] == "spot_flow:future_snapshot_ts_ms"
 
     t_border = t_es + evidence_qual.DEFAULT_FLOW_MAX_AGE_MS
     border_item = {

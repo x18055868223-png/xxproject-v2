@@ -39,7 +39,6 @@ from tests.test_v222_migration_integrity import (
     OFFICIAL_COG_SPEC,
     OFFICIAL_PLAN_PATH,
     _make_p0_case,
-    _readonly_workbench_server,
     _write_archive_case,
     _write_plan_for_slot,
 )
@@ -417,7 +416,7 @@ def test_p0_1_deal_runner_collects_and_seals_full_objective_evidence(
                 [
                     "--root", str(dos_a),
                     "--archive", str(arch_a),
-                    "--workbench-url", "none",
+                    "--no-live-capture",
                     "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                     "--plan", str(plan_file),
                 ]
@@ -476,51 +475,25 @@ def test_p0_1_deal_runner_collects_and_seals_full_objective_evidence(
         assert req_doc["messages_sha256"] == instruction.digest(req_doc["messages"])
         assert req_doc["body_sha256"] == req_doc["provider_body_sha256"] == instruction.digest(wire_body)
 
-        # Path B: Workbench-only cases (no cases/ or levels/ on disk, only structure/ + band_snapshots/ + flow/)
+        # Path B: Direct live objective capture (no cases/ or levels/ on disk, only structure/ + band_snapshots/ + flow/)
         arch_b = tmp_path / "arch_b"
         _seed_full_archive_metadata(arch_b, expiry_ms=expiry_ms, min_read=min_read, max_read=max_read)
-        view_b = {
-            "updated_at_ms": now_ms,
-            "discovery_status": {
-                "capture_state": "COMPLETE",
-                "side_status": {
-                    "put": {"delta_population": {"complete": True, "verified_eligible": 1, "total_qualified": 1}},
-                    "call": {"delta_population": {"complete": True, "verified_eligible": 1, "total_qualified": 1}},
-                },
-            },
-            "candidates": [
-                {
-                    "side": "put",
-                    "status": "candidate",
-                    "formal_evidence_eligible": True,
-                    "snapshot": {
-                        "snapshot_id": put_case["case_id"],
-                        "contract": {"expiry_ms": expiry_ms},
-                        "market": {"quote": {"credit_btc": 0.0055, "valuation_ts_ms": put_case["asof_ms"]}},
-                    },
-                },
-                {
-                    "side": "call",
-                    "status": "candidate",
-                    "formal_evidence_eligible": True,
-                    "snapshot": {
-                        "snapshot_id": call_case["case_id"],
-                        "contract": {"expiry_ms": expiry_ms},
-                        "market": {"quote": {"credit_btc": 0.0055, "valuation_ts_ms": call_case["asof_ms"]}},
-                    },
-                },
-            ],
-        }
         dos_b = tmp_path / "dos_b"
-        with _readonly_workbench_server(
-            view_b, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}
-        ) as wb_url:
+        with monkeypatch.context() as mc:
+            mc.setattr(
+                deal_runner.market_snap,
+                "capture_foreground_deal_cases",
+                lambda **_kw: {
+                    "cases_by_side": {"put": put_case, "call": call_case},
+                    "absent_sides": {},
+                    "diagnostics": {},
+                },
+            )
             assert (
                 deal_runner.main(
                     [
                         "--root", str(dos_b),
                         "--archive", str(arch_b),
-                        "--workbench-url", wb_url,
                         "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                         "--plan", str(plan_file),
                     ]
@@ -569,6 +542,7 @@ def test_p0_1_dual_side_and_proven_single_side_evidence_and_absent_reason(
         "discovery": {
             "capture_state": "COMPLETE",
             "selected_expiry_ms": expiry_ms,
+            "short_delta_target_abs": 0.24,
             "candidates": {
                 "put": {"status": "candidate", "expiry_ms": expiry_ms},
                 "call": {
@@ -599,18 +573,35 @@ def test_p0_1_dual_side_and_proven_single_side_evidence_and_absent_reason(
         ],
     }
 
+    proven_absent = deal_runner.market_snap.extract_proven_absent_sides_from_discovery(
+        view_single["discovery"],
+        candidate_items=view_single["candidates"],
+        target_expiry_ms=expiry_ms,
+        slot_ms=slot_ms,
+        now_ms=now_ms,
+        expected_short_delta_target_abs=0.24,
+    )
+    assert "call" in proven_absent
     dos = tmp_path / "dos"
     with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, posted):
         monkeypatch.setenv("LLM_API_KEY", "test-key")
         monkeypatch.setenv("LLM_BASE_URL", ep_url)
         monkeypatch.setenv("LLM_MODEL", "gpt-test")
-        with _readonly_workbench_server(view_single, {put_case["case_id"]: put_case}) as wb_url:
+        with monkeypatch.context() as mc:
+            mc.setattr(
+                deal_runner.market_snap,
+                "capture_foreground_deal_cases",
+                lambda **_kw: {
+                    "cases_by_side": {"put": put_case},
+                    "absent_sides": dict(proven_absent),
+                    "diagnostics": {},
+                },
+            )
             assert (
                 deal_runner.main(
                     [
                         "--root", str(dos),
                         "--archive", str(arch),
-                        "--workbench-url", wb_url,
                         "--cognitive-spec", str(OFFICIAL_COG_SPEC),
                         "--plan", str(plan_file),
                     ]
@@ -748,7 +739,7 @@ def test_p0_1_distinguish_legitimate_absence_vs_drop_render_error_and_conflict(
             expiry_ms=expiry_ms,
             now_ms=now_ms,
             archive_root=arch_fail,
-            workbench_url="none",
+            live_capture=False,
             plan_doc=plan_doc,
             diagnostics=diag_b2,
             public_client=_BoomPub(),
@@ -768,7 +759,7 @@ def test_p0_1_distinguish_legitimate_absence_vs_drop_render_error_and_conflict(
             expiry_ms=expiry_ms,
             now_ms=now_ms,
             archive_root=arch_fail,
-            workbench_url="none",
+            live_capture=False,
             plan_doc=plan_doc,
             diagnostics=diag_stale,
             public_client=stale_pub,
@@ -1273,16 +1264,20 @@ def test_mixed_archive_workbench_skew_recovers_with_full_workbench_pair(
         ],
     }
     diag: dict[str, Any] = {}
-    with _readonly_workbench_server(view, {wb_put["case_id"]: wb_put, wb_call["case_id"]: wb_call}) as wb_url:
-        out = deal_runner._collect_scheduled_market_cases(
-            slot_ms=slot_ms,
-            expiry_ms=expiry_ms,
-            now_ms=now_ms,
-            archive_root=arch,
-            workbench_url=wb_url,
-            plan_doc=plan_doc,
-            diagnostics=diag,
-        )
+    out = deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms,
+        expiry_ms=expiry_ms,
+        now_ms=now_ms,
+        archive_root=arch,
+        live_capture=True,
+        live_capture_fn=lambda **_kw: {
+            "cases_by_side": {"put": wb_put, "call": wb_call},
+            "absent_sides": {},
+            "diagnostics": {},
+        },
+        plan_doc=plan_doc,
+        diagnostics=diag,
+    )
     assert out is not None, diag
     assert [c["case_id"] for c in out["cases"]] == [wb_put["case_id"], wb_call["case_id"]]
 
@@ -1393,7 +1388,7 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
     dup_pts = list(base_pts) + [base_pts[-1]]
     out_dup = deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
-        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=dup_pts),
+        live_capture=False, plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=dup_pts),
     )
     assert out_dup is not None and len(out_dup["index_path"]["points"]) == len(base_pts)
 
@@ -1403,7 +1398,7 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
     diag_f4: dict[str, Any] = {}
     assert deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
-        workbench_url="off", plan_doc=plan_doc, public_client=fake_gap, diagnostics=diag_f4,
+        live_capture=False, plan_doc=plan_doc, public_client=fake_gap, diagnostics=diag_f4,
     ) is None
     assert "no_eligible_point_before_boundary" in str(diag_f4.get("index_path_error"))
 
@@ -1413,7 +1408,7 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
     diag_f6: dict[str, Any] = {}
     assert deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
-        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=bad_insts, index_points=base_pts), diagnostics=diag_f6,
+        live_capture=False, plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=bad_insts, index_points=base_pts), diagnostics=diag_f6,
     ) is None
     assert "unverified_legs" in str(diag_f6.get("instruments_error"))
 
@@ -1422,7 +1417,7 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
     diag_f6_dup: dict[str, Any] = {}
     assert deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
-        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=dup_insts, index_points=base_pts), diagnostics=diag_f6_dup,
+        live_capture=False, plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=dup_insts, index_points=base_pts), diagnostics=diag_f6_dup,
     ) is None
     assert "conflicting_instrument_rows" in str(diag_f6_dup.get("instruments_error"))
 
@@ -1461,7 +1456,7 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
         fh.write(json.dumps(f_corrupt) + "\n")
     out_f8 = deal_runner._collect_scheduled_market_cases(
         slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_f8,
-        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
+        live_capture=False, plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
     )
     assert out_f8 is not None and len(out_f8["cards"]) == 2
     card_strikes = {lv.get("k") for c in out_f8["cards"] for lv in (c.get("levels") or []) if isinstance(lv, dict)}
@@ -1564,13 +1559,18 @@ def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: py
         ],
     }
     del wb_put_only_view
-    # Stale skew archive forces Workbench fallback where retry finds both put and call cleanly -> absent_sides MUST be empty!
+    # Stale skew archive forces direct capture retry returning both put and call cleanly -> absent_sides MUST be empty!
     stale_arch_put = _make_rich_p0_case(side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P", short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, asof_offset_ms=-95_000)
     _write_archive_case(arch_f9, slot_ms, "put", stale_arch_put)
-    with _readonly_workbench_server(wb_both_view, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}) as wb_url:
-        out_f9 = deal_runner._collect_scheduled_market_cases(
-            slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_f9,
-            workbench_url=wb_url, plan_doc=plan_doc,
-            public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
-        )
+    out_f9 = deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_f9,
+        live_capture=True,
+        live_capture_fn=lambda **_kw: {
+            "cases_by_side": {"put": put_case, "call": call_case},
+            "absent_sides": {},
+            "diagnostics": {},
+        },
+        plan_doc=plan_doc,
+        public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
+    )
     assert out_f9 is not None and not out_f9.get("absent_sides") and len(out_f9["cases"]) == 2

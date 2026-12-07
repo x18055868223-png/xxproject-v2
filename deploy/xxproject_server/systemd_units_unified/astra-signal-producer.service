@@ -1,7 +1,7 @@
 [Unit]
 Description=xxproject Server-Native Signal Producer (Read-Only, Zero FMZ)
-Wants=network-online.target gexmonitorapi.service
-After=network-online.target gexmonitorapi.service
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=notify
@@ -24,6 +24,10 @@ ProtectSystem=strict
 ProtectHome=true
 MemoryHigh=256M
 MemoryMax=512M
+Nice=2
+CPUWeight=250
+IOWeight=250
+OOMScoreAdjust=100
 CPUQuota=50%
 ReadWritePaths=/var/lib/xxproject/signal_native /var/lib/xxproject/workbench
 

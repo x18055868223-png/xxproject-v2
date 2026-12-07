@@ -1,6 +1,6 @@
 [Unit]
 Description=xxproject V2.2 Isolated P5 Hold Reviewer (Position Lifecycle)
-After=network-online.target astra-execution-coordinator.service astra-workbench-v20.service
+After=network-online.target astra-execution-coordinator.service
 
 [Service]
 Type=oneshot
@@ -11,8 +11,12 @@ WorkingDirectory=/opt/xxproject/current/tools
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
+Environment=ASTRA_PLAYER_HOLD_TIMEOUT_SEC=600
+Environment=LLM_TIMEOUT_SEC=600
 EnvironmentFile=-/etc/signal-audit/llm.env
-EnvironmentFile=-/etc/signal-audit/workbench-v20.env
 ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_hold_reviewer_v1.py --exec-status /var/lib/xxproject/execution/public_status.json --dossier-root /var/lib/xxproject/workbench/shadow_dossiers --cooldown-ms 1800000
 TimeoutStartSec=900
-Nice=10
+Nice=1
+CPUWeight=300
+IOWeight=300
+OOMScoreAdjust=50

@@ -2229,7 +2229,7 @@ def _tick_main(args: argparse.Namespace, archive: Archive) -> None:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         try:
-            stale = time.time() - lock.stat().st_mtime >= 3 * 3600
+            stale = time.time() - lock.stat().st_mtime >= 1_200
         except FileNotFoundError:
             stale = True
         if not stale:

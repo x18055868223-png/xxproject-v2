@@ -1,15 +1,19 @@
-"""V2.2 Architecture Invariants Harness (Full 5-Invariant Verification).
+"""V2.2 / V2.3.1 Architecture & Runtime Isolation Invariants Harness.
 
-Enforces structural boundaries at dev/test time without adding runtime contracts:
-1. Execution, Deal Runner & Hold Reviewer import isolation + strict DAG.
+Enforces structural & runtime-isolation boundaries at dev/test time without adding runtime overhead:
+1. Execution, Deal Runner, Hold Reviewer & Cognitive imports isolation + strict DAG.
 2. Single authority for verdict sealing (`astra_decision_seal_v1`) & SSE transport (`astra_llm_transport_v1`).
 3. Formal paths have zero dependency on Workbench / LockedCandidateStore / sidecars; Workbench v3 UI untouched.
 4. Cooldown lane isolation (background 429s never block foreground) & unified `advance_hand()` continuation.
 5. Cognitive evolution boundary: zero `input_profile` branching across formal V2.2 infrastructure.
+6. Single deal authority, retired V2.1 units, shared hand exclusive lock.
+7. Runtime isolation: zero Workbench HTTP/env coupling in formal closures, background-only Workbench cooldown lanes,
+   systemd non-blocking unit ordering & resource-tier supremacy, and research-archive UTC blackout window.
 """
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import subprocess
 import sys
@@ -51,6 +55,11 @@ FORBIDDEN_ON_FORMAL_PATHS = frozenset({
     "materialize_signal_cards",
     "astra_signal_producer_v1",
     "gexmonitorapi",
+    "astra_kpf_light_v1",
+    "astra_map_data_server_v24",
+    "astra_map_v24",
+    "astra_map_sources_v24",
+    "astra_data_retention_v23",
 })
 
 
@@ -130,6 +139,22 @@ def test_invariant_1_formal_closures_isolated_and_acyclic() -> None:
         f"Deal/Hold closure imports forbidden modules: {sorted(deal_closure & FORBIDDEN_ON_FORMAL_PATHS)}"
     )
     _assert_dag(DEAL_AND_HOLD_CLOSURE, deal_graph, "DEAL_AND_HOLD_CLOSURE")
+
+    # Cognitive modules under tools/cognitive/*.py must never import forbidden UI/sidecar modules
+    cog_forbidden = FORBIDDEN_ON_FORMAL_PATHS - {"astra_player_input_v1"}
+    cog_dir = TOOLS_DIR / "cognitive"
+    for cog_file in sorted(cog_dir.glob("*.py")):
+        tree = ast.parse(cog_file.read_text(encoding="utf-8"), filename=str(cog_file))
+        cog_deps: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    cog_deps.add(alias.name.rsplit(".", 1)[-1])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                cog_deps.add(node.module.rsplit(".", 1)[-1])
+        assert not (cog_deps & cog_forbidden), (
+            f"{cog_file.name} imports forbidden modules: {sorted(cog_deps & cog_forbidden)}"
+        )
 
 
 def test_invariant_2_single_authority_seal_and_sse_transport() -> None:
@@ -317,3 +342,167 @@ def test_invariant_6_single_deal_authority_retired_v21_units_and_shared_hand_loc
         assert maint["archived"] == 0
     finally:
         proc.wait(timeout=5)
+
+
+def _parse_unit_sections(unit_path: Path) -> dict[str, dict[str, list[str]]]:
+    sections: dict[str, dict[str, list[str]]] = {}
+    cur = ""
+    for raw in unit_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = line[1:-1].strip()
+            sections.setdefault(cur, {})
+        elif "=" in line and cur:
+            k, v = line.split("=", 1)
+            sections[cur].setdefault(k.strip(), []).append(v.strip())
+    return sections
+
+
+def test_invariant_7_runtime_isolation_no_workbench_http_cooldown_lanes_and_systemd_priority() -> None:
+    """Formal closures have zero Workbench HTTP/env coupling; Workbench uses background lane; systemd enforces core priority."""
+    forbidden_substrings = (
+        "/api/workbench",
+        ":8895",
+        "workbench_url",
+        "workbench-url",
+        "ASTRA_WORKBENCH_URL",
+        "ASTRA_WORKBENCH_TOKEN",
+    )
+    for mod in sorted(EXEC_CLOSURE | DEAL_AND_HOLD_CLOSURE):
+        src = (TOOLS_DIR / f"{mod}.py").read_text(encoding="utf-8")
+        for pat in forbidden_substrings:
+            assert pat not in src, f"{mod}.py retains forbidden runtime Workbench HTTP/env reference {pat!r}"
+
+    # AST verification of Workbench cooldown & slot calls
+    wb_src = (TOOLS_DIR / "astra_workbench_v20.py").read_text(encoding="utf-8")
+    wb_tree = ast.parse(wb_src, filename=str(TOOLS_DIR / "astra_workbench_v20.py"))
+    cooldown_fns = {"record_cooldown", "remaining_ms", "read_cooldown"}
+    checked_cd_calls = 0
+    checked_slot_calls = 0
+    for node in ast.walk(wb_tree):
+        if isinstance(node, ast.keyword) and node.arg == "priority":
+            if isinstance(node.value, ast.Constant) and node.value.value == "foreground":
+                raise AssertionError(f"astra_workbench_v20.py line {node.lineno} must never pass priority='foreground'")
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else None)
+            )
+            if fn_name in cooldown_fns:
+                checked_cd_calls += 1
+                lane_kw = next((kw for kw in node.keywords if kw.arg == "lane"), None)
+                assert lane_kw is not None, f"workbench.{fn_name} line {node.lineno} missing explicit lane="
+                assert isinstance(lane_kw.value, ast.Constant) and lane_kw.value.value == "background", (
+                    f"workbench.{fn_name} line {node.lineno} must use lane='background'"
+                )
+            elif fn_name == "reserve_slot":
+                checked_slot_calls += 1
+                prio_kw = next((kw for kw in node.keywords if kw.arg == "priority"), None)
+                assert prio_kw is not None, f"workbench.reserve_slot line {node.lineno} missing explicit priority="
+                assert isinstance(prio_kw.value, ast.Constant) and prio_kw.value.value == "background", (
+                    f"workbench.reserve_slot line {node.lineno} must use priority='background'"
+                )
+    assert checked_cd_calls >= 3 and checked_slot_calls >= 1
+
+    # Systemd ordering, CLI isolation & resource-tier supremacy
+    units_dir = ROOT / "deploy" / "xxproject_server" / "systemd_units_unified"
+    obs_unit_names = {
+        "astra-workbench-v20.service",
+        "gexmonitorapi.service",
+        "astra-kpf-light.service",
+        "astra-map-data.service",
+        "astra-research-archive.service",
+        "signal-audit-materialize.service",
+        "astra-log-retention.service",
+    }
+    core_runners = (
+        "astra-deal-runner.service",
+        "astra-hold-reviewer.service",
+        "astra-signal-producer.service",
+        "astra-player-settle.service",
+        "astra-dossier-maintenance.service",
+    )
+    core_weights: dict[str, int] = {}
+    for uname in core_runners:
+        secs = _parse_unit_sections(units_dir / uname)
+        unit_sec = secs.get("Unit", {})
+        svc_sec = secs.get("Service", {})
+        deps_joined = " ".join(unit_sec.get("After", []) + unit_sec.get("Wants", []) + unit_sec.get("Requires", []))
+        for obs in obs_unit_names:
+            assert obs not in deps_joined, f"{uname} must not depend on observation unit {obs}"
+        if uname == "astra-deal-runner.service":
+            assert "astra-signal-producer.service" not in deps_joined
+        exec_start = " ".join(svc_sec.get("ExecStart", []))
+        assert "--workbench-url" not in exec_start
+        if uname in {"astra-deal-runner.service", "astra-hold-reviewer.service"}:
+            env_files = " ".join(svc_sec.get("EnvironmentFile", []))
+            assert "workbench-v20.env" not in env_files, f"{uname} must not source workbench-v20.env"
+        nice_v = int(svc_sec["Nice"][0])
+        cpu_w = int(svc_sec["CPUWeight"][0])
+        io_w = int(svc_sec["IOWeight"][0])
+        oom_adj = int(svc_sec["OOMScoreAdjust"][0])
+        assert nice_v >= 0, f"{uname} Nice must be non-negative (no root privilege requirement)"
+        core_weights[uname] = cpu_w
+        assert io_w >= 100 and oom_adj <= 150
+
+    assert core_weights["astra-deal-runner.service"] >= 300
+    assert core_weights["astra-hold-reviewer.service"] >= 300
+    assert core_weights["astra-signal-producer.service"] >= 200
+    assert core_weights["astra-player-settle.service"] >= 150
+    assert core_weights["astra-dossier-maintenance.service"] >= 100
+
+    for oname in sorted(obs_unit_names):
+        secs = _parse_unit_sections(units_dir / oname)
+        svc_sec = secs.get("Service", {})
+        nice_v = int(svc_sec["Nice"][0])
+        cpu_w = int(svc_sec["CPUWeight"][0])
+        io_w = int(svc_sec["IOWeight"][0])
+        oom_adj = int(svc_sec["OOMScoreAdjust"][0])
+        assert nice_v >= 10, f"observation unit {oname} Nice={nice_v} < 10"
+        assert cpu_w <= 40, f"observation unit {oname} CPUWeight={cpu_w} > 40"
+        assert io_w <= 30, f"observation unit {oname} IOWeight={io_w} > 30"
+        assert oom_adj >= 300, f"observation unit {oname} OOMScoreAdjust={oom_adj} < 300"
+
+    # Execution coordinator priority supremacy & zero observation/producer dependencies
+    coord_secs = _parse_unit_sections(ROOT / "deploy" / "xxproject_server" / "systemd_units_execution" / "astra-execution-coordinator.service")
+    coord_unit = coord_secs.get("Unit", {})
+    coord_svc = coord_secs.get("Service", {})
+    coord_deps = " ".join(coord_unit.get("After", []) + coord_unit.get("Wants", []) + coord_unit.get("Requires", []))
+    for forbidden_dep in (*obs_unit_names, "astra-signal-producer.service"):
+        assert forbidden_dep not in coord_deps, f"astra-execution-coordinator.service must not depend on {forbidden_dep}"
+    assert int(coord_svc["Nice"][0]) == 0
+    assert int(coord_svc["CPUWeight"][0]) >= 500
+    assert int(coord_svc["IOWeight"][0]) >= 500
+    assert int(coord_svc["OOMScoreAdjust"][0]) == 0
+
+    # Tiered health/deploy split parity
+    spec = importlib.util.spec_from_file_location("v231_dep", str(ROOT / "deploy" / "xxproject_server" / "deploy_release.py"))
+    assert spec is not None and spec.loader is not None
+    deployer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deployer)
+    assert "astra-signal-producer.service" in deployer.CORE_DAEMON_SERVICES
+    assert "astra-workbench-v20.service" in deployer.OBSERVATION_DAEMON_SERVICES
+    assert {"astra-deal-runner.timer", "astra-hold-reviewer.timer", "astra-player-settle.timer", "astra-dossier-maintenance.timer"} == set(deployer.CORE_TIMERS)
+
+    # astra-map-data.service exports shared ASTRA_DERIBIT_COOLDOWN_FILE so foreground_active() guard is live in production
+    map_svc_txt = (units_dir / "astra-map-data.service").read_text(encoding="utf-8")
+    assert "ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json" in map_svc_txt
+
+    # astra_player_dossier_v1 must never fail import if astra_research_archive_v1 is absent or broken
+    dossier_src = (TOOLS_DIR / "astra_player_dossier_v1.py").read_text(encoding="utf-8")
+    assert "astra_deribit_public_v1" in dossier_src
+    assert "_fetch_index_path_points" in dossier_src
+
+    # Research archive UTC timers must avoid 16:00-16:30 UTC formal deal window (systemd trailing UTC syntax)
+    for rel in (
+        "deploy/research_archive/astra-research-archive.timer",
+        "deploy/xxproject_server/systemd_units_unified/astra-research-archive.timer",
+    ):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        assert "OnCalendar=*-*-* 00..15,17..23:03/10:00 UTC" in txt
+        assert "OnCalendar=*-*-* 16:33,43,53:00 UTC" in txt
+        assert "OnCalendar=UTC " not in txt
+        assert "OnCalendar=*:03/10" not in txt

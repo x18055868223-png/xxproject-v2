@@ -18,3 +18,6 @@ Environment=ASTRA_AI_SHADOW_EXPERIMENT=1
 ExecStart=/usr/bin/python3 /opt/xxproject/current/tools/astra_research_archive_v1.py tick --workbench http://127.0.0.1:8895
 TimeoutStartSec=2700
 Nice=10
+CPUWeight=20
+IOWeight=20
+OOMScoreAdjust=300
