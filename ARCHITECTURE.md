@@ -1,5 +1,14 @@
 # ARCHITECTURE — Production Pipeline, Authorities & Module Boundaries
 
+## V2.2.8 Candidate Parameter Calibration & P0/P1 Execution Closure (Pre-Cutover)
+
+Preserving every unchanged financial rule, latency fix, and module boundary from V2.2.5/V2.2.7 (while `xx-eu` live production remains on **`V2.2.7`** until external review & local browser sign-off), `v228-candidate` closes six verified execution gaps without adding SQLite DDL migrations:
+- **EP Zero-Recovery Calibration & Per-Episode Freeze**: Raises `ExecConfig.max_zero_rec_ep_unit_btc` from `0.0060` to `0.0100 BTC/BTC` (`EpisodeState.max_zero_rec_ep_outlay_btc` default `0.0010` at `0.1 BTC`), and makes `astra_exec_policy_v1` enforce each episode's frozen `episode.max_zero_rec_ep_outlay_btc / target_qty_btc` so historical episodes keep historical bounds untouched.
+- **Residual `budget_cap_btc` Gate Elimination**: Removes the residual `subaccount_funds_below_budget_cap` and `new_cap > cur_auth.budget_cap_btc` arming/startup gates in Coordinator while keeping CLI/env acceptance backward-compatible as a no-op until host env cleanup.
+- **Venue-Proof Admin `UNKNOWN` Resolution**: Hardens `resolve_stale_unknown_command_admin_only()` with mandatory structured venue proof (`POSITIVE_TERMINAL_ORDER` / `NEGATIVE_ABSENCE_PAST_HOT_CACHE`), fixes `and -> or` age/valid_until guard, switches meta audit to immutable `INSERT`, and routes `--admin-resolve-unknown-cmd` exclusively through `verify_and_resolve_stale_unknown_command()`.
+- **M1 Bar Continuity & Gap Alerting**: Deduplicates exact identical duplicate timestamps in `check_condition_record()`, caches conflict-free exact-minute Deribit bars in SQLite `meta` (`m1_bar_cache:<ep_id>`) across transient dropouts/restarts without fabricating missing prices or mutating `new_entry`/`entry_not_returned` semantics, and emits persistent `M1_DATA_GAP_UNCHECKABLE:*` banners (`health="UNCHECKABLE_PERSISTENT"`) without blocking TP/RX/exit. *(Residual risk: truly unrecoverable loss of historical minutes from Deribit never observed previously still requires a future secondary index feed / websocket recorder candidate.)*
+- **Three P1 Fixes & Zero-Fill Observability**: Guards `sweep_ask_price`/`sweep_bid_price` L1 fallback on `amount > 0` while preserving shallow L2 IOC partial fills; aligns `hold_reviewer` CLI `--cooldown-ms` default to `1_800_000`; distinguishes `180s` decision TTL vs `60s` `ENTRY_WINDOW_EXPIRED` vs `20s` `ES_RESCUE_WINDOW_EXPIRED` in `execution.js`; projects `explain_ep_max_price()` `entry_diag` + retroactive Dec 7 `exec_evidence-*.jsonl` reconstruction across Coordinator, Workbench, and `execution.js`.
+
 ## V2.2.5 Necessity Consolidation & Main-Chain Closure
 
 Building cleanly on V2.2.4 without changing financial rules (`RULEBOOK.md`) or read-only sidecars (`signal-producer`, `gexmonitorapi`, `deploy/astra_workbench_v3/`), V2.2.5 eliminates multi-round duplication while preserving every distinct trust-boundary protection:

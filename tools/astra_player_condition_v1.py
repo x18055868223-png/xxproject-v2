@@ -177,7 +177,7 @@ def check_condition_record(record, index_path, check_at_ms):
         return result('uncheckable', '路径指数或到期身份与冻结责任不同。')
     start = record['entry_at_ms']
     first_sample = (start // MINUTE + 1) * MINUTE
-    points = []
+    raw_points = []
     for row in index_path.get('points', []):
         if not isinstance(row, (list, tuple)) or len(row) != 2:
             return result('uncheckable', '采样格式不完整。')
@@ -185,12 +185,32 @@ def check_condition_record(record, index_path, check_at_ms):
         if type(t) is not int:
             return result('uncheckable', '采样时间不可靠。')
         if start < t <= check_at_ms:
-            if number(p) is None or p <= 0:
+            px = number(p)
+            if px is None or px <= 0:
                 return result('uncheckable', '入场后指数采样缺失。')
-            points.append((t, p))
-    points.sort()
-    if [t for t, _ in points] != list(range(first_sample, check_at_ms + 1, MINUTE)):
-        return result('uncheckable', '入场后至检查点缺分钟、时间错位或重复采样；不能补造进入/返回。')
+            raw_points.append((t, px))
+    by_ts = {}
+    for t, px in raw_points:
+        prev = by_ts.get(t)
+        if prev is not None and prev != px:
+            return result('uncheckable', '入场后至检查点存在同分钟冲突采样；不能补造或覆盖。',
+                          gap_kind='conflicting_duplicate_timestamp', conflict_ts_ms=t)
+        by_ts[t] = px
+    points = sorted(by_ts.items())
+    expected_ts = list(range(first_sample, check_at_ms + 1, MINUTE))
+    actual_ts = [t for t, _ in points]
+    if actual_ts != expected_ts:
+        exp_set = set(expected_ts)
+        act_set = set(actual_ts)
+        missing_ts = [ts for ts in expected_ts if ts not in act_set]
+        off_grid_ts = [ts for ts in actual_ts if ts not in exp_set]
+        gap_kind = ('missing_and_off_grid' if (missing_ts and off_grid_ts)
+                    else ('missing_minutes' if missing_ts else 'off_grid_timestamp'))
+        return result('uncheckable', '入场后至检查点缺分钟、时间错位或重复采样；不能补造进入/返回。',
+                      gap_kind=gap_kind,
+                      missing_minutes_count=len(missing_ts),
+                      missing_minutes_sample=missing_ts[:10],
+                      off_grid_count=len(off_grid_ts))
     episodes = responsibility_trace([(start, record['entry_index_usd']), *points], c['side'], c['short_strike_usd'])['episodes']
     new = [e for e in episodes if e['entered_ms'] is not None and e['entered_ms'] > start]
     triggered = bool(new and (record['invalidation'] == 'new_entry' or new[-1]['returned_ms'] is None))

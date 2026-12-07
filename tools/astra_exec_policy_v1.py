@@ -39,6 +39,8 @@ if __package__:
         compute_margin_and_cash_requirements,
         compute_tp_plan,
         conservative_split_buy_outlay_btc,
+        dec_str,
+        explain_ep_max_price,
         facts_clock_skew_ms,
         matches_episode_future,
         option_trade_fee_btc,
@@ -83,6 +85,8 @@ else:
         compute_margin_and_cash_requirements,
         compute_tp_plan,
         conservative_split_buy_outlay_btc,
+        dec_str,
+        explain_ep_max_price,
         facts_clock_skew_ms,
         matches_episode_future,
         option_trade_fee_btc,
@@ -906,6 +910,7 @@ def evaluate_step(
     """Single deterministic control-step transition (live-exec-behavior@1.3.0)."""
     alerts: list[str] = list(episode.alerts)
     notes: list[str] = []
+    entry_wait_diag: dict[str, Any] | None = None
 
     def _dedup_alerts(xs: list[str]) -> tuple[str, ...]:
         seen: set[str] = set()
@@ -1620,8 +1625,18 @@ def evaluate_step(
                 if venue_now_ms < (episode.expiry_ms - config.es_submit_cutoff_ms):
                     if not sb_fresh or sb is None:
                         notes.append("ES_WAIT_BOOK_FRESHNESS")
+                        entry_wait_diag = {
+                            "reason": "ES_WAIT_BOOK_FRESHNESS",
+                            "binding_constraint": "book_freshness",
+                            "observed_at_ms": now_ms,
+                        }
                     elif sb.bid_price is None or sb.bid_price <= ZERO:
                         notes.append("ES_WAIT_SHORT_BID")
+                        entry_wait_diag = {
+                            "reason": "ES_WAIT_SHORT_BID",
+                            "binding_constraint": "two_sided_book",
+                            "observed_at_ms": now_ms,
+                        }
                     else:
                         slice_qty = min(uncovered_prot, need_short, config.max_entry_slice_btc)
                         margin_ok, margin_reason = _entry_capital_and_margin_ok(
@@ -1638,6 +1653,13 @@ def evaluate_step(
                         if not margin_ok:
                             alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
                             notes.append(f"ES_WAIT_{margin_reason}")
+                            entry_wait_diag = {
+                                "reason": f"ES_WAIT_{margin_reason}",
+                                "binding_constraint": str(margin_reason or "margin_gate").lower(),
+                                "market_metric": "available_funds_btc",
+                                "market_value_btc": dec_str(facts.available_funds_btc),
+                                "observed_at_ms": now_ms,
+                            }
                         else:
                             p_es_floor = compute_es_floor_price(
                                 slice_qty=slice_qty,
@@ -1675,8 +1697,18 @@ def evaluate_step(
                                 )
                             else:
                                 notes.append("ES_WAIT_BID_ABOVE_FLOOR")
+                                entry_wait_diag = {
+                                    "reason": "ES_WAIT_BID_ABOVE_FLOOR",
+                                    "binding_constraint": "min_net_credit_floor",
+                                    "market_metric": "short_bid_btc",
+                                    "market_value_btc": dec_str(bid_tick),
+                                    "allowed_metric": "es_min_sell_price_btc",
+                                    "allowed_value_btc": dec_str(limit_es),
+                                    "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                    "observed_at_ms": now_ms,
+                                }
             elif need_prot >= min_l and venue_now_ms < (episode.expiry_ms - config.min_entry_dte_ms):
-                # Priority 2: EP buy protection leg first (dual budget: C_min=0.0008 + U_ep_max=0.0060)
+                # Priority 2: EP buy protection leg first (dual budget: C_min=0.0008 + U_ep_max=0.0100)
                 skew_ok = (
                     sb is not None
                     and lb is not None
@@ -1684,12 +1716,22 @@ def evaluate_step(
                 )
                 if not (sb_fresh and lb_fresh and skew_ok) or sb is None or lb is None:
                     notes.append("EP_WAIT_BOOK_FRESHNESS")
+                    entry_wait_diag = {
+                        "reason": "EP_WAIT_BOOK_FRESHNESS",
+                        "binding_constraint": "book_freshness",
+                        "observed_at_ms": now_ms,
+                    }
                 else:
                     slice_qty = min(need_prot, config.max_entry_slice_btc)
                     p_ask_sweep = sweep_ask_price(lb, slice_qty)
                     p_s_bid_sweep = sweep_bid_price(sb, slice_qty)
                     if p_ask_sweep is None or p_ask_sweep <= ZERO or p_s_bid_sweep is None or p_s_bid_sweep <= ZERO:
                         notes.append("EP_WAIT_TWO_SIDED_BOOK")
+                        entry_wait_diag = {
+                            "reason": "EP_WAIT_TWO_SIDED_BOOK",
+                            "binding_constraint": "two_sided_book",
+                            "observed_at_ms": now_ms,
+                        }
                     else:
                         rem_prot_qty = max(ZERO, target_qty - ep_filled)
                         unpaid_prot_est = conservative_split_buy_outlay_btc(p_ask_sweep, rem_prot_qty, long_spec)
@@ -1707,8 +1749,20 @@ def evaluate_step(
                         if not margin_ok:
                             alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
                             notes.append(f"EP_WAIT_{margin_reason}")
+                            entry_wait_diag = {
+                                "reason": f"EP_WAIT_{margin_reason}",
+                                "binding_constraint": str(margin_reason or "margin_gate").lower(),
+                                "market_metric": "available_funds_btc",
+                                "market_value_btc": dec_str(facts.available_funds_btc),
+                                "observed_at_ms": now_ms,
+                            }
                         else:
-                            p_ep_cap = compute_ep_max_price(
+                            ep_zero_rec_unit = (
+                                ceil_1e8(episode.max_zero_rec_ep_outlay_btc / target_qty)
+                                if (target_qty > ZERO and episode.max_zero_rec_ep_outlay_btc > ZERO)
+                                else config.max_zero_rec_ep_unit_btc
+                            )
+                            exp = explain_ep_max_price(
                                 slice_qty=slice_qty,
                                 short_bid_sweep=p_s_bid_sweep,
                                 ep_qty=ep_filled,
@@ -1718,11 +1772,12 @@ def evaluate_step(
                                 es_gross=fills["es_gross"],
                                 es_fee=fills["es_fee"],
                                 min_net_credit_per_btc=episode.min_net_credit_per_btc,
-                                max_zero_rec_ep_unit_btc=config.max_zero_rec_ep_unit_btc,
+                                max_zero_rec_ep_unit_btc=ep_zero_rec_unit,
                                 effective_budget_btc=b_eff,
                                 long_spec=long_spec,
                                 short_spec=short_spec,
                             )
+                            p_ep_cap = exp["max_buy_price_btc"]
                             ask_tick = round_tick_down(lb.ask_price or p_ask_sweep, long_spec)
                             if p_ep_cap >= long_spec.tick_size and ask_tick <= p_ep_cap:
                                 raw_lim = min(p_ask_sweep, p_ep_cap)
@@ -1762,8 +1817,35 @@ def evaluate_step(
                                     )
                                 else:
                                     notes.append("EP_WAIT_EXCHANGE_MIN_BAND")
+                                    entry_wait_diag = {
+                                        "reason": "EP_WAIT_EXCHANGE_MIN_BAND",
+                                        "binding_constraint": "exchange_min_price_band",
+                                        "market_metric": "limit_ep_btc",
+                                        "market_value_btc": dec_str(limit_ep),
+                                        "allowed_metric": "exchange_min_price_btc",
+                                        "allowed_value_btc": dec_str(min_ep),
+                                        "observed_at_ms": now_ms,
+                                    }
                             else:
                                 notes.append("EP_WAIT_PRICE_WITHIN_CAP")
+                                entry_wait_diag = {
+                                    "reason": "EP_WAIT_PRICE_WITHIN_CAP",
+                                    "binding_constraint": exp["binding_constraint"],
+                                    "market_metric": "long_ask_btc",
+                                    "market_value_btc": dec_str(ask_tick),
+                                    "allowed_metric": "ep_max_buy_price_btc",
+                                    "allowed_value_btc": dec_str(p_ep_cap),
+                                    "short_bid_btc": dec_str(p_s_bid_sweep),
+                                    "slice_qty_btc": dec_str(slice_qty),
+                                    "est_outlay_incl_fee_btc": dec_str(
+                                        conservative_split_buy_outlay_btc(ask_tick, slice_qty, long_spec)
+                                    ),
+                                    "b_zero_rec_btc": dec_str(exp["b_zero_rec_btc"]),
+                                    "b_credit_btc": dec_str(exp["b_credit_btc"]),
+                                    "max_zero_rec_ep_unit_btc": dec_str(ep_zero_rec_unit),
+                                    "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                    "observed_at_ms": now_ms,
+                                }
 
     # 7. Independent Milestones & 6 Lifecycle Phases (Spec 2.1; short_liability_cleared shared above)
     inventory_cleared = (
@@ -1855,4 +1937,5 @@ def evaluate_step(
         command_resolutions=resolutions,
         alerts=patch.alerts,
         notes=tuple(notes),
+        entry_wait_diag=entry_wait_diag,
     )

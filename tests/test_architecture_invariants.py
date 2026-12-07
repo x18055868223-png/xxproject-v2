@@ -178,14 +178,16 @@ def test_invariant_3_workbench_isolation_and_frontend_untouched() -> None:
         assert "LockedCandidateStore" not in names, f"{mod} uses LockedCandidateStore"
         assert "astra_workbench_v20" not in names, f"{mod} uses astra_workbench_v20"
 
-    # Workbench v3 static frontend must remain untouched relative to baseline commit
+    # Workbench v3 static frontend remains untouched except explicitly authorized execution.js window/diagnostic updates (V2.2.8)
     diff_res = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--", "deploy/astra_workbench_v3"],
         capture_output=True,
         text=True,
     )
     assert diff_res.returncode == 0
-    assert diff_res.stdout.strip() == "", f"Frontend modified unexpectedly: {diff_res.stdout}"
+    changed_ui = {line.strip() for line in diff_res.stdout.splitlines() if line.strip()}
+    unexpected_ui = changed_ui - {"deploy/astra_workbench_v3/execution.js"}
+    assert not unexpected_ui, f"Unexpected frontend files modified: {sorted(unexpected_ui)}"
 
 
 def test_invariant_4_cooldown_lane_isolation_and_unified_continuation(tmp_path: Path) -> None:

@@ -4539,6 +4539,10 @@ class AstraWorkbench:
             "actual_exit_reason": raw_ep.get("actual_exit_reason"),
             "exit_latch_reason": raw_ep.get("exit_latch_reason"),
             "entry_closure_reason": raw_ep.get("entry_closure_reason"),
+            "entry_attempts": raw_ep.get("entry_attempts"),
+            "orders_submitted": raw_ep.get("orders_submitted"),
+            "has_real_order": raw_ep.get("has_real_order"),
+            "entry_diag": deepcopy(dict(raw_ep["entry_diag"])) if isinstance(raw_ep.get("entry_diag"), Mapping) else None,
             "entry_started_at_ms": entry_started_at_ms,
             "updated_at_ms": cls._exec_int(raw_ep.get("updated_at_ms")),
             "entry_spot_usd": entry_spot,
@@ -4606,6 +4610,38 @@ class AstraWorkbench:
                     target[key] = summary
 
         for eid, raw_ep in raw_by_exec_id.items():
+            if not isinstance(raw_ep.get("entry_diag"), Mapping):
+                ep_f = self._exec_float(raw_ep.get("ep_filled_btc"))
+                es_f = self._exec_float(raw_ep.get("es_filled_btc"))
+                zero_fill = raw_ep.get("terminal_outcome") == "ABORTED_ZERO_FILL" or (
+                    (ep_f == 0.0 and es_f == 0.0) and raw_ep.get("cashflow_settled") is True
+                )
+                status_p = self.config.exec_status_path
+                if zero_fill and status_p is not None and raw_ep.get("episode_id"):
+                    try:
+                        diag_rec = exec_contracts.load_entry_diag_from_evidence(
+                            evidence_dir=status_p.parent / "evidence",
+                            episode_id=str(raw_ep["episode_id"]),
+                            created_at_ms=self._exec_int(raw_ep.get("created_at_ms")) or 0,
+                            closed_at_ms=self._exec_int(raw_ep.get("entry_closed_at_ms")) or self._exec_int(raw_ep.get("updated_at_ms")),
+                            side=str(raw_ep.get("side") or "put"),
+                            short_instrument=str(raw_ep.get("short_instrument") or ""),
+                            long_instrument=str(raw_ep.get("long_instrument") or ""),
+                            short_strike_usd=exec_contracts.D(str(raw_ep.get("short_strike_usd") or "0")),
+                            long_strike_usd=exec_contracts.D(str(raw_ep.get("long_strike_usd") or "0")),
+                            expiry_ms=self._exec_int(raw_ep.get("expiry_ms")) or 0,
+                            target_qty_btc=exec_contracts.D(str(raw_ep.get("target_qty_btc") or "0.1")),
+                            min_net_credit_per_btc=exec_contracts.D("0.0008"),
+                            max_zero_rec_ep_outlay_btc=exec_contracts.D(str(raw_ep.get("max_zero_rec_ep_outlay_btc") or "0.0006")),
+                            entry_closure_reason=raw_ep.get("entry_closure_reason"),
+                            terminal_outcome=raw_ep.get("terminal_outcome"),
+                            entry_attempts=self._exec_int(raw_ep.get("entry_attempts")) or 0,
+                            orders_submitted=self._exec_int(raw_ep.get("orders_submitted")) or len(raw_ep.get("commands") or ()),
+                        )
+                        if diag_rec:
+                            raw_ep["entry_diag"] = diag_rec
+                    except Exception:
+                        pass
             summary = self._summarize_live_execution(raw_ep, default_mode=default_mode)
             by_exec_id[eid] = summary
             mode = str(summary.get("mode") or "").upper()
@@ -8771,7 +8807,7 @@ class AstraWorkbench:
             "max_qty_btc": "0.1",
             "max_active_episodes": 1,
             "min_net_credit_per_btc": "0.0008",
-            "max_zero_rec_ep_unit_btc": "0.0060",
+            "max_zero_rec_ep_unit_btc": "0.0100",
             "updated_at_ms": 0,
             "last_reject_reason": None,
         }
@@ -9015,7 +9051,21 @@ class AstraWorkbench:
                 else:
                     stage_label = "零成交中止"
                     closure = live_ep.get("entry_closure_reason") or live_ep.get("actual_exit_reason") or live_ep.get("terminal_outcome")
-                    reason_text = f"主网零成交中止（{closure or 'ABORTED_ZERO_FILL'}），未形成真实持仓。"
+                    ed = live_ep.get("entry_diag") if isinstance(live_ep.get("entry_diag"), Mapping) else None
+                    if ed and ed.get("market_value_btc") and ed.get("allowed_value_btc"):
+                        dom_r = str(ed.get("dominant_reason") or "")
+                        cmp_op = "<" if dom_r in {"ES_WAIT_BID_ABOVE_FLOOR", "EP_WAIT_EXCHANGE_MIN_BAND"} else ">"
+                        px_lbl = "短腿买一" if dom_r == "ES_WAIT_BID_ABOVE_FLOOR" else ("限价" if dom_r == "EP_WAIT_EXCHANGE_MIN_BAND" else "现场卖一")
+                        con_cn = "零回收成本上限" if ed.get("binding_constraint") == "zero_rec_ep_cap" else str(ed.get("binding_constraint") or "规则上限")
+                        ord_cnt = int(ed.get("orders_submitted") or 0)
+                        ord_txt = "未提交真实订单" if ord_cnt == 0 else f"已提交 {ord_cnt} 笔订单"
+                        reason_text = (
+                            f"主网零成交中止（{closure or 'ABORTED_ZERO_FILL'}）："
+                            f"{px_lbl} {ed['market_value_btc']} {cmp_op} 允许上限 {ed['allowed_value_btc']} BTC"
+                            f"（{con_cn}，{ord_txt}）。"
+                        )
+                    else:
+                        reason_text = f"主网零成交中止（{closure or 'ABORTED_ZERO_FILL'}），未形成真实持仓。"
             elif hand_rej and hand_rej.get("kind") == "TERMINAL":
                 stage_label = "执行准入未放行"
                 rej_reason = str(hand_rej.get("reason") or "TERMINAL_REJECT")
@@ -9064,6 +9114,8 @@ class AstraWorkbench:
                 "stage_label": stage_label,
                 "reason_text": reason_text,
             }
+            if live_ep and isinstance(live_ep.get("entry_diag"), Mapping):
+                item_out["entry_diag"] = dict(live_ep["entry_diag"])
             if hand_rej is not None:
                 item_out["admission_reject"] = dict(hand_rej)
             out.append(item_out)
@@ -9075,7 +9127,17 @@ class AstraWorkbench:
         now_ms = int(self.clock_ms())
         out = self._read_public_exec_status(now_ms=now_ms)
         try:
-            _, by_hand_id, _, _, _, all_live_by_hand = self._live_execution_index(out)
+            _, by_hand_id, _, by_exec_id, _, all_live_by_hand = self._live_execution_index(out)
+            if isinstance(out.get("history_episodes"), list):
+                for hist_ep in out["history_episodes"]:
+                    if isinstance(hist_ep, dict) and hist_ep.get("episode_id") in by_exec_id:
+                        enriched = by_exec_id[str(hist_ep["episode_id"])]
+                        if not isinstance(hist_ep.get("entry_diag"), Mapping) and isinstance(enriched.get("entry_diag"), Mapping):
+                            hist_ep["entry_diag"] = deepcopy(dict(enriched["entry_diag"]))
+                        if hist_ep.get("orders_submitted") is None and enriched.get("orders_submitted") is not None:
+                            hist_ep["orders_submitted"] = enriched["orders_submitted"]
+                        if hist_ep.get("has_real_order") is None and enriched.get("has_real_order") is not None:
+                            hist_ep["has_real_order"] = enriched["has_real_order"]
             out["locked_unfilled_hands"] = self._locked_unfilled_hands(out, all_live_by_hand, by_hand_id, now_ms)
         except Exception:
             out["locked_unfilled_hands"] = []

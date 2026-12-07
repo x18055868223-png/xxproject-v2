@@ -49,7 +49,8 @@ const ADMISSION_REJECT_CN = {
   DECISION_TIMESTAMP_OUT_OF_WINDOW: "决策时钟已过 180 秒接单窗",
   LINK_TIMESTAMP_OUT_OF_WINDOW: "锁定回执时钟已过接单窗",
   DECISION_EXPIRED: "决策已过有效窗",
-  ENTRY_WINDOW_EXPIRED: "已过 180 秒接单窗",
+  ENTRY_WINDOW_EXPIRED: "已过 60 秒建仓窗",
+  ES_RESCUE_WINDOW_EXPIRED: "已过 20 秒短腿补齐窗",
   DELAYED_LOCK_EXPIRED: "延迟锁定超时未成",
   CONTRACT_EXPIRED: "合约已到期",
   CONTRACT_MISMATCH: "合约标识不匹配",
@@ -132,8 +133,8 @@ const HALT_CN = {
   CONDITION_TRIGGERED: "条件触发",
   P5_CONDITION_TRIGGERED: "条件触发",
   P5_PRE_ENTRY_INVALIDATED: "条件触发",
-  ENTRY_WINDOW_EXPIRED: "建仓窗口结束",
-  ES_RESCUE_WINDOW_EXPIRED: "短腿补齐窗口结束",
+  ENTRY_WINDOW_EXPIRED: "已过 60 秒建仓窗",
+  ES_RESCUE_WINDOW_EXPIRED: "已过 20 秒短腿补齐窗",
   ES_PRE_EXPIRY_CUTOFF: "临近到期停止卖短腿",
   EP_PRE_EXPIRY_CUTOFF: "临近到期停止建仓",
   EP_ABORTED_OR_REJECTED: "保护腿建仓中止",
@@ -160,6 +161,8 @@ const ALERTS = [
   [/^ORDER_TRADES_EXCEED_ORDER_FILLED:/, "bad", "成交汇总异常", "明细成交量超过订单成交量，新操作已保护性阻断。"],
   [/^(HOLD_REVIEW_LLM_UNAVAILABLE|M1_TRIGGERED_LLM_UNAVAILABLE|HOLD_REVIEW_FAILED)/, "bad", "持仓复审不可用",
     "AI 牌手暂时无法复核这一局，不会机械平仓；REVOKE 判断缺位期间需留意。"],
+  [/^M1_DATA_GAP_UNCHECKABLE/, "bad", "M1 保护指数缺口（无法核验）",
+    "入场后分钟指数持续缺失或接口不可用，M1 机械保护暂无法确认是否触发；不视为正常未触发，止盈与既有退出不受阻断。"],
   [/^EXTERNAL_UNATTRIBUTED_POSITION/, "bad", "账户出现未归因仓位", "新开仓已阻断，需核对子账户。"],
   [/^UNEXPECTED_(LONG_IN_SHORT|SHORT_IN_LONG)_LEG/, "bad", "腿上出现反向持仓", "持仓方向与这一局不符，需核对子账户。"],
   [/^P5_UNVERIFIED_REVOKE_IGNORED:/, "warn", "忽略未核验撤销", "P5 撤销未通过影子退出核验，暂不机械平仓。"],
@@ -411,6 +414,8 @@ function actionOf(ep, stage, cmds) {
     if (ep.entry_halted) return { text: `已停止新增（${HALT_CN[ep.entry_halt_reason] || "原因见卷宗"}），在途单收口`, tone: "warn" };
     if (open("ES")) return { text: "保护已到位，限价 IOC 卖短腿", tone: "" };
     if (open("EP")) return { text: "限价 IOC 买保护腿", tone: "" };
+    const diagTxt = formatEntryDiagCn(ep.entry_diag, ep);
+    if (diagTxt) return { text: diagTxt, tone: "warn" };
     return { text: `保护腿已成 ${fmtDec(entry.ep_filled_btc)} · 短腿已成 ${fmtDec(entry.es_filled_btc)}，建仓窗口内`, tone: "" };
   }
   if (stage.key === "expired") return { text: "已过到期时间，止盈单由交易所终止，等待交割落账", tone: "" };
@@ -583,6 +588,50 @@ function renderBanners(m) {
       h("b", { text: b.title }), h("p", { text: b.text }))));
 }
 
+const ENTRY_WAIT_CN = {
+  EP_WAIT_PRICE_WITHIN_CAP: "保护腿价格超出上限",
+  EP_WAIT_EXCHANGE_MIN_BAND: "保护腿限价低于交易所下限",
+  EP_WAIT_TWO_SIDED_BOOK: "盘口缺有效双边深度",
+  EP_WAIT_BOOK_FRESHNESS: "盘口行情未就绪",
+  ES_WAIT_BID_ABOVE_FLOOR: "短腿买盘低于最低净信用下限",
+  ES_WAIT_SHORT_BID: "短腿缺有效买一报价",
+  ES_WAIT_BOOK_FRESHNESS: "短腿盘口未就绪",
+};
+
+const ENTRY_CONSTRAINT_CN = {
+  zero_rec_ep_cap: "零回收成本上限",
+  min_net_credit_floor: "最低净信用下限",
+  exchange_min_price_band: "交易所价格带下限",
+  two_sided_book: "有效盘口流动性",
+  book_freshness: "盘口时效",
+};
+
+function formatEntryDiagCn(diag, ep = null) {
+  if (!diag || typeof diag !== "object") return null;
+  const dom = String(diag.dominant_reason || diag.reason || "").trim();
+  const baseLabel = ENTRY_WAIT_CN[dom] || dom || "建仓门控等待";
+  const parts = [baseLabel];
+  if (diag.market_value_btc && diag.allowed_value_btc) {
+    const cmp = (dom === "ES_WAIT_BID_ABOVE_FLOOR" || dom === "EP_WAIT_EXCHANGE_MIN_BAND") ? "<" : ">";
+    parts.push(`现价 ${diag.market_value_btc} ${cmp} 允许 ${diag.allowed_value_btc} BTC`);
+  }
+  const cKey = String(diag.binding_constraint || "").trim();
+  if (cKey) {
+    const unitCap = cKey === "zero_rec_ep_cap" && diag.max_zero_rec_ep_unit_btc ? ` ${diag.max_zero_rec_ep_unit_btc} BTC/BTC` : "";
+    parts.push(`约束：${ENTRY_CONSTRAINT_CN[cKey] || cKey}${unitCap}`);
+  }
+  const term = String(diag.terminal_reason || ep?.entry_closure_reason || "").trim();
+  if (term) {
+    const subCode = term.includes(":") ? term.split(":").slice(1).join(":") : term;
+    const termCn = HALT_CN[subCode] || ADMISSION_REJECT_CN[subCode] || subCode;
+    parts.push(`终局：${termCn}`);
+  }
+  if (isNum(diag.orders_submitted)) {
+    parts.push(Number(diag.orders_submitted) === 0 ? "未提交真实订单（0 笔）" : `已提交 ${diag.orders_submitted} 笔订单`);
+  }
+  return parts.join(" · ");
+}
+
 function renderIdle(m) {
   const why = m.shadowMode ? "影子模式只观察 AI 牌手决策，不会下单。"
     : m.writesOff ? "执行器写入已停用，不会新开仓。"
@@ -603,6 +652,10 @@ function renderIdle(m) {
       pnl ? ` · ${pnl}` : "",
       isNum(last.updated_at_ms) ? ` · ${clock(last.updated_at_ms)}` : "",
       href ? h("a", { class: "exec-link", href, text: "卷宗" }) : null));
+    if (zeroFill) {
+      const diagSummary = formatEntryDiagCn(last.entry_diag, last);
+      if (diagSummary) box.append(h("p", { class: "muted small num", text: diagSummary }));
+    }
   }
   return box;
 }

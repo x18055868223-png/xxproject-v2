@@ -1155,10 +1155,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deribit-base-url", default=None)
     parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
+    raw_cd = os.environ.get("ASTRA_HOLD_REVIEW_COOLDOWN_MS")
+    default_cd = int(raw_cd) if (raw_cd is not None and raw_cd.strip() != "") else DEFAULT_HOLD_REVIEW_COOLDOWN_MS
     parser.add_argument(
         "--cooldown-ms",
         type=int,
-        default=int(os.environ.get("ASTRA_HOLD_REVIEW_COOLDOWN_MS") or 0),
+        default=default_cd,
     )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--allow-pre-es", action="store_true")

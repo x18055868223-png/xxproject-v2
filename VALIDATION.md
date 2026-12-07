@@ -1,5 +1,9 @@
 # VALIDATION — Acceptance Criteria, Incident Regressions & Stress Suite
 
+## V2.2.8 Candidate Pre-Cutover Validation (Isolated Worktree Only; Live `xx-eu` Remains on `V2.2.7`)
+
+- **Scope**: Adds `tests/test_v228_calibration_and_closure.py` covering Dec 7 zero-fill reachability under `0.0100` vs legacy `0.0006` frozen retention, financial safety boundaries (`>0.0100` blocked, low credit blocked, low funds/MM blocked, `LONG_ONLY_ABORT + LX`, operator disarm retention), retired `budget_cap_btc` non-blocking, venue-proof `UNKNOWN` admin closure + `and -> or` time guard + immutable `meta` audit, M1 exact-duplicate dedup / conflict fail-closed / persistent `meta` bar-cache recovery / `M1_DATA_GAP_UNCHECKABLE` non-blocking alert, zero-size `sweep_ask/bid` guard, `hold_reviewer` `1_800_000` default cooldown, `execution.js` `180s/60s/20s` window labels, and zero-DB-migration `entry_diag` + Dec 7 retroactive reconstruction. **All checks run offline/simulated (0 live orders, 0 paid LLM calls, 0 live `xx-eu` mutations).**
+
 ## V2.2.5 – V2.2.7 Release Closure, Consolidation & Live `xx-eu` Verification
 
 - **V2.2.7 Numeric & Timeout Alignment (`v2.2.7-9ee38b7`, `9ee38b7`)**: Restores heavy-model (`pro`/`reasoner`) `600s` timeout floor in `astra_llm_transport_v1.load_llm_config_from_env()` (`DEFAULT_TIMEOUT_S = 600.0`), aligns `DEFAULT_DEAL_RETRY_BUDGET_MS = 1_800_000` with `daily_r16@8` `reply_grace_ms`, and unifies `32_768` `max_tokens` fallbacks (`astra_hold_reviewer_v1`, `astra_financial_instruction`, `signal_llm_review`). `py_compile` + 6 affected suites pass **`43 passed, 1 skipped, 0 failed in 163.12s`** (`test_architecture_invariants.py`, `test_v225_closure_hardening.py`, `test_v22_e2e_pipeline.py`, `test_v211_hold_delivery.py`, `test_v22_direct_admission.py`, `test_xxproject_server_release.py`; only Linux POSIX ACL skips on Windows).

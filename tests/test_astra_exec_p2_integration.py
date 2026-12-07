@@ -1076,9 +1076,9 @@ def test_failed_zero_fill_and_es_short_drought_long_only_abort(tmp_path: Path):
     venue = _setup_venue()
     st, _adp, coord, dos_root = _new_coord(tmp_path, venue, budget_cap_btc="0.20", max_qty_btc="0.1", entry_window_ms=60_000)
     try:
-        # Part A: EP ask > 0.0060 across entire 60s window -> ABORTED_ZERO_FILL cleanly
-        venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0082")
-        venue.set_book("BTC-25NOV26-60000-P", bid="0.0062", bid_size="5.0", ask="0.0066", ask_size="5.0", mark_price="0.0064")
+        # Part A: EP ask > 0.0100 across entire 60s window -> ABORTED_ZERO_FILL cleanly
+        venue.set_book("BTC-25NOV26-62000-P", bid="0.0125", bid_size="5.0", ask="0.0130", ask_size="5.0", mark_price="0.0127")
+        venue.set_book("BTC-25NOV26-60000-P", bid="0.0100", bid_size="5.0", ask="0.0105", ask_size="5.0", mark_price="0.0102")
         _build_p5_dossier(dos_root, hand_id="hand_zero_001", ep_id="episode_zero_001", decided_at_ms=venue.server_time_ms - 5_000)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=2, dt_ms=100)
         venue.advance_time(65_000)
@@ -2280,7 +2280,7 @@ def test_m1_tp_cancel_unknown_retry_both_itm_grace_and_admin_unknown_cli(tmp_pat
     )
     assert complete_after is True
 
-    # 3. Orphan >25m PREPARED_UNKNOWN resolves via admin CLI --admin-resolve-unknown-cmd with SQLite audit record
+    # 3. Blind CLI --admin-resolve-unknown-cmd without venue auth fails closed; venue-verified resolution past 25m writes immutable audit + venue_proof_sha256
     db_adm = tmp_path / "admin.sqlite3"
     st_adm = store.ExecutionStore(db_adm)
     try:
@@ -2310,22 +2310,38 @@ def test_m1_tp_cancel_unknown_retry_both_itm_grace_and_admin_unknown_cli(tmp_pat
     finally:
         st_adm.close()
 
-    rc_adm = coord_mod.main([
-        "--db", str(db_adm),
-        "--status-path", str(tmp_path / "adm_st.json"),
-        "--admin-resolve-unknown-cmd", "cmd_stale_unk",
-        "--target-status", "EXPIRED_UNFILLED",
-        "--operator", "ops_test",
-        "--evidence-note", "verified_absent_on_deribit_history",
-    ])
-    assert rc_adm == 0
+    with pytest.raises(ValueError, match="private_venue_auth_required"):
+        coord_mod.main([
+            "--db", str(db_adm),
+            "--status-path", str(tmp_path / "adm_st.json"),
+            "--admin-resolve-unknown-cmd", "cmd_stale_unk",
+            "--target-status", "EXPIRED_UNFILLED",
+            "--operator", "ops_test",
+            "--evidence-note", "verified_absent_on_deribit_history",
+        ])
+
+    v_adm = _setup_venue()
+    v_adm.set_server_time(old_ms + 2_000_000)
+    adp_adm = SimExchangeAdapter(v_adm)
     st_adm2 = store.ExecutionStore(db_adm)
     try:
-        cmds_adm = st_adm2.get_commands("ep_adm")
-        assert cmds_adm[0].status == contracts.CommandStatus.EXPIRED_UNFILLED
-        assert "ops_test" in str(cmds_adm[0].last_error or "")
+        resolved_adm = coord_mod.verify_and_resolve_stale_unknown_command(
+            st_adm2,
+            adp_adm,
+            "cmd_stale_unk",
+            target_status=contracts.CommandStatus.EXPIRED_UNFILLED,
+            operator="ops_test",
+            evidence_note="verified_absent_on_deribit_history",
+            status_path=tmp_path / "adm_st.json",
+            now_ms=v_adm.server_time_ms,
+        )
+        assert resolved_adm.status == contracts.CommandStatus.EXPIRED_UNFILLED
+        assert "ops_test" in str(resolved_adm.last_error or "")
         meta_rows = st_adm2.conn.execute("SELECT key, value FROM meta WHERE key LIKE 'admin_cmd_resolution:%'").fetchall()
-        assert len(meta_rows) == 1 and "verified_absent_on_deribit_history" in str(meta_rows[0][1])
+        assert len(meta_rows) == 1
+        meta_doc = json.loads(str(meta_rows[0][1]))
+        assert "verified_absent_on_deribit_history" in meta_doc["evidence_note"]
+        assert len(str(meta_doc.get("venue_proof_sha256") or "")) == 64
     finally:
         st_adm2.close()
 
@@ -4247,12 +4263,18 @@ def test_live_cutover_dedup_shadow_fence_and_persistent_auth(tmp_path: Path, mon
         )
         assert res_rearm["entry_armed"] is True
 
-        # When active episode is settled (active is None), available_funds_btc < new_cap MUST still fail!
+        # When active episode is settled (active is None), retired budget_cap_btc > available_funds_btc succeeds as long as funds > 0; empty funds still fail!
         st_a.conn.execute("UPDATE episodes SET cashflow_settled=1 WHERE episode_id=?", (ep_a.episode_id,))
-        with pytest.raises(ValueError, match="subaccount_funds_below_budget_cap"):
+        res_retire = c_a2.handle_capital_policy(
+            {"entry_armed": True, "budget_cap_btc": "0.0065", "max_qty_btc": "0.1", "reset_grant_baseline": True, "operator": "op"},
+            now_ms=v_a.server_time_ms + 500, run_tick_after=False,
+        )
+        assert res_retire["entry_armed"] is True and res_retire["budget_gate_enabled"] is False
+        v_a.cash_balance_btc = ZERO
+        with pytest.raises(ValueError, match="subaccount_funds_empty"):
             c_a2.handle_capital_policy(
                 {"entry_armed": True, "budget_cap_btc": "0.0065", "max_qty_btc": "0.1", "reset_grant_baseline": True, "operator": "op"},
-                now_ms=v_a.server_time_ms + 500, run_tick_after=False,
+                now_ms=v_a.server_time_ms + 600, run_tick_after=False,
             )
     finally:
         st_a.close()

@@ -376,7 +376,7 @@ def _setup_put_spread(
         auth_epoch=1,
         target_qty_btc=target_qty,
         min_net_credit_per_btc=min_net_credit,
-        max_zero_rec_ep_outlay_btc=contracts.ceil_1e8(target_qty * D("0.0060")),
+        max_zero_rec_ep_outlay_btc=contracts.ceil_1e8(target_qty * D("0.0100")),
         effective_budget_at_entry_btc=budget_cap_btc,
         margin_model_at_entry="PM" if portfolio_margining_enabled else "SM",
         entry_spot_usd=D("62785"),
@@ -851,9 +851,9 @@ def test_entry_pure_ioc_silent_reobs_condition_halt_and_zero_rec_cap(tmp_path: P
     try:
         st.set_capital_policy(entry_armed=True, budget_cap_btc=D("0.05"), max_qty_btc=D("0.1"), now_ms=ep.created_at_ms)
         st.create_episode(ep)
-        # Protection ask temporarily 0.0065 (> 0.0060 hard cap)
-        venue.set_book(ep.long_instrument, bid="0.0060", bid_size="5.0", ask="0.0065", ask_size="5.0", mark_price="0.0062")
-        venue.set_book(ep.short_instrument, bid="0.0095", bid_size="5.0", ask="0.0098", ask_size="5.0", mark_price="0.0096")
+        # Protection ask temporarily 0.0105 (> 0.0100 calibrated cap)
+        venue.set_book(ep.long_instrument, bid="0.0100", bid_size="5.0", ask="0.0105", ask_size="5.0", mark_price="0.0102")
+        venue.set_book(ep.short_instrument, bid="0.0135", bid_size="5.0", ask="0.0138", ask_size="5.0", mark_price="0.0136")
         res_wait = _step_once(st, venue, ep.episode_id, cfg)
         assert not res_wait.actions
         assert st.get_episode(ep.episode_id).entry_halted is False  # NEVER permanently halted on 1 tick!

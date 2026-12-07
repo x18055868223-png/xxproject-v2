@@ -53,6 +53,7 @@ if __package__:
         TxLogEntry,
         VenueTrade,
         ceil_1e8,
+        collect_episode_venue_ledgers,
         compute_contract_hash,
         contract_hash_for_contract,
         compute_margin_and_cash_requirements,
@@ -61,6 +62,7 @@ if __package__:
         dec_str,
         facts_clock_skew_ms,
         is_designated_mainnet_spm_single_episode_scope,
+        load_entry_diag_from_evidence,
         make_order_label,
         matches_episode_future,
         opt_dec,
@@ -105,6 +107,7 @@ else:
         TxLogEntry,
         VenueTrade,
         ceil_1e8,
+        collect_episode_venue_ledgers,
         compute_contract_hash,
         contract_hash_for_contract,
         compute_margin_and_cash_requirements,
@@ -113,6 +116,7 @@ else:
         dec_str,
         facts_clock_skew_ms,
         is_designated_mainnet_spm_single_episode_scope,
+        load_entry_diag_from_evidence,
         make_order_label,
         matches_episode_future,
         opt_dec,
@@ -2947,17 +2951,67 @@ def _serialize_commands(cmds: Sequence[ExecCommand]) -> list[dict[str, Any]]:
     ]
 
 
+def _merge_m1_alerts(ep: EpisodeState, uncheckable_state: Mapping[str, Any] | None) -> list[str]:
+    alerts = [a for a in ep.alerts if not str(a).startswith("M1_DATA_GAP_UNCHECKABLE:")]
+    if (
+        uncheckable_state
+        and uncheckable_state.get("persistent")
+        and not ep.cashflow_settled
+        and not ep.exit_latched
+        and ep.m1_triggered_at_ms is None
+    ):
+        gap_code = str(uncheckable_state.get("gap_kind") or uncheckable_state.get("reason") or "unknown")
+        alerts.append(f"M1_DATA_GAP_UNCHECKABLE:{gap_code[:48]}")
+    return alerts
+
+
+def _build_m1_status_block(ep: EpisodeState, uncheckable_state: Mapping[str, Any] | None) -> dict[str, Any]:
+    if ep.m1_triggered_at_ms is not None:
+        m1_health = "TRIGGERED"
+    elif ep.m1_invalidation not in {"new_entry", "entry_not_returned"} or ep.m1_entry_at_ms is None:
+        m1_health = "INACTIVE"
+    elif uncheckable_state and uncheckable_state.get("persistent"):
+        m1_health = "UNCHECKABLE_PERSISTENT"
+    elif uncheckable_state:
+        m1_health = "UNCHECKABLE_TRANSIENT"
+    else:
+        m1_health = "OK"
+    block: dict[str, Any] = {
+        "invalidation": ep.m1_invalidation,
+        "check_interval_ms": ep.m1_check_interval_ms,
+        "entry_at_ms": ep.m1_entry_at_ms,
+        "entry_index_usd": dec_str(ep.m1_entry_index_usd),
+        "last_checked_at_ms": ep.m1_last_checked_at_ms,
+        "triggered_at_ms": ep.m1_triggered_at_ms,
+        "health": m1_health,
+    }
+    if uncheckable_state and ep.m1_triggered_at_ms is None:
+        block["uncheckable"] = {
+            "since_ms": uncheckable_state.get("since_ms"),
+            "last_at_ms": uncheckable_state.get("last_at_ms"),
+            "consecutive_failures": uncheckable_state.get("consecutive_failures"),
+            "persistent": bool(uncheckable_state.get("persistent")),
+            "gap_kind": uncheckable_state.get("gap_kind"),
+            "reason": uncheckable_state.get("reason"),
+            "due_checkpoints": list(uncheckable_state.get("due_checkpoints") or ()),
+        }
+    return block
+
+
 def _build_settled_summary(
     ep_hist: EpisodeState,
     hist_ledger: Mapping[str, Any],
     *,
     mode: str,
     updated_at_ms: int,
+    orders_submitted: int = 0,
+    entry_diag: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_blk = hist_ledger["entry"]
     acct_blk = hist_ledger["accounting"]
     ep_filled_str = entry_blk["ep_filled_btc"]
     es_filled_str = entry_blk["es_filled_btc"]
+    has_fill = bool(D(ep_filled_str) > ZERO or D(es_filled_str) > ZERO)
     return {
         "episode_id": ep_hist.episode_id,
         "hand_id": ep_hist.hand_id,
@@ -2982,9 +3036,14 @@ def _build_settled_summary(
         "actual_exit_reason": derive_actual_exit_reason(ep_hist, hist_ledger),
         "exit_latch_reason": ep_hist.exit_latch_reason,
         "entry_closure_reason": ep_hist.entry_closure_reason,
+        "entry_attempts": int(ep_hist.entry_attempts),
+        "orders_submitted": int(orders_submitted),
+        "has_real_order": bool(int(orders_submitted) > 0 or int(ep_hist.entry_attempts) > 0),
+        "max_zero_rec_ep_outlay_btc": dec_str(ep_hist.max_zero_rec_ep_outlay_btc),
+        "entry_diag": dict(entry_diag) if isinstance(entry_diag, Mapping) else None,
         "ep_filled_btc": ep_filled_str,
         "es_filled_btc": es_filled_str,
-        "has_real_fill": bool(D(ep_filled_str) > ZERO or D(es_filled_str) > ZERO),
+        "has_real_fill": has_fill,
         "matched_qty_btc": str(entry_blk.get("matched_qty_btc", dec_str(ep_hist.matched_qty_btc))),
         "matched_net_credit_btc": str(entry_blk.get("matched_net_credit_btc", dec_str(ep_hist.matched_net_credit_btc))),
         "unmatched_prot_qty_btc": str(entry_blk.get("unmatched_prot_qty_btc", dec_str(ep_hist.unmatched_prot_qty_btc))),
@@ -3066,6 +3125,9 @@ class ExecutionCoordinator:
         self._last_venue_poll_ms: int = 0
         self._last_tick_duration_ms: int | None = None
         self._last_step_notes: list[str] = []
+        self._last_entry_wait_diag: dict[str, Any] | None = None
+        self._entry_diag_by_ep: dict[str, dict[str, Any]] = {}
+        self._settled_entry_diag_cache: dict[str, dict[str, Any]] = {}
         self._settled_ledger_sig: tuple[int, str] | None = None
         self._cached_history_sig: tuple[int, str] | None = None
         self._cached_history_episodes: list[dict[str, Any]] = []
@@ -3076,6 +3138,10 @@ class ExecutionCoordinator:
         self._m1_retry_cooldown_ms: int = 15_000
         self._m1_last_failed_fetch: dict[str, int] = {}
         self._m1_inflight_fetch: dict[str, dict[str, Any]] = {}
+        self._m1_point_cache: dict[str, dict[int, Decimal]] = {}
+        self._m1_point_conflicts: dict[str, list[tuple[int, Decimal]]] = {}
+        self._m1_uncheckable_state: dict[str, dict[str, Any]] = {}
+        self._m1_persistent_gap_ms: int = 60_000
         self._events_dir_fast_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], bool]] = {}
         self._evidence = CriticalEventEvidenceRecorder(self.status_path.parent / "evidence")
 
@@ -3158,6 +3224,98 @@ class ExecutionCoordinator:
             return ("ready", pts) if pts is not None else ("failed", None)
         return "pending", None
 
+    def _clear_ep_m1_runtime(self, episode_id: str, *, clear_persisted: bool = False) -> None:
+        self._m1_inflight_fetch.pop(episode_id, None)
+        self._m1_last_failed_fetch.pop(episode_id, None)
+        self._m1_point_cache.pop(episode_id, None)
+        self._m1_point_conflicts.pop(episode_id, None)
+        self._m1_uncheckable_state.pop(episode_id, None)
+        if clear_persisted:
+            self.store.clear_m1_bar_cache(episode_id)
+
+    def _mark_m1_uncheckable(
+        self,
+        ep: EpisodeState,
+        t_now: int,
+        *,
+        due: Sequence[int],
+        reason: str,
+        gap_kind: str | None = None,
+        detail_extra: Mapping[str, Any] | None = None,
+    ) -> None:
+        prev = self._m1_uncheckable_state.get(ep.episode_id)
+        first_at = int(prev["first_at_ms"]) if prev else t_now
+        count = (int(prev["consecutive_failures"]) + 1) if prev else 1
+        due_age = (t_now - int(due[0])) if due else 0
+        persistent = bool(
+            (count >= 2 and (t_now - first_at) >= self._m1_persistent_gap_ms)
+            or due_age >= (2 * self._m1_persistent_gap_ms)
+        )
+        state = {
+            "since_ms": first_at,
+            "first_at_ms": first_at,
+            "last_at_ms": t_now,
+            "consecutive_failures": count,
+            "persistent": persistent,
+            "reason": reason,
+            "gap_kind": gap_kind or reason,
+            "due_checkpoints": list(due),
+        }
+        if detail_extra:
+            state.update(dict(detail_extra))
+        self._m1_uncheckable_state[ep.episode_id] = state
+        self._emit_critical_evidence(
+            "M1_CHECK",
+            now_ms=t_now,
+            episode_id=ep.episode_id,
+            hand_id=ep.hand_id,
+            dossier_id=ep.dossier_id,
+            detail={
+                "status": "uncheckable",
+                "reason": reason,
+                "gap_kind": state["gap_kind"],
+                "due_checkpoints": list(due),
+                "persistent": persistent,
+                "consecutive_failures": count,
+                "uncheckable_since_ms": first_at,
+                **(dict(detail_extra) if detail_extra else {}),
+            },
+        )
+
+    def _merge_m1_authoritative_points(
+        self,
+        ep: EpisodeState,
+        raw_points: tuple[tuple[int, Decimal], ...],
+    ) -> list[tuple[int, float]]:
+        ep_id = ep.episode_id
+        cache = self._m1_point_cache.get(ep_id)
+        if cache is None:
+            cache = self.store.load_m1_bar_cache(ep_id)
+            self._m1_point_cache[ep_id] = cache
+        conflicts = self._m1_point_conflicts.setdefault(ep_id, [])
+        off_grid: list[tuple[int, Decimal]] = []
+        cache_dirty = False
+        assert ep.m1_entry_at_ms is not None
+        for ts, px in raw_points:
+            if ts % 60_000 != 0:
+                off_grid.append((ts, px))
+                continue
+            if ts <= ep.m1_entry_at_ms or ts >= ep.expiry_ms:
+                continue
+            prev_px = cache.get(ts)
+            if prev_px is None:
+                cache[ts] = px
+                cache_dirty = True
+            elif prev_px != px and (ts, px) not in conflicts:
+                conflicts.append((ts, px))
+        if cache_dirty and not conflicts:
+            self.store.save_m1_bar_cache(ep_id, cache)
+        merged = [(ts, float(px)) for ts, px in sorted(cache.items())]
+        merged.extend((ts, float(px)) for ts, px in conflicts)
+        merged.extend((ts, float(px)) for ts, px in off_grid)
+        merged.sort(key=lambda pair: pair[0])
+        return merged
+
     def _run_in_process_m1_check(self, ep: EpisodeState, t_now: int) -> EpisodeState:
         """Evaluate due 5m UTC-minute M1 boundary checks in-process without blocking TP/emergency exits."""
         if (
@@ -3169,7 +3327,7 @@ class ExecutionCoordinator:
             or ep.m1_entry_index_usd is None
             or ep.m1_entry_index_usd <= ZERO
         ):
-            self._m1_inflight_fetch.pop(ep.episode_id, None)
+            self._clear_ep_m1_runtime(ep.episode_id, clear_persisted=bool(ep.cashflow_settled))
             return ep
 
         interval_ms = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
@@ -3211,18 +3369,7 @@ class ExecutionCoordinator:
             return ep
         if fetch_state != "ready" or raw_points is None:
             self._m1_last_failed_fetch[ep.episode_id] = t_now
-            self._emit_critical_evidence(
-                "M1_CHECK",
-                now_ms=t_now,
-                episode_id=ep.episode_id,
-                hand_id=ep.hand_id,
-                dossier_id=ep.dossier_id,
-                detail={
-                    "status": "uncheckable",
-                    "reason": "index_chart_data_unavailable",
-                    "due_checkpoints": due,
-                },
-            )
+            self._mark_m1_uncheckable(ep, t_now, due=due, reason="index_chart_data_unavailable", gap_kind="index_chart_data_unavailable")
             return ep
 
         record = {
@@ -3250,7 +3397,7 @@ class ExecutionCoordinator:
         index_path = {
             "index_name": "btc_usd",
             "expiry_ms": ep.expiry_ms,
-            "points": [(ts, float(px)) for ts, px in raw_points],
+            "points": self._merge_m1_authoritative_points(ep, raw_points),
         }
 
         last_ok_cp: int | None = None
@@ -3260,6 +3407,7 @@ class ExecutionCoordinator:
             st = res.get("status")
             if st == "triggered":
                 self._m1_last_failed_fetch.pop(ep.episode_id, None)
+                self._m1_uncheckable_state.pop(ep.episode_id, None)
                 self.store.update_episode_m1_state(
                     ep.episode_id,
                     m1_last_checked_at_ms=check_at_ms,
@@ -3286,18 +3434,19 @@ class ExecutionCoordinator:
                         m1_last_checked_at_ms=last_ok_cp,
                         now_ms=t_now,
                     )
-                self._emit_critical_evidence(
-                    "M1_CHECK",
-                    now_ms=t_now,
-                    episode_id=ep.episode_id,
-                    hand_id=ep.hand_id,
-                    dossier_id=ep.dossier_id,
-                    detail={"invalidation": ep.m1_invalidation, **res},
+                self._mark_m1_uncheckable(
+                    ep,
+                    t_now,
+                    due=due,
+                    reason=str(res.get("reason") or "uncheckable"),
+                    gap_kind=str(res.get("gap_kind") or "uncheckable"),
+                    detail_extra={"invalidation": ep.m1_invalidation, **res},
                 )
                 return self.store.get_episode(ep.episode_id) or ep
 
         if last_ok_cp is not None and last_ok_res is not None:
             self._m1_last_failed_fetch.pop(ep.episode_id, None)
+            self._m1_uncheckable_state.pop(ep.episode_id, None)
             self.store.update_episode_m1_state(
                 ep.episode_id,
                 m1_last_checked_at_ms=last_ok_cp,
@@ -3465,9 +3614,9 @@ class ExecutionCoordinator:
             self._check_dcod_for_mode(int(now_ms if now_ms is not None else time.time() * 1000), startup=True)
 
         t_init = int(now_ms if now_ms is not None else time.time() * 1000)
+        del initial_budget_cap_btc
         if (
             initial_entry_armed is not None
-            or initial_budget_cap_btc is not None
             or initial_max_qty_btc is not None
             or reset_grant_baseline
         ):
@@ -3482,11 +3631,9 @@ class ExecutionCoordinator:
                 and not reset_grant_baseline
             ):
                 want_armed = False
-            want_cap = cur_auth.budget_cap_btc if initial_budget_cap_btc is None else initial_budget_cap_btc
             want_qty = cur_auth.max_qty_btc if initial_max_qty_btc is None else initial_max_qty_btc
             if (
                 want_armed != cur_auth.entry_armed
-                or (initial_budget_cap_btc is not None and want_cap != cur_auth.budget_cap_btc)
                 or want_qty != cur_auth.max_qty_btc
                 or reset_grant_baseline
             ):
@@ -3498,8 +3645,6 @@ class ExecutionCoordinator:
                         "operator": "startup_env",
                         "note": "startup_config_sync",
                     }
-                    if initial_budget_cap_btc is not None:
-                        cap_body["budget_cap_btc"] = dec_str(want_cap)
                     self.handle_capital_policy(
                         cap_body,
                         now_ms=now_ms,
@@ -4712,6 +4857,7 @@ class ExecutionCoordinator:
             else:
                 # Spec 5.2 (Fixing D-9): IDLE polls account/positions ONLY — NEVER polls expired option books!
                 self._last_step_notes = []
+                self._last_entry_wait_diag = None
                 due_post_settle = self._pending_post_settle_tx_episodes(t_now)
                 need_post_settle_tx = bool(due_post_settle)
                 min_post_start_ms = min((ep_p.created_at_ms for ep_p in due_post_settle), default=None)
@@ -4805,9 +4951,22 @@ class ExecutionCoordinator:
             foreign_uids, foreign_oids = self.store.get_foreign_attribution_ids(ep.episode_id)
             auth_cur = self.store.get_capital_auth()
             b_eff = None
-            prev_m1_sig = (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms)
+            prev_unck = self._m1_uncheckable_state.get(ep.episode_id) or {}
+            prev_m1_sig = (
+                ep.m1_last_checked_at_ms,
+                ep.m1_triggered_at_ms,
+                bool(prev_unck.get("persistent")),
+                prev_unck.get("gap_kind") or prev_unck.get("reason"),
+            )
             ep = self._run_in_process_m1_check(ep, t_now)
-            if (ep.m1_last_checked_at_ms, ep.m1_triggered_at_ms) != prev_m1_sig:
+            cur_unck = self._m1_uncheckable_state.get(ep.episode_id) or {}
+            cur_m1_sig = (
+                ep.m1_last_checked_at_ms,
+                ep.m1_triggered_at_ms,
+                bool(cur_unck.get("persistent")),
+                cur_unck.get("gap_kind") or cur_unck.get("reason"),
+            )
+            if cur_m1_sig != prev_m1_sig:
                 self._emit_status(
                     ep,
                     self._last_facts,
@@ -4853,6 +5012,17 @@ class ExecutionCoordinator:
                 foreign_order_ids=foreign_oids,
             )
             self._last_step_notes = list(res.notes)
+            self._last_entry_wait_diag = dict(res.entry_wait_diag) if res.entry_wait_diag else None
+            if ep.phase == LifecyclePhase.ENTRY and res.entry_wait_diag:
+                d_ep = self._entry_diag_by_ep.setdefault(
+                    ep.episode_id,
+                    {"wait_counts": {}, "first_wait_at_ms": t_now, "last_wait_at_ms": t_now, "last_wait": None},
+                )
+                r_code = str(res.entry_wait_diag.get("reason") or "")
+                if r_code:
+                    d_ep["wait_counts"][r_code] = d_ep["wait_counts"].get(r_code, 0) + 1
+                d_ep["last_wait_at_ms"] = t_now
+                d_ep["last_wait"] = dict(res.entry_wait_diag)
             cmds_by_id = {c.cmd_id: c for c in cmds}
             for cid, (nst, nf, noid) in res.command_resolutions.items():
                 prev_c = cmds_by_id.get(cid)
@@ -4915,6 +5085,28 @@ class ExecutionCoordinator:
                     "alerts": list(patch.alerts),
                     "step_notes": list(res.notes),
                 }
+                if patch.entry_closed or patch.cashflow_settled:
+                    d_mem = self._entry_diag_by_ep.get(ep.episode_id)
+                    if d_mem:
+                        wc = d_mem["wait_counts"]
+                        dom = max(wc.items(), key=lambda kv: (kv[1], kv[0]))[0] if wc else None
+                        lw = d_mem.get("last_wait") or {}
+                        ep_after_diag = self.store.get_episode(ep.episode_id) or ep
+                        cmds_after_diag = self.store.get_commands(ep.episode_id)
+                        entry_diag_final = {
+                            **{k: v for k, v in lw.items() if k != "reason"},
+                            "dominant_reason": dom or lw.get("reason"),
+                            "wait_counts": dict(wc),
+                            "first_wait_at_ms": d_mem.get("first_wait_at_ms"),
+                            "last_wait_at_ms": d_mem.get("last_wait_at_ms"),
+                            "terminal_reason": patch.entry_closure_reason or patch.terminal_outcome,
+                            "entry_attempts": int(ep_after_diag.entry_attempts),
+                            "orders_submitted": len(cmds_after_diag),
+                            "has_real_order": bool(len(cmds_after_diag) > 0 or int(ep_after_diag.entry_attempts) > 0),
+                            "source": "live_tracker",
+                        }
+                        detail_ms["entry_diag"] = entry_diag_final
+                        self._settled_entry_diag_cache[ep.episode_id] = dict(entry_diag_final)
                 if patch.cashflow_settled:
                     try:
                         detail_ms["settled_ledger"] = self.store.rebuild_episode_ledger(ep.episode_id)
@@ -4931,6 +5123,9 @@ class ExecutionCoordinator:
                 )
             if res.episode_patch.cashflow_settled:
                 self._tx_log_synced_episodes.discard(ep.episode_id)
+                self._clear_ep_m1_runtime(ep.episode_id, clear_persisted=True)
+                self._entry_diag_by_ep.pop(ep.episode_id, None)
+                self._last_entry_wait_diag = None
                 self._post_settle_tx_checked_ms[ep.episode_id] = t_now
                 self.store.mark_post_settle_tx_reconciled(ep.episode_id, t_now)
 
@@ -4976,6 +5171,7 @@ class ExecutionCoordinator:
         ep_show = self.store.get_active_episode() or self.store.get_latest_episode()
         if ep_show is None or ep_show.cashflow_settled:
             self._last_step_notes = []
+            self._last_entry_wait_diag = None
         self._last_tick_duration_ms = int((time.monotonic() - tick_start_mono) * 1000)
         return self._emit_status(
             ep_show,
@@ -5227,15 +5423,9 @@ class ExecutionCoordinator:
                 ),
                 "actual_exit_reason": derive_actual_exit_reason(ep, ledger),
                 "step_notes": list(self._last_step_notes),
-                "alerts": list(ep.alerts),
-                "m1_status": {
-                    "invalidation": ep.m1_invalidation,
-                    "check_interval_ms": ep.m1_check_interval_ms,
-                    "entry_at_ms": ep.m1_entry_at_ms,
-                    "entry_index_usd": dec_str(ep.m1_entry_index_usd),
-                    "last_checked_at_ms": ep.m1_last_checked_at_ms,
-                    "triggered_at_ms": ep.m1_triggered_at_ms,
-                },
+                "entry_diag": dict(self._last_entry_wait_diag) if (ep.phase == LifecyclePhase.ENTRY and self._last_entry_wait_diag) else None,
+                "alerts": _merge_m1_alerts(ep, self._m1_uncheckable_state.get(ep.episode_id)),
+                "m1_status": _build_m1_status_block(ep, self._m1_uncheckable_state.get(ep.episode_id)),
                 "p5_status": p5_status_block,
                 "ledger": ledger,
                 "shadow_counterfactual": shadow_sx,
@@ -5334,7 +5524,7 @@ class ExecutionCoordinator:
             built_history: list[dict[str, Any]] = []
             for ep_hist, upd_ms in settled_pairs:
                 hist_ledger = self.store.rebuild_episode_ledger(ep_hist.episode_id)
-                summary = _build_settled_summary(ep_hist, hist_ledger, mode=self.mode, updated_at_ms=upd_ms)
+                summary = self._settled_summary_for_episode(ep_hist, hist_ledger, updated_at_ms=upd_ms)
                 built_history.append(summary)
             self._cached_history_episodes = built_history
             self._cached_history_sig = hist_sig
@@ -5425,6 +5615,54 @@ class ExecutionCoordinator:
         _atomic_write_json(rejects_path, payload, mode=0o644)
         self._rejects_ledger_sig = sig
 
+    def _settled_summary_for_episode(
+        self,
+        ep_hist: EpisodeState,
+        hist_ledger: Mapping[str, Any],
+        *,
+        updated_at_ms: int,
+        cmds: Sequence[ExecCommand] | None = None,
+    ) -> dict[str, Any]:
+        cmds_list = list(cmds) if cmds is not None else self.store.get_commands(ep_hist.episode_id)
+        orders_sub = len(cmds_list)
+        entry_blk = hist_ledger["entry"]
+        is_zero_fill = ep_hist.terminal_outcome == "ABORTED_ZERO_FILL" or (
+            D(entry_blk["ep_filled_btc"]) == ZERO and D(entry_blk["es_filled_btc"]) == ZERO
+        )
+        diag: dict[str, Any] | None = None
+        if is_zero_fill:
+            cached = self._settled_entry_diag_cache.get(ep_hist.episode_id)
+            if cached is not None:
+                diag = dict(cached)
+            else:
+                diag = load_entry_diag_from_evidence(
+                    evidence_dir=self._evidence.evidence_dir,
+                    episode_id=ep_hist.episode_id,
+                    created_at_ms=ep_hist.created_at_ms,
+                    closed_at_ms=ep_hist.entry_closed_at_ms or updated_at_ms,
+                    side=ep_hist.side,
+                    short_instrument=ep_hist.short_instrument,
+                    long_instrument=ep_hist.long_instrument,
+                    short_strike_usd=ep_hist.short_strike_usd,
+                    long_strike_usd=ep_hist.long_strike_usd,
+                    expiry_ms=ep_hist.expiry_ms,
+                    target_qty_btc=ep_hist.target_qty_btc,
+                    min_net_credit_per_btc=ep_hist.min_net_credit_per_btc,
+                    max_zero_rec_ep_outlay_btc=ep_hist.max_zero_rec_ep_outlay_btc,
+                    entry_closure_reason=ep_hist.entry_closure_reason,
+                    terminal_outcome=ep_hist.terminal_outcome,
+                    entry_attempts=ep_hist.entry_attempts,
+                    orders_submitted=orders_sub,
+                )
+        return _build_settled_summary(
+            ep_hist,
+            hist_ledger,
+            mode=self.mode,
+            updated_at_ms=updated_at_ms,
+            orders_submitted=orders_sub,
+            entry_diag=diag,
+        )
+
     def _emit_settled_ledger_if_needed(
         self,
         *,
@@ -5447,13 +5685,16 @@ class ExecutionCoordinator:
                 if ledgers_by_id and ep_hist.episode_id in ledgers_by_id
                 else self.store.rebuild_episode_ledger(ep_hist.episode_id)
             )
+            hist_cmds = self.store.get_commands(ep_hist.episode_id)
             summary = (
                 dict(summaries_by_id[ep_hist.episode_id])
                 if summaries_by_id and ep_hist.episode_id in summaries_by_id
-                else _build_settled_summary(ep_hist, hist_ledger, mode=self.mode, updated_at_ms=upd_ms)
+                else self._settled_summary_for_episode(
+                    ep_hist, hist_ledger, updated_at_ms=upd_ms, cmds=hist_cmds,
+                )
             )
             summary["ledger"] = hist_ledger
-            summary["commands"] = _serialize_commands(self.store.get_commands(ep_hist.episode_id))
+            summary["commands"] = _serialize_commands(hist_cmds)
             episodes_out.append(summary)
         settled_payload = {
             "schema": "astra_exec_settled_ledger@1.0.0",
@@ -5591,7 +5832,6 @@ class ExecutionCoordinator:
                     want_armed_raw
                     and (
                         not cur_auth.entry_armed
-                        or (body.get("budget_cap_btc") is not None and new_cap > cur_auth.budget_cap_btc)
                         or new_qty > cur_auth.max_qty_btc
                         or reset_base
                     )
@@ -5623,12 +5863,6 @@ class ExecutionCoordinator:
                         raise ValueError(
                             f"subaccount_funds_empty:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}"
                         )
-                    if body.get("budget_cap_btc") is not None and new_cap > ZERO:
-                        avail_too_low = (self.store.get_active_episode() is None) and (facts.available_funds_btc < new_cap)
-                        if avail_too_low or bal < new_cap:
-                            raise ValueError(
-                                f"subaccount_funds_below_budget_cap:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}<{dec_str(new_cap)}"
-                            )
                     if not self.writes_permitted_by_mode() or self._pending_exit_all > 0 or self._pending_disarm_entry > 0:
                         disabled, reason = self.store.writes_disabled()
                         raise ValueError(f"writes_not_permitted:mode={self.mode}:disabled={disabled}:{reason or ''}")
@@ -6138,6 +6372,166 @@ def _load_credential_secret(name: str, env_var: str) -> str | None:
     return val_env.strip() if isinstance(val_env, str) and val_env.strip() else None
 
 
+def verify_and_resolve_stale_unknown_command(
+    store: ExecutionStore,
+    adapter: ExchangeAdapter,
+    cmd_id: str,
+    *,
+    target_status: CommandStatus,
+    operator: str,
+    evidence_note: str,
+    mode: str = "LIVE",
+    env_tag: str = "live",
+    subaccount_id: str = "",
+    allow_main_account: bool | None = None,
+    status_path: Path | None = None,
+    config: ExecConfig | None = None,
+    now_ms: int | None = None,
+) -> ExecCommand:
+    """Query live/verified venue evidence before resolving an orphan UNKNOWN command past hot-cache."""
+    del mode
+    if isinstance(adapter, DeribitRestAdapter) and not adapter._has_private_auth():
+        raise ValueError("private_venue_auth_required_for_admin_unknown_resolution")
+    row = store.conn.execute("SELECT * FROM commands WHERE cmd_id=?", (cmd_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"missing_command:{cmd_id}")
+    ep = store.get_episode(str(row["episode_id"]))
+    if ep is None:
+        raise KeyError(f"missing_episode:{row['episode_id']}")
+    cmd = next((c for c in store.get_commands(ep.episode_id) if c.cmd_id == cmd_id), None)
+    if cmd is None:
+        raise KeyError(f"missing_command:{cmd_id}")
+
+    t_now = int(now_ms if now_ms is not None else time.time() * 1000)
+    probe_coord = ExecutionCoordinator(
+        mode="SHADOW_ONLY",
+        env_tag=env_tag,
+        subaccount_id=subaccount_id or ep.subaccount_id,
+        allow_main_account=allow_main_account,
+        store=store,
+        adapter=adapter,
+        status_path=status_path or store.db_path.with_suffix(".admin_probe.json"),
+        config=config,
+    )
+    need_tx = t_now >= ep.expiry_ms
+    facts = probe_coord._fetch_facts_safe(
+        ep.short_instrument,
+        ep.long_instrument,
+        t_now=t_now,
+        need_tx_logs=need_tx,
+        use_cache=False,
+        episode_start_ms=ep.created_at_ms,
+    )
+    if facts is None or facts.api_error is not None:
+        raise ValueError(f"venue_facts_unavailable_for_admin_unknown_resolution:{getattr(facts, 'api_error', 'none')}")
+    if facts.open_orders_complete:
+        open_match = [
+            o for o in facts.open_orders
+            if (cmd.venue_order_id and o.order_id == cmd.venue_order_id) or (cmd.label and o.label == cmd.label)
+        ]
+        if open_match:
+            raise ValueError(f"venue_order_active_or_filled_refusing_admin_clear:{open_match[0].order_id}")
+    probed = probe_coord._probe_missing_commands(ep, [cmd], facts, t_now)
+    probe = probed.order_probes.get(cmd.cmd_id)
+    if probe is None:
+        raise ValueError("venue_probe_missing")
+    if probe.endpoint_contradiction:
+        raise ValueError("venue_proof_endpoint_contradiction")
+    if probe.duplicate_label_conflict:
+        raise ValueError("venue_proof_duplicate_label_conflict")
+    srv_ms = probe.fresh_est_server_ms or probed.server_time_ms or t_now
+
+    open_orders_list = list(probed.open_orders)
+    open_match_count = sum(
+        1 for o in open_orders_list
+        if (cmd.venue_order_id and o.order_id == cmd.venue_order_id) or (cmd.label and o.label == cmd.label)
+    )
+    if open_match_count > 0:
+        raise ValueError("venue_order_active_or_filled_refusing_admin_clear")
+
+    if len(probe.matched_orders) == 1:
+        vo = probe.matched_orders[0]
+        if vo.order_state in {"open", "filled"} or vo.filled_amount > ZERO:
+            raise ValueError(f"venue_order_active_or_filled_refusing_admin_clear:{vo.order_state}")
+        proof: dict[str, Any] = {
+            "proof_mode": "POSITIVE_TERMINAL_ORDER",
+            "source": type(adapter).__name__,
+            "verified_at_ms": t_now,
+            "server_time_ms": int(srv_ms),
+            "open_orders_complete": bool(probed.open_orders_complete),
+            "trades_complete": bool(probed.trades_complete),
+            "endpoint_contradiction": False,
+            "duplicate_label_conflict": False,
+            "venue_order_id": vo.order_id,
+            "order_state": vo.order_state,
+            "filled_amount": dec_str(vo.filled_amount) or "0",
+            "order_absent_from_open": True,
+        }
+    elif len(probe.matched_orders) > 1:
+        raise ValueError("venue_proof_duplicate_label_conflict")
+    else:
+        events = store.get_venue_events(ep.episode_id)
+        cmds_all = store.get_commands(ep.episode_id)
+        foreign_uids, foreign_oids = store.get_foreign_attribution_ids(ep.episode_id)
+        ledgers = collect_episode_venue_ledgers(
+            ep,
+            cmds_all,
+            events,
+            facts=probed,
+            foreign_event_uids=foreign_uids,
+            foreign_order_ids=foreign_oids,
+            assume_open_at_expiry=True,
+        )
+        matched_trades = [
+            tr for tr in probed.recent_trades
+            if (cmd.venue_order_id and tr.order_id == cmd.venue_order_id) or (cmd.label and tr.label == cmd.label)
+        ]
+        inst = cmd.instrument_name
+        ep_net = ledgers["ep_net_signed"].get(inst, ZERO)
+        venue_pos = sum((p.size for p in probed.positions if p.instrument_name == inst), ZERO)
+        if srv_ms < ep.expiry_ms:
+            pos_ok = bool(probed.positions_complete and ep_net == venue_pos)
+        else:
+            st1_abs = ledgers["stage1_abs_by_inst"].get(inst, ZERO)
+            pre_exp_abs = abs(ep_net)
+            pos_ok = bool(
+                probed.positions_complete
+                and probed.tx_logs_complete
+                and venue_pos == ZERO
+                and (
+                    (pre_exp_abs > ZERO and st1_abs == pre_exp_abs)
+                    or (pre_exp_abs == ZERO and st1_abs == ZERO and srv_ms >= ep.expiry_ms + 5_000)
+                )
+            )
+        proof = {
+            "proof_mode": "NEGATIVE_ABSENCE_PAST_HOT_CACHE",
+            "source": type(adapter).__name__,
+            "verified_at_ms": t_now,
+            "server_time_ms": int(srv_ms),
+            "open_orders_complete": bool(probed.open_orders_complete),
+            "open_match_count": open_match_count,
+            "label_query_status": probe.label_query_status,
+            "inst_history_recent_complete": bool(probe.inst_history_recent_complete),
+            "inst_history_archive_complete": bool(probe.inst_history_archive_complete),
+            "matched_order_count": 0,
+            "trades_complete": bool(probed.trades_complete),
+            "matched_trade_count": len(matched_trades),
+            "positions_complete": bool(probed.positions_complete),
+            "position_reconciled": pos_ok,
+            "tx_logs_complete": bool(probed.tx_logs_complete),
+            "endpoint_contradiction": False,
+            "duplicate_label_conflict": False,
+        }
+    return store.resolve_stale_unknown_command_admin_only(
+        cmd_id,
+        target_status=target_status,
+        operator=operator,
+        evidence_note=evidence_note,
+        now_ms=t_now,
+        venue_proof=proof,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="xxproject Single-Writer Execution Coordinator (v1.2.0)")
     parser.add_argument("--mode", choices=ALLOWED_MODES, default="SHADOW_ONLY")
@@ -6162,7 +6556,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_entry_armed = os.environ.get("ASTRA_EXEC_ENTRY_ARMED")
     default_entry_armed = raw_entry_armed.strip() if raw_entry_armed and raw_entry_armed.strip() else None
     parser.add_argument("--entry-armed", choices=("0", "1"), default=default_entry_armed)
-    parser.add_argument("--budget-cap-btc", default=os.environ.get("ASTRA_EXEC_BUDGET_CAP_BTC"))
+    parser.add_argument("--budget-cap-btc", default=None, help="Deprecated legacy flag (ignored in V2.2.8+)")
     parser.add_argument("--max-qty-btc", default=os.environ.get("ASTRA_EXEC_MAX_QTY_BTC"))
     parser.add_argument("--reset-grant-baseline", action="store_true")
     parser.add_argument("--once", action="store_true")
@@ -6179,14 +6573,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.admin_resolve_unknown_cmd:
+        cid_adm = _load_credential_secret("deribit_exec_client_id", "DERIBIT_EXEC_CLIENT_ID")
+        csec_adm = _load_credential_secret("deribit_exec_client_secret", "DERIBIT_EXEC_CLIENT_SECRET")
+        ro_adm_path: Path | None = None
+        cred_adm_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+        if cred_adm_dir and (Path(cred_adm_dir) / "deribit_exec_readonly_token").is_file():
+            ro_adm_path = Path(cred_adm_dir) / "deribit_exec_readonly_token"
+        elif os.environ.get("DERIBIT_EXEC_READONLY_TOKEN_FILE"):
+            ro_adm_path = Path(os.environ["DERIBIT_EXEC_READONLY_TOKEN_FILE"])
+        adp_admin = DeribitRestAdapter(
+            mode=args.mode,
+            base_url=eff_base_url,
+            client_id=cid_adm,
+            client_secret=csec_adm,
+            subaccount_id=args.subaccount_id,
+            allow_main_account=args.allow_main_account,
+            read_only_token_file=ro_adm_path,
+        )
         st_admin = ExecutionStore(args.db)
         try:
-            resolved_cmd = st_admin.resolve_stale_unknown_command_admin_only(
+            resolved_cmd = verify_and_resolve_stale_unknown_command(
+                st_admin,
+                adp_admin,
                 args.admin_resolve_unknown_cmd,
                 target_status=CommandStatus(args.target_status),
                 operator=args.operator,
                 evidence_note=args.evidence_note,
-                now_ms=int(time.time() * 1000),
+                mode=args.mode,
+                env_tag=eff_env_tag,
+                subaccount_id=args.subaccount_id,
+                allow_main_account=args.allow_main_account,
+                status_path=args.status_path,
             )
             print(
                 json.dumps(
@@ -6237,11 +6654,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             dossier_root=args.dossier_root,
         )
         init_armed = None if args.entry_armed is None else (args.entry_armed == "1")
-        init_cap = opt_dec(args.budget_cap_btc)
         init_qty = opt_dec(args.max_qty_btc)
         coord.startup_init(
             initial_entry_armed=init_armed,
-            initial_budget_cap_btc=init_cap,
             initial_max_qty_btc=init_qty,
             reset_grant_baseline=bool(args.reset_grant_baseline),
         )

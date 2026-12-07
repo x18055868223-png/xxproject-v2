@@ -344,6 +344,59 @@ def solve_min_sell_price(
     return cand
 
 
+def explain_ep_max_price(
+    *,
+    slice_qty: Decimal,
+    short_bid_sweep: Decimal,
+    ep_qty: Decimal,
+    ep_gross: Decimal,
+    ep_fee: Decimal,
+    es_qty: Decimal,
+    es_gross: Decimal,
+    es_fee: Decimal,
+    min_net_credit_per_btc: Decimal,
+    max_zero_rec_ep_unit_btc: Decimal,
+    long_spec: InstrumentSpec,
+    short_spec: InstrumentSpec,
+    effective_budget_btc: Decimal | None = None,
+) -> dict[str, Any]:
+    """Explain dual-budget EP max buy price (basic net credit floor vs zero-recovery EP unit cap)."""
+    del effective_budget_btc
+    if slice_qty <= ZERO or short_bid_sweep <= ZERO:
+        return {
+            "max_buy_price_btc": ZERO,
+            "p_cap_credit_btc": ZERO,
+            "p_cap_zero_rec_btc": ZERO,
+            "b_credit_btc": ZERO,
+            "b_zero_rec_btc": ZERO,
+            "est_es_net_btc": ZERO,
+            "binding_constraint": "invalid_input",
+        }
+    q_after = ep_qty + slice_qty
+    unmatched_before = max(ZERO, ep_qty - es_qty)
+    q_unm_after = unmatched_before + slice_qty
+    if ep_qty > ZERO and unmatched_before > ZERO:
+        unmatched_ep_outlay = ceil_1e8((ep_gross + ep_fee) * unmatched_before / ep_qty)
+    else:
+        unmatched_ep_outlay = ZERO
+    est_es_net = conservative_split_sell_proceeds_btc(short_bid_sweep, slice_qty, short_spec)
+    b_credit = (es_gross - es_fee) + est_es_net - (ep_gross + ep_fee) - ceil_1e8(q_after * min_net_credit_per_btc)
+    b_zero_rec = ceil_1e8(q_unm_after * max_zero_rec_ep_unit_btc) - unmatched_ep_outlay
+    p_cap_credit = solve_max_buy_price(b_credit, slice_qty, long_spec)
+    p_cap_zero_rec = solve_max_buy_price(b_zero_rec, slice_qty, long_spec)
+    max_buy = solve_max_buy_price(min(b_credit, b_zero_rec), slice_qty, long_spec)
+    binding = "zero_rec_ep_cap" if b_zero_rec <= b_credit else "min_net_credit_floor"
+    return {
+        "max_buy_price_btc": max_buy,
+        "p_cap_credit_btc": p_cap_credit,
+        "p_cap_zero_rec_btc": p_cap_zero_rec,
+        "b_credit_btc": b_credit,
+        "b_zero_rec_btc": b_zero_rec,
+        "est_es_net_btc": est_es_net,
+        "binding_constraint": binding,
+    }
+
+
 def compute_ep_max_price(
     *,
     slice_qty: Decimal,
@@ -361,19 +414,21 @@ def compute_ep_max_price(
     effective_budget_btc: Decimal | None = None,
 ) -> Decimal:
     """Dual-budget EP max buy price (basic net credit floor + per-trade zero-recovery EP unit cap)."""
-    if slice_qty <= ZERO or short_bid_sweep <= ZERO:
-        return ZERO
-    q_after = ep_qty + slice_qty
-    unmatched_before = max(ZERO, ep_qty - es_qty)
-    q_unm_after = unmatched_before + slice_qty
-    if ep_qty > ZERO and unmatched_before > ZERO:
-        unmatched_ep_outlay = ceil_1e8((ep_gross + ep_fee) * unmatched_before / ep_qty)
-    else:
-        unmatched_ep_outlay = ZERO
-    est_es_net = conservative_split_sell_proceeds_btc(short_bid_sweep, slice_qty, short_spec)
-    b_credit = (es_gross - es_fee) + est_es_net - (ep_gross + ep_fee) - ceil_1e8(q_after * min_net_credit_per_btc)
-    b_zero_rec = ceil_1e8(q_unm_after * max_zero_rec_ep_unit_btc) - unmatched_ep_outlay
-    return solve_max_buy_price(min(b_credit, b_zero_rec), slice_qty, long_spec)
+    return explain_ep_max_price(
+        slice_qty=slice_qty,
+        short_bid_sweep=short_bid_sweep,
+        ep_qty=ep_qty,
+        ep_gross=ep_gross,
+        ep_fee=ep_fee,
+        es_qty=es_qty,
+        es_gross=es_gross,
+        es_fee=es_fee,
+        min_net_credit_per_btc=min_net_credit_per_btc,
+        max_zero_rec_ep_unit_btc=max_zero_rec_ep_unit_btc,
+        long_spec=long_spec,
+        short_spec=short_spec,
+        effective_budget_btc=effective_budget_btc,
+    )["max_buy_price_btc"]
 
 
 def compute_es_floor_price(
@@ -656,7 +711,7 @@ class ExecConfig:
     initial_qty_btc: Decimal = Decimal("0.1")
     max_entry_slice_btc: Decimal = Decimal("0.1")
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
-    max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0060")
+    max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0100")
     tp_profit_capture_ratio: Decimal = Decimal("0.85")
     min_residual_bid_btc: Decimal = Decimal("0.0002")
     lx_retry_interval_ms: int = 5_000
@@ -731,16 +786,16 @@ def sweep_ask_price(book: BookQuote | None, qty_btc: Decimal) -> Decimal | None:
         return None
     if book.asks:
         cum = ZERO
+        last_valid: Decimal | None = None
         for px, sz in book.asks:
             if px is None or px <= ZERO or sz <= ZERO:
                 continue
+            last_valid = px
             cum += sz
             if cum >= qty_btc:
                 return px
-        valid_asks = [px for px, sz in book.asks if px is not None and px > ZERO and sz > ZERO]
-        if valid_asks:
-            return valid_asks[-1]
-    if book.ask_price is not None and book.ask_price > ZERO:
+        return last_valid
+    if book.ask_price is not None and book.ask_price > ZERO and book.ask_amount > ZERO:
         return book.ask_price
     return None
 
@@ -751,16 +806,16 @@ def sweep_bid_price(book: BookQuote | None, qty_btc: Decimal) -> Decimal | None:
         return None
     if book.bids:
         cum = ZERO
+        last_valid: Decimal | None = None
         for px, sz in book.bids:
             if px is None or px <= ZERO or sz <= ZERO:
                 continue
+            last_valid = px
             cum += sz
             if cum >= qty_btc:
                 return px
-        valid_bids = [px for px, sz in book.bids if px is not None and px > ZERO and sz > ZERO]
-        if valid_bids:
-            return valid_bids[-1]
-    if book.bid_price is not None and book.bid_price > ZERO:
+        return last_valid
+    if book.bid_price is not None and book.bid_price > ZERO and book.bid_amount > ZERO:
         return book.bid_price
     return None
 
@@ -1074,7 +1129,7 @@ class EpisodeState:
     auth_epoch: int = 0
     target_qty_btc: Decimal = Decimal("0.1")
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
-    max_zero_rec_ep_outlay_btc: Decimal = Decimal("0.0006")
+    max_zero_rec_ep_outlay_btc: Decimal = Decimal("0.0010")
     effective_budget_at_entry_btc: Decimal = Decimal("0.05")
     margin_model_at_entry: str = "SM"
     entry_spot_usd: Decimal | None = None
@@ -1195,6 +1250,7 @@ class StepResult:
     command_resolutions: dict[str, tuple[CommandStatus, Decimal, str | None]]
     alerts: tuple[str, ...]
     notes: tuple[str, ...] = ()
+    entry_wait_diag: dict[str, Any] | None = None
 
 
 def compute_contract_hash(
@@ -1847,6 +1903,190 @@ def is_healthy_live_exec_status(
         require_active_facts=False,
     )
     return bool(fresh["ok"])
+
+
+def _book_from_evidence_dict(raw: Any, fallback_name: str, fallback_ts: int) -> BookQuote | None:
+    if not isinstance(raw, Mapping):
+        return None
+    status_s = str(raw.get("status") or "OK").upper()
+    try:
+        st = BookStatus(status_s)
+    except ValueError:
+        st = BookStatus.OK
+    bids = tuple(
+        (D(row[0]), D(row[1]))
+        for row in (raw.get("bids") or ())
+        if isinstance(row, (list, tuple)) and len(row) >= 2
+    )
+    asks = tuple(
+        (D(row[0]), D(row[1]))
+        for row in (raw.get("asks") or ())
+        if isinstance(row, (list, tuple)) and len(row) >= 2
+    )
+    return BookQuote(
+        instrument_name=str(raw.get("instrument_name") or fallback_name),
+        bid_price=opt_dec(raw.get("bid_price")),
+        bid_amount=D(raw.get("bid_amount") or "0"),
+        ask_price=opt_dec(raw.get("ask_price")),
+        ask_amount=D(raw.get("ask_amount") or "0"),
+        mark_price=opt_dec(raw.get("mark_price")),
+        min_price=opt_dec(raw.get("min_price")),
+        max_price=opt_dec(raw.get("max_price")),
+        timestamp_ms=int(raw.get("timestamp_ms") or fallback_ts),
+        status=st,
+        fetched_at_ms=int(raw.get("fetched_at_ms") or raw.get("timestamp_ms") or fallback_ts),
+        bids=bids,
+        asks=asks,
+    )
+
+
+def load_entry_diag_from_evidence(
+    *,
+    evidence_dir: Path,
+    episode_id: str,
+    created_at_ms: int,
+    closed_at_ms: int | None,
+    side: str,
+    short_instrument: str,
+    long_instrument: str,
+    short_strike_usd: Decimal,
+    long_strike_usd: Decimal,
+    expiry_ms: int,
+    target_qty_btc: Decimal,
+    min_net_credit_per_btc: Decimal,
+    max_zero_rec_ep_outlay_btc: Decimal,
+    entry_closure_reason: str | None,
+    terminal_outcome: str | None,
+    entry_attempts: int = 0,
+    orders_submitted: int = 0,
+) -> dict[str, Any] | None:
+    """Read entry_diag from evidence JSONL, or retroactively reconstruct pre-V2.2.8 zero-fill diagnostics."""
+    import datetime as _dt
+
+    if not evidence_dir.is_dir():
+        return None
+    months: list[str] = []
+    for ts in (created_at_ms, closed_at_ms):
+        if isinstance(ts, int) and ts > 0:
+            ym = _dt.datetime.fromtimestamp(ts / 1000.0, tz=_dt.timezone.utc).strftime("%Y-%m")
+            if ym not in months:
+                months.append(ym)
+    if not months:
+        return None
+
+    wait_counts: dict[str, int] = {}
+    last_wait_ev: Mapping[str, Any] | None = None
+    first_wait_ms: int | None = None
+    last_wait_ms: int | None = None
+    terminal_reason = entry_closure_reason or terminal_outcome
+    latest_stored: dict[str, Any] | None = None
+
+    for ym in months:
+        fpath = evidence_dir / f"exec_evidence-{ym}.jsonl"
+        if not fpath.is_file():
+            continue
+        try:
+            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, Mapping) or rec.get("episode_id") != episode_id:
+                continue
+            if rec.get("event_type") != "EPISODE_MILESTONE":
+                continue
+            det = rec.get("detail")
+            if not isinstance(det, Mapping):
+                continue
+            stored = det.get("entry_diag")
+            if isinstance(stored, Mapping):
+                out_st = dict(stored)
+                out_st.setdefault("entry_attempts", int(entry_attempts))
+                out_st.setdefault("orders_submitted", int(orders_submitted))
+                out_st.setdefault("has_real_order", bool(int(orders_submitted) > 0 or int(entry_attempts) > 0))
+                out_st.setdefault("terminal_reason", det.get("entry_closure_reason") or det.get("terminal_outcome") or terminal_reason)
+                latest_stored = out_st
+                continue
+            notes = det.get("step_notes")
+            rec_ts = int(rec.get("recorded_at_ms") or 0)
+            if isinstance(notes, list):
+                for note in notes:
+                    s = str(note or "")
+                    if s.startswith(("EP_WAIT_", "ES_WAIT_")):
+                        wait_counts[s] = wait_counts.get(s, 0) + 1
+                        last_wait_ev = rec
+                        if first_wait_ms is None:
+                            first_wait_ms = rec_ts or None
+                        last_wait_ms = rec_ts or last_wait_ms
+            if det.get("entry_closure_reason"):
+                terminal_reason = str(det["entry_closure_reason"])
+
+    if latest_stored is not None:
+        return latest_stored
+
+    if not wait_counts and last_wait_ev is None:
+        return None
+    dom_reason = max(wait_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    out: dict[str, Any] = {
+        "dominant_reason": dom_reason,
+        "wait_counts": dict(wait_counts),
+        "first_wait_at_ms": first_wait_ms,
+        "last_wait_at_ms": last_wait_ms,
+        "terminal_reason": terminal_reason,
+        "entry_attempts": int(entry_attempts),
+        "orders_submitted": int(orders_submitted),
+        "has_real_order": bool(int(orders_submitted) > 0 or int(entry_attempts) > 0),
+        "source": "evidence_jsonl_reconstructed",
+    }
+    snap = last_wait_ev.get("venue_snapshot") if isinstance(last_wait_ev, Mapping) else None
+    books = snap.get("books") if isinstance(snap, Mapping) else None
+    if isinstance(books, Mapping) and target_qty_btc > ZERO:
+        rec_ts = int((last_wait_ev or {}).get("recorded_at_ms") or created_at_ms)
+        lb = _book_from_evidence_dict(books.get("long"), long_instrument, rec_ts)
+        sb = _book_from_evidence_dict(books.get("short"), short_instrument, rec_ts)
+        short_spec = InstrumentSpec.btc_option(short_instrument, strike_usd=short_strike_usd, option_type=side, expiry_ms=expiry_ms)
+        long_spec = InstrumentSpec.btc_option(long_instrument, strike_usd=long_strike_usd, option_type=side, expiry_ms=expiry_ms)
+        ep_unit = ceil_1e8(max_zero_rec_ep_outlay_btc / target_qty_btc) if max_zero_rec_ep_outlay_btc > ZERO else ExecConfig().max_zero_rec_ep_unit_btc
+        if dom_reason == "EP_WAIT_PRICE_WITHIN_CAP" and lb is not None and sb is not None:
+            p_ask = sweep_ask_price(lb, target_qty_btc)
+            p_s_bid = sweep_bid_price(sb, target_qty_btc)
+            if p_ask is not None and p_s_bid is not None and p_s_bid > ZERO:
+                exp = explain_ep_max_price(
+                    slice_qty=target_qty_btc,
+                    short_bid_sweep=p_s_bid,
+                    ep_qty=ZERO,
+                    ep_gross=ZERO,
+                    ep_fee=ZERO,
+                    es_qty=ZERO,
+                    es_gross=ZERO,
+                    es_fee=ZERO,
+                    min_net_credit_per_btc=min_net_credit_per_btc,
+                    max_zero_rec_ep_unit_btc=ep_unit,
+                    long_spec=long_spec,
+                    short_spec=short_spec,
+                )
+                ask_tick = round_tick_down(lb.ask_price or p_ask, long_spec)
+                out.update({
+                    "binding_constraint": exp["binding_constraint"],
+                    "market_metric": "long_ask_btc",
+                    "market_value_btc": dec_str(ask_tick),
+                    "allowed_metric": "ep_max_buy_price_btc",
+                    "allowed_value_btc": dec_str(exp["max_buy_price_btc"]),
+                    "short_bid_btc": dec_str(p_s_bid),
+                    "slice_qty_btc": dec_str(target_qty_btc),
+                    "est_outlay_incl_fee_btc": dec_str(conservative_split_buy_outlay_btc(ask_tick, target_qty_btc, long_spec)),
+                    "b_zero_rec_btc": dec_str(exp["b_zero_rec_btc"]),
+                    "b_credit_btc": dec_str(exp["b_credit_btc"]),
+                    "max_zero_rec_ep_unit_btc": dec_str(ep_unit),
+                    "min_net_credit_per_btc": dec_str(min_net_credit_per_btc),
+                })
+    return out
 
 
 def resolve_runtime_exec_mode(

@@ -763,6 +763,7 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
                 "--cooldown-file", str(cd_file),
                 "--deribit-base-url", deribit_url,
                 "--workbench-url", "http://127.0.0.1:9",
+                "--cooldown-ms", "0",
             ])
             assert rc1 == 0
             out1 = json.loads(capsys.readouterr().out.strip())
@@ -784,6 +785,7 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
                 "--cooldown-file", str(cd_file),
                 "--deribit-base-url", deribit_url,
                 "--workbench-url", "http://127.0.0.1:9",
+                "--cooldown-ms", "0",
             ])
             assert rc2 == 0
             assert json.loads(capsys.readouterr().out.strip())["status"] == "AI_HOLD_UNKNOWN"
@@ -807,6 +809,7 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
                     "--cooldown-file", str(cd_file),
                     "--deribit-base-url", deribit_url,
                     "--workbench-url", wb_url,
+                    "--cooldown-ms", "0",
                 ])
                 assert rc3 == 0
                 assert json.loads(capsys.readouterr().out.strip())["status"] == "AI_REVOKE_UNVERIFIED"
@@ -822,6 +825,7 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
                     "--cooldown-file", str(cd_file),
                     "--deribit-base-url", deribit_url,
                     "--workbench-url", wb_url,
+                    "--cooldown-ms", "0",
                 ])
                 assert rc4 == 0
                 assert json.loads(capsys.readouterr().out.strip())["status"] == "AI_HOLD"

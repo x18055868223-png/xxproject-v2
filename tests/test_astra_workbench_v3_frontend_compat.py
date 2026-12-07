@@ -831,7 +831,7 @@ def test_v3_real_admission_rejects_and_unentered_expired_official(
         """,
         {"exec_live": exec_live, "card_detail": card_detail},
     )
-    assert "终局未入场" in out["execText"] and "已过 180 秒接单窗" in out["execText"]
+    assert "终局未入场" in out["execText"] and "已过 60 秒建仓窗" in out["execText"]
     assert "暂态拦截" in out["execText"] and "有效风险预算耗尽" in out["execText"]
     assert "hand_admission_rejects" in out["execText"]
     assert "执行器准入未放行记录" in out["auditText"]
