@@ -91,6 +91,7 @@ def _make_p0_case(
         row["asof_ms"] = asof_ms
         row["available_at_ms"] = built_ms
     case_obj["refs"]["L2.quote"] = {"layer": "L2", "index": 0}
+    case_obj["refs"]["L2.selection"] = {"layer": "L2", "index": 1}
     case_obj["refs"]["L3.expiry_walls"] = {"layer": "L3", "index": 0}
     case_obj["layers"]["L2"] = [{
         "ref": "L2.quote",
@@ -102,6 +103,12 @@ def _make_p0_case(
             "index_usd": spot_usd,
             "valuation_ts_ms": asof_ms,
         },
+    }, {
+        "ref": "L2.selection",
+        "quality": "ok",
+        "asof_ms": asof_ms,
+        "available_at_ms": built_ms,
+        "values": {"short_delta_target_abs": 0.24},
     }]
     case_obj["layers"]["L3"] = [{
         "ref": "L3.expiry_walls",
@@ -339,11 +346,13 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
             "discovery": {
                 "capture_state": "COMPLETE",
                 "selected_expiry_ms": expiry_ms,
+                "short_delta_target_abs": 0.24,
                 "candidates": {
-                    "put": {"status": "candidate", "expiry_ms": expiry_ms},
+                    "put": {"status": "candidate", "expiry_ms": expiry_ms, "short_delta_target_abs": 0.24},
                     "call": {
                         "status": "gap",
                         "expiry_ms": expiry_ms,
+                        "short_delta_target_abs": 0.24,
                         "gap_reasons": ["no_strike_in_delta_band"],
                         "delta_population": {"complete": True, "verified_eligible": 0, "total_qualified": 0},
                     },
@@ -355,6 +364,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
                     "status": "candidate",
                     "formal_evidence_eligible": True,
                     "live_lock_eligible": True,
+                    "discovery": {"short_delta_target_abs": 0.24},
                     "snapshot": {
                         "snapshot_id": "snap_put_1",
                         "contract": {"expiry_ms": expiry_ms},
@@ -366,6 +376,7 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
                     "status": "gap",
                     "formal_evidence_eligible": False,
                     "live_lock_eligible": False,
+                    "discovery": {"short_delta_target_abs": 0.24},
                     "discovery_status": {"delta_population": {"complete": True, "verified_eligible": 0, "total_qualified": 0}},
                 },
             ],

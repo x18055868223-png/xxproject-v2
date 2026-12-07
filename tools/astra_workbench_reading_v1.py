@@ -148,6 +148,14 @@ def workbench_page(reading):
                 first = primary[0]
         if first is None and entries and not (product_id == "deribit.btc.discovery.current.v1" and has_contract_entry):
             dict_entries = [e for e in entries if isinstance(e, dict)]
+            if product_id == "deribit.btc.discovery.current.v1":
+                dict_entries = [
+                    e for e in dict_entries
+                    if isinstance(e.get("scope"), dict)
+                    and isinstance(e["scope"].get("delta_target"), (int, float))
+                    and not isinstance(e["scope"].get("delta_target"), bool)
+                    and abs(float(e["scope"]["delta_target"]) - _discovery.DEFAULT_SHORT_DELTA_TARGET_ABS) <= 1e-6
+                ]
             first = max(dict_entries, key=lambda e: int(e.get("observation_end_ms") or 0)) if dict_entries else None
         products[product_id] = {
             **{key: product.get(key) for key in ("status", "collector_id", "affected_consumers", "usage_decision", "capture_state", "next_retry_at_ms", "last_error_code") if key in product},

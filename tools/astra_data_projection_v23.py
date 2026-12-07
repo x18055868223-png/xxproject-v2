@@ -1,5 +1,6 @@
 """Thin wrappers for already captured facts. No network or market inference."""
 from copy import deepcopy
+import math
 from typing import Any, Mapping
 
 if __package__:
@@ -172,7 +173,7 @@ def candidate_manifest(engine, payload: Mapping[str, Any], fact: Mapping[str, An
             "target_hours": int(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) and float(d_hours).is_integer() else (float(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) else 24),
             "width_usd": int(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) and float(d_width).is_integer() else (float(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) else 2000),
             "quantity_btc": int(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) and float(d_qty).is_integer() else (float(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) else 1),
-            "delta_target": round(float(d_target), 6) if isinstance(d_target, (int, float)) and not isinstance(d_target, bool) else discovery.DEFAULT_SHORT_DELTA_TARGET_ABS,
+            "delta_target": round(float(d_target), 6) if isinstance(d_target, (int, float)) and not isinstance(d_target, bool) and math.isfinite(float(d_target)) else None,
             "delta_max": round(float(d_max), 6) if isinstance(d_max, (int, float)) and not isinstance(d_max, bool) else discovery.DEFAULT_SHORT_DELTA_MAX_ABS,
         }
         records.append(engine.ingest(DISCOVERY, discovered, observation_end_ms=discovery_ts,

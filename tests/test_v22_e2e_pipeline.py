@@ -477,8 +477,10 @@ def test_cooldown_lane_isolation_and_market_snapshot_qualification(tmp_path: Pat
     put_case["asof_ms"] = now_ms
     put_case["build"]["built_at_ms"] = now_ms
     put_case["refs"]["L2.quote"] = {"layer": "L2", "index": 0}
+    put_case["refs"]["L2.selection"] = {"layer": "L2", "index": 1}
     put_case["layers"]["L2"] = [
-        {"ref": "L2.quote", "quality": "ok", "asof_ms": now_ms, "values": {"credit_btc": 0.0055, "valuation_ts_ms": now_ms}}
+        {"ref": "L2.quote", "quality": "ok", "asof_ms": now_ms, "values": {"credit_btc": 0.0055, "valuation_ts_ms": now_ms}},
+        {"ref": "L2.selection", "quality": "ok", "asof_ms": now_ms, "values": {"short_delta_target_abs": 0.24}},
     ]
     put_case["refs"]["L3.expiry_walls"] = {"layer": "L3", "index": 0}
     put_case["layers"]["L3"] = [
@@ -924,6 +926,7 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
             row["asof_ms"] = sched_now - 5_000
             row["available_at_ms"] = sched_now - 4_000
         case_obj["refs"]["L2.quote"] = {"layer": "L2", "index": 0}
+        case_obj["refs"]["L2.selection"] = {"layer": "L2", "index": 1}
         case_obj["refs"]["L3.expiry_walls"] = {"layer": "L3", "index": 0}
         case_obj["refs"]["L4.expiry_vol"] = {"layer": "L4", "index": 0}
         case_obj["layers"]["L2"] = [{
@@ -936,6 +939,12 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
                 "index_usd": 62_000,
                 "valuation_ts_ms": sched_now - 5_000,
             },
+        }, {
+            "ref": "L2.selection",
+            "quality": "ok",
+            "asof_ms": sched_now - 5_000,
+            "available_at_ms": sched_now - 4_000,
+            "values": {"short_delta_target_abs": 0.24},
         }]
         case_obj["layers"]["L3"] = [{
             "ref": "L3.expiry_walls",

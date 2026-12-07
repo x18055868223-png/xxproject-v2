@@ -2423,6 +2423,8 @@ class AstraWorkbench:
         vals = (existing.get("content") or {}).get("values")
         if not isinstance(vals, Mapping) or vals.get("capture_state") != "PARTIAL":
             return None
+        if not _delta_target_matches(vals.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"]):
+            return None
         obs_ms = (existing.get("time") or {}).get("observation_end_ms")
         if not isinstance(obs_ms, int) or now_ms - obs_ms > discovery.DEFAULT_DELTA_MAX_AGE_MS:
             return None
@@ -3451,7 +3453,12 @@ class AstraWorkbench:
                     "upstream_code": view["discovery_status"]["upstream_code"],
                     "next_retry_at_ms": next_retry_ms,
                 }
-                if item.get("status") == "snapshot" and isinstance(item.get("snapshot"), Mapping):
+                item_target_ok = _delta_target_matches(
+                    (item.get("discovery") or {}).get("short_delta_target_abs")
+                    if isinstance(item.get("discovery"), Mapping) else None,
+                    DISCOVERY_CAPTURE_SCOPE["delta_target"],
+                )
+                if item.get("status") == "snapshot" and isinstance(item.get("snapshot"), Mapping) and item_target_ok:
                     item["formal_evidence_eligible"] = True
                     item["live_lock_eligible"] = bool((item.get("lock_availability") or {}).get("enabled"))
                     summary = _build_last_valid_summary(
@@ -5907,6 +5914,7 @@ class AstraWorkbench:
             cooldown_ms = self._deribit_cooldown_remaining_ms(now)
             disc_status = view.get("discovery_status") if isinstance(view.get("discovery_status"), Mapping) else {}
             disc_obj = view.get("discovery") if isinstance(view.get("discovery"), Mapping) else {}
+            disc_target_ok = _delta_target_matches(disc_obj.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
             capture_state = disc_status.get("capture_state") or disc_obj.get("capture_state")
             selected_expiry_ms = disc_obj.get("selected_expiry_ms")
             effective_expiry_ms = (
@@ -5944,12 +5952,16 @@ class AstraWorkbench:
                     + list(quote.get("quote_gap_reasons") or [])
                     + list((item.get("capture_gaps") if isinstance(item, Mapping) else None) or [])
                 )
+                item_disc = item.get("discovery") if isinstance(item, Mapping) and isinstance(item.get("discovery"), Mapping) else {}
+                item_target_ok = _delta_target_matches(item_disc.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
+                disc_side_target_ok = (disc_side is None) or _delta_target_matches(disc_side.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
                 formal_ok = bool(
                     isinstance(item, Mapping)
                     and item.get("formal_evidence_eligible") is True
                     and item.get("live_lock_eligible") is True
                     and snap is not None
                     and not item.get("held_capture")
+                    and item_target_ok
                     and quote_has_credit
                     and not quote_gaps
                 )
@@ -5997,14 +6009,17 @@ class AstraWorkbench:
                     and disc_status.get("upstream_code") is None
                     and disc_side_status == "gap"
                 )
+                absent_target_ok = disc_target_ok and disc_side_target_ok and (not item_disc or item_target_ok)
                 structural_absent_by_side[side] = (
                     (not formal_ok)
                     and (not has_capture_err)
+                    and absent_target_ok
                     and structural_no_spread
                 )
                 market_absent_by_side[side] = (
                     (not formal_ok)
                     and (not has_capture_err)
+                    and absent_target_ok
                     and (
                         pop_complete_zero
                         or structural_no_spread
@@ -6300,6 +6315,8 @@ class AstraWorkbench:
                     input_profile=effective_profile,
                     quote_hold_ms=quote_hold_final,
                     allow_single_side=is_single_side,
+                    expected_short_delta_target_abs=DISCOVERY_CAPTURE_SCOPE["delta_target"],
+                    require_short_delta_target=True,
                 )
                 if not qual["ok"]:
                     built_cases = {
@@ -6321,6 +6338,8 @@ class AstraWorkbench:
                         input_profile=effective_profile,
                         quote_hold_ms=quote_hold_final,
                         allow_single_side=is_single_side,
+                        expected_short_delta_target_abs=DISCOVERY_CAPTURE_SCOPE["delta_target"],
+                        require_short_delta_target=True,
                     )
                 if qual["ok"]:
                     cases_out = built_cases

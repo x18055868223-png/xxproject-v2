@@ -913,7 +913,7 @@ def qualify_deal_case_pair(
             delta_targets_by_side[side] = actual_target
             if expected_target is not None and abs(actual_target - expected_target) > 1e-6:
                 return {"ok": False, "reason_codes": [f"{side}_short_delta_target_mismatch"], "error": f"{side} short_delta_target_abs {actual_target} != expected {expected_target}"}
-        elif require_short_delta_target and expected_target is not None:
+        elif require_short_delta_target:
             return {"ok": False, "reason_codes": [f"{side}_missing_short_delta_target"], "error": f"{side} missing L2.selection short_delta_target_abs"}
 
         quote = _case_layer_values(case, "L2.quote")
@@ -1002,6 +1002,8 @@ def qualify_deal_case_pair(
     if "put" in contracts_by_side and "call" in contracts_by_side:
         if contracts_by_side["put"]["expiry_ms"] != contracts_by_side["call"]["expiry_ms"]:
             return {"ok": False, "reason_codes": ["pair_expiry_mismatch"], "error": "pair L1.contract expiry_ms mismatch"}
+        if len(delta_targets_by_side) == 1:
+            return {"ok": False, "reason_codes": ["pair_short_delta_target_incomplete"], "error": "pair L2.selection short_delta_target_abs present on only one side"}
         if "put" in delta_targets_by_side and "call" in delta_targets_by_side and abs(delta_targets_by_side["put"] - delta_targets_by_side["call"]) > 1e-6:
             return {"ok": False, "reason_codes": ["pair_short_delta_target_mismatch"], "error": "pair L2.selection short_delta_target_abs mismatch"}
         if abs(built_by_side["put"] - built_by_side["call"]) > max_pair_skew_ms:

@@ -143,6 +143,8 @@ def _make_p0_regime_case(
     if short_delta_target_abs is not _OMIT:
         _attach_l2_selection(case_obj, short_delta_target_abs=short_delta_target_abs)
     else:
+        case_obj["refs"].pop("L2.selection", None)
+        case_obj["layers"]["L2"] = [r for r in case_obj["layers"]["L2"] if r.get("ref") != "L2.selection"]
         case_obj["build"]["content_sha256"] = evidence_qual.canonical_case_content_sha256(case_obj)
     return case_obj
 
@@ -1115,3 +1117,167 @@ def test_lifecycle_path6_safety_rejections_and_path7_low_iv_tick_fee_physics(tmp
         assert epk_after is not None and epk_after.exit_latch_reason == "NAKED_SHORT_BREACH"
     finally:
         stk.close()
+
+
+def test_v230_formal_deal_strict_target_identity_no_missing_or_035_leakage(tmp_path: Path) -> None:
+    """P0-1..P0-6 + P1-3 adversarial tests: formal new-regime dealing rejects missing-target & legacy 0.35 candidates."""
+    slot_ms = 1_796_659_200_000  # 2026-12-07T16:00:00Z
+    now_ms = slot_ms + 30_000
+    exp_ms = slot_ms + 16 * 3_600_000
+
+    p24 = _make_p0_regime_case(side="put", short_inst="BTC-8DEC26-45500-P", long_inst="BTC-8DEC26-43500-P", short_strike=45_500, long_strike=43_500, expiry_ms=exp_ms, now_ms=now_ms, short_delta_target_abs=0.24)
+    p24["case_id"] = "cf_strict_p24"
+    c24 = _make_p0_regime_case(side="call", short_inst="BTC-8DEC26-49000-C", long_inst="BTC-8DEC26-51000-C", short_strike=49_000, long_strike=51_000, expiry_ms=exp_ms, now_ms=now_ms, short_delta_target_abs=0.24)
+    c24["case_id"] = "cf_strict_c24"
+    p35 = _make_p0_regime_case(side="put", short_inst="BTC-8DEC26-46500-P", long_inst="BTC-8DEC26-44500-P", short_strike=46_500, long_strike=44_500, expiry_ms=exp_ms, now_ms=now_ms, short_delta_target_abs=0.35)
+    p35["case_id"] = "cf_strict_p35"
+    c_missing = _make_p0_regime_case(side="call", short_inst="BTC-8DEC26-49000-C", long_inst="BTC-8DEC26-51000-C", short_strike=49_000, long_strike=51_000, expiry_ms=exp_ms, now_ms=now_ms, short_delta_target_abs=_OMIT)
+    c_missing["case_id"] = "cf_strict_cmissing"
+    p_missing = _make_p0_regime_case(side="put", short_inst="BTC-8DEC26-45500-P", long_inst="BTC-8DEC26-43500-P", short_strike=45_500, long_strike=43_500, expiry_ms=exp_ms, now_ms=now_ms, short_delta_target_abs=_OMIT)
+    p_missing["case_id"] = "cf_strict_pmissing"
+    for _c in (p24, c24, p35, c_missing, p_missing):
+        _c["build"]["content_sha256"] = evidence_qual.canonical_case_content_sha256(_c)
+
+    # P0-1: Formal archive & foreground qualification reject missing L2.selection and mixed pairs
+    assert not market_snap.qualify_archive_single_side(p_missing, side="put", target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms)
+    assert not market_snap.qualify_archive_single_side(p35, side="put", target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms)
+    assert market_snap.qualify_archive_single_side(p24, side="put", target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms)
+
+    q_mixed = market_snap.qualify_foreground_deal_pair(
+        {"put": p24, "call": c_missing}, target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms,
+    )
+    assert q_mixed["ready"] is False and "call_missing_short_delta_target" in q_mixed["reason_codes"]
+
+    # Historical replay (require_short_delta_target=False) still rejects mixed one-sided target!
+    q_hist_mixed = evidence_qual.qualify_deal_case_pair(
+        p24, c_missing, target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms, require_short_delta_target=False,
+    )
+    assert q_hist_mixed["ok"] is False and "pair_short_delta_target_incomplete" in q_hist_mixed["reason_codes"]
+
+    # _extract_source_short_delta_target never fabricates from plan_block when cases omit L2.selection or mix regimes
+    assert deal_runner._extract_source_short_delta_target({"cases": [p24, c_missing]}, {"short_delta_target_abs": 0.24}) is None
+    assert deal_runner._extract_source_short_delta_target({"cases": [p24, p35]}, {"short_delta_target_abs": 0.24}) is None
+    assert deal_runner._extract_source_short_delta_target({"cases": [p24, c24]}, {}) == 0.24
+
+    # P0-2: extract_proven_absent_sides_from_view rejects missing short_delta_target_abs on view discovery
+    missing_dt_view = {
+        "updated_at_ms": now_ms - 2_000,
+        "discovery_status": {"capture_state": "COMPLETE", "upstream_code": None},
+        "discovery": {
+            "capture_state": "COMPLETE",
+            "selected_expiry_ms": exp_ms,
+            "captured_ts_ms": now_ms - 2_000,
+            "candidates": {"put": {"status": "gap", "expiry_ms": exp_ms}},
+        },
+        "candidates": [{"side": "put", "status": "gap", "discovery": {}}],
+    }
+    assert market_snap.extract_proven_absent_sides_from_view(
+        missing_dt_view, target_expiry_ms=exp_ms, slot_ms=slot_ms, now_ms=now_ms, expected_short_delta_target_abs=0.24,
+    ) == {}
+
+    # P0-3: _slot_case with sole 0.35 or target-missing case returns None when 0.24 is expected (no len>1 bypass)
+    arch_p03 = tmp_path / "arch_p03"
+    cdir = arch_p03 / "cases" / "2026-12-07"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "16_put_cf_strict_p35.json.gz").write_bytes(gzip.compress(json.dumps(p35).encode("utf-8")))
+    (cdir / "16_call_cf_strict_cmissing.json.gz").write_bytes(gzip.compress(json.dumps(c_missing).encode("utf-8")))
+    assert selection_mod._slot_case(arch_p03, slot_ms, "put", expected_short_delta_target_abs=0.24) is None
+    assert selection_mod._slot_case(arch_p03, slot_ms, "call", expected_short_delta_target_abs=0.24) is None
+    # Explicit all-regime historical lookup (expected_short_delta_target_abs=None) still reads historical file
+    assert selection_mod._slot_case(arch_p03, slot_ms, "put", expected_short_delta_target_abs=None)["case_id"] == "cf_strict_p35"  # type: ignore[index]
+
+    # P0-4: backfill_slot_cases never shadows valid 0.24 with existing target-missing disk case and rejects missing/0.35 incoming
+    arch_p04 = tmp_path / "arch_p04"
+    cdir4 = arch_p04 / "cases" / "2026-12-07"
+    cdir4.mkdir(parents=True, exist_ok=True)
+    (cdir4 / "16_put_cf_strict_pmissing.json.gz").write_bytes(gzip.compress(json.dumps(p_missing).encode("utf-8")))
+    bf = archive_mod.backfill_slot_cases(
+        arch_p04, {"put": p24, "call": c24}, slot_ms=slot_ms, target_expiry_ms=exp_ms, now_ms=now_ms, input_profile="p0_strict@1",
+    )
+    assert bf["ok"] is True
+    assert {c["case_id"] for c in bf["cases"]} == {"cf_strict_p24", "cf_strict_c24"}
+    with pytest.raises(ValueError, match="short_delta_target"):
+        archive_mod.backfill_slot_cases(
+            arch_p04, {"put": p_missing, "call": c24}, slot_ms=slot_ms, target_expiry_ms=exp_ms, now_ms=now_ms, input_profile="p0_strict@1",
+        )
+
+    # P0-5: research_archive.tick rejects 0.35 / target-missing / held_capture views, and missing-target state entry never blocks 0.24 freeze
+    arch_p05 = tmp_path / "arch_p05"
+    arch_obj = archive_mod.Archive(arch_p05)
+    st0 = arch_obj.load_state()
+    st0.setdefault("cases", {})["2026-12-07T16|put"] = {"path": "cases/2026-12-07/16_put_missing.json.gz"}
+    arch_obj.save_state(st0)
+
+    def _mk_view(dt_val: Any, *, held: bool = False, eligible: bool = True) -> dict[str, Any]:
+        return {
+            "discovery": {"short_delta_target_abs": dt_val, "capture_state": "COMPLETE"},
+            "discovery_status": {"capture_state": "COMPLETE"},
+            "candidates": [{
+                "side": "put",
+                "status": "snapshot",
+                "held_capture": held,
+                "formal_evidence_eligible": eligible,
+                "discovery": {"short_delta_target_abs": dt_val} if dt_val is not None else {},
+                "snapshot": {
+                    "snapshot_id": "snap_p05",
+                    "contract": {
+                        "side": "put", "short_instrument": "BTC-8DEC26-45500-P", "long_instrument": "BTC-8DEC26-43500-P",
+                        "short_strike_usd": 45500, "long_strike_usd": 43500, "expiry_ms": exp_ms,
+                    },
+                },
+            }],
+        }
+
+    class _DummyDeribit:
+        min_book_interval_s = 0.0
+        def index_price(self) -> float:
+            return 47_000.0
+        def index_path(self) -> list[Any]:
+            return []
+        def ticker(self, _name: str) -> dict[str, Any]:
+            return {"mark_price": 0.005, "best_bid_price": 0.004, "best_ask_price": 0.006, "mark_iv": 100.0}
+        def book_summary(self, **_kw: Any) -> list[dict[str, Any]]:
+            return []
+        def order_book(self, _name: str) -> dict[str, Any]:
+            return {}
+
+    fetched_calls: list[str] = []
+    # 0.35, missing target, held_capture, and ineligible must NOT trigger case fetch/freeze
+    for bad_view in (_mk_view(0.35), _mk_view(None), _mk_view(0.24, held=True), _mk_view(0.24, eligible=False)):
+        archive_mod.tick(
+            arch_obj,
+            now_ms=slot_ms + 20 * 60_000,
+            view=bad_view,
+            fetch_case=lambda sid: (fetched_calls.append(sid) or p24),
+            deribit=_DummyDeribit(),  # type: ignore[arg-type]
+        )
+    assert fetched_calls == []
+    # Valid 0.24 view DOES freeze even though prior state["cases"] had a target-missing entry
+    archive_mod.tick(
+        arch_obj,
+        now_ms=slot_ms + 20 * 60_000,
+        view=_mk_view(0.24),
+        fetch_case=lambda sid: (fetched_calls.append(sid) or p24),
+        deribit=_DummyDeribit(),  # type: ignore[arg-type]
+    )
+    assert fetched_calls == ["snap_p05"]
+
+    # P1-3: data_projection_v23 does NOT fabricate delta_target=0.24 when short_delta_target_abs is absent
+    import astra_data_projection_v23 as proj_mod
+    from astra_data_engine_v23 import DataEngine
+    eng = DataEngine(tmp_path / "de_p13")
+    p_pay = {
+        "candidate": {"side": "put", "short_instrument": "BTC-8DEC26-45500-P", "long_instrument": "BTC-8DEC26-43500-P", "width_usd": 2000, "quantity_btc": 1.0, "target_hours": 24, "exit_policy": "hold_to_expiry"},
+        "metadata": {
+            "short": disc_rel._opt(45500, "put", expiry=exp_ms, label="8DEC26"),
+            "long": disc_rel._opt(43500, "put", expiry=exp_ms, label="8DEC26"),
+        },
+        "metadata_received_ts_ms": {"short": now_ms, "long": now_ms},
+        "market": {"reference_price_usd": 47000, "reference_source": "deribit_index", "received_ts_ms": now_ms, "leg_received_ts_ms": {"short": now_ms, "long": now_ms}, "short_book": {"instrument_name": "BTC-8DEC26-45500-P", "bid_price": 0.008, "ask_price": 0.009, "mark_price": 0.0085, "timestamp": now_ms - 10, "index_price": 47000}, "long_book": {"instrument_name": "BTC-8DEC26-43500-P", "bid_price": 0.003, "ask_price": 0.004, "mark_price": 0.0035, "timestamp": now_ms - 10, "index_price": 47000}},
+        "fee": {"basis": "configured_assumption", "assumption_basis": "public_taker_capped_daily_delivery_zero"},
+        "risk": {"input_ts_ms": now_ms, "support_verified": True, "input_row_hash": "a" * 64},
+    }
+    proj_mod.candidate_manifest(eng, p_pay, {}, {"captured_ts_ms": now_ms, "width_usd": 2000, "quantity_btc": 1.0, "target_hours": 24}, now=now_ms)
+    # Missing short_delta_target_abs must NOT register under active delta_target=0.24 scope
+    assert eng.read(proj_mod.DISCOVERY, now_ms=now_ms, usage="health", scope={"asset": "BTC", "target_hours": 24, "width_usd": 2000, "quantity_btc": 1, "delta_target": 0.24, "delta_max": 0.5})["usage_decision"]["can_use"] is False
+    assert eng.read(proj_mod.DISCOVERY, now_ms=now_ms, usage="health", scope={"asset": "BTC", "target_hours": 24, "width_usd": 2000, "quantity_btc": 1, "delta_target": None, "delta_max": 0.5})["usage_decision"]["can_use"] is True

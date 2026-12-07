@@ -31,8 +31,10 @@ def resolve_expected_short_delta_target(plan: Mapping[str, Any] | None = None) -
 
 
 def _target_matches(raw: Any, expected: float | None) -> bool:
-    if expected is None or raw is None:
+    if expected is None:
         return True
+    if raw is None or isinstance(raw, bool):
+        return False
     val = evidence_qual.finite_num(raw)
     return val is not None and abs(val - float(expected)) <= 1e-6
 _SUPPORTED_DEAL_INPUT_PROFILES = frozenset({"p0_strict@1"})
@@ -211,6 +213,7 @@ def qualify_archive_single_side(
         input_profile=eff_profile,
         allow_single_side=True,
         expected_short_delta_target_abs=exp_target,
+        require_short_delta_target=True,
     )
     return bool(qual.get("ok"))
 
@@ -310,6 +313,7 @@ def qualify_foreground_deal_pair(
         input_profile=eff_profile,
         allow_single_side=single_side,
         expected_short_delta_target_abs=exp_target,
+        require_short_delta_target=True,
     )
     if not qual.get("ok"):
         return {

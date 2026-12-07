@@ -212,14 +212,23 @@ def _slot_case(
             cases.append(load_case(path))
         except Exception:
             continue
-    if expected_short_delta_target_abs is not None and len(cases) > 1:
-        matched = [
+    if expected_short_delta_target_abs is not None:
+        def _sel_target(c: Mapping[str, Any]) -> float | None:
+            sel = case_entry(c, "L2.selection")
+            if not isinstance(sel, Mapping):
+                return None
+            raw = sel.get("short_delta_target_abs")
+            if raw is None and isinstance(sel.get("candidate"), Mapping):
+                raw = sel["candidate"].get("short_delta_target_abs")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                return float(raw)
+            return None
+
+        cases = [
             c for c in cases
-            if isinstance((case_entry(c, "L2.selection") or {}).get("short_delta_target_abs"), (int, float))
-            and abs(float(case_entry(c, "L2.selection")["short_delta_target_abs"]) - float(expected_short_delta_target_abs)) <= 1e-6
+            if (t := _sel_target(c)) is not None
+            and abs(t - float(expected_short_delta_target_abs)) <= 1e-6
         ]
-        if matched:
-            cases = matched
     built = (lambda c: (c.get("build") or {}).get("built_at_ms"))
     timed = [c for c in cases if isinstance(built(c), int)]
     inside = [c for c in timed if slot_ms <= built(c) <= slot_ms + ENTRY_LOOKBACK_MS]

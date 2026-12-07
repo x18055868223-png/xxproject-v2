@@ -1469,7 +1469,7 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
             except Exception:
                 prev_target = None
         if prev_target is None:
-            return True
+            return False
         return _same_delta_target(prev_target, cur_target)
 
     existing_hour_sides: set[str] = set()
@@ -1479,6 +1479,12 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
         side, snap = item.get("side"), item["snapshot"]
         slot_key = f"{hour}|{side}"
         cur_target = (item.get("discovery") or {}).get("short_delta_target_abs")
+        if (
+            item.get("held_capture") is True
+            or item.get("formal_evidence_eligible") is False
+            or not _same_delta_target(cur_target, discovery.DEFAULT_SHORT_DELTA_TARGET_ABS)
+        ):
+            continue
         if _slot_already_frozen(slot_key, cur_target):
             if side in {"put", "call"}:
                 existing_hour_sides.add(side)
@@ -1892,6 +1898,8 @@ def backfill_slot_cases(
     lock_poll_s: float = 0.1,
     input_profile: str = "legacy_v1",
     allow_single_side: bool = False,
+    expected_short_delta_target_abs: float | None = discovery.DEFAULT_SHORT_DELTA_TARGET_ABS,
+    require_short_delta_target: bool = True,
 ) -> dict[str, Any]:
     """Idempotently persist verified Put/Call (or confirmed single-side) native case(s) for a UTC hour slot."""
     if not _is_strict_int(slot_ms) or not _is_strict_int(target_expiry_ms):
@@ -1923,6 +1931,8 @@ def backfill_slot_cases(
         require_l3=True,
         input_profile=input_profile or "legacy_v1",
         allow_single_side=allow_single_side,
+        expected_short_delta_target_abs=expected_short_delta_target_abs,
+        require_short_delta_target=require_short_delta_target,
     )
     if not qual["ok"]:
         raise ValueError(qual["error"])
@@ -1970,10 +1980,9 @@ def backfill_slot_cases(
                     raise ValueError(f"corrupt existing {side} case on disk")
                 parsed_matches.append((mp, dc, _case_target(dc)))
             if inc_target is not None:
-                exact_matches = [m for m in parsed_matches if m[2] is not None and abs(m[2] - inc_target) <= 1e-6]
-                regime_matches = exact_matches or [m for m in parsed_matches if m[2] is None]
+                regime_matches = [m for m in parsed_matches if m[2] is not None and abs(m[2] - inc_target) <= 1e-6]
             else:
-                regime_matches = parsed_matches
+                regime_matches = [m for m in parsed_matches if m[2] is None]
             if len(regime_matches) > 1:
                 raise ValueError(f"multiple existing {side} cases on disk for {day}T{hh}")
             if len(regime_matches) == 1:
@@ -2012,6 +2021,8 @@ def backfill_slot_cases(
                         require_l3=True,
                         input_profile="p0_strict@1",
                         allow_single_side=True,
+                        expected_short_delta_target_abs=expected_short_delta_target_abs,
+                        require_short_delta_target=require_short_delta_target,
                     )
                     if not existing_qual["ok"]:
                         raise ValueError(f"existing {side} case unqualified: {existing_qual['error']}")

@@ -370,9 +370,11 @@ def _compute_configuration_id(
 
 def _extract_source_short_delta_target(source: Mapping[str, Any], plan_block: Mapping[str, Any]) -> float | None:
     vals: list[float] = []
+    total_cases = 0
     for c in source.get("cases") or ():
         if not isinstance(c, Mapping):
             continue
+        total_cases += 1
         try:
             sel = seal.extract_case_entry(c, "L2.selection")
         except Exception:
@@ -383,7 +385,9 @@ def _extract_source_short_delta_target(source: Mapping[str, Any], plan_block: Ma
             raw = sel_vals["candidate"].get("short_delta_target_abs")
         if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0:
             vals.append(round(float(raw), 6))
-    if vals:
+    if total_cases > 0:
+        if len(vals) != total_cases or (max(vals) - min(vals)) > 1e-6:
+            return None
         return vals[0]
     p_raw = plan_block.get("short_delta_target_abs") if isinstance(plan_block, Mapping) else None
     if isinstance(p_raw, (int, float)) and not isinstance(p_raw, bool) and math.isfinite(float(p_raw)) and float(p_raw) > 0:
@@ -640,7 +644,7 @@ def _collect_scheduled_market_cases(
                         continue
                     row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
                     row_dt = row_disc.get("short_delta_target_abs")
-                    if row_dt is not None and (isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6):
+                    if row_dt is None or isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6:
                         continue
                     sid = snap.get("snapshot_id")
                     if isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
@@ -699,7 +703,7 @@ def _collect_scheduled_market_cases(
                             continue
                         row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
                         row_dt = row_disc.get("short_delta_target_abs")
-                        if row_dt is not None and (isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6):
+                        if row_dt is None or isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6:
                             continue
                         sid = snap.get("snapshot_id")
                         if side in {"put", "call"} and isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
