@@ -42,9 +42,11 @@ from typing import Any, Iterable, Mapping, Sequence
 try:
     from . import astra_research_validation_v1 as research_validation
     from . import astra_round_info_v1 as round_info
+    from . import astra_underwriting_discovery_v20 as discovery
 except ImportError:  # script-style import
     import astra_research_validation_v1 as research_validation
     import astra_round_info_v1 as round_info
+    import astra_underwriting_discovery_v20 as discovery
 
 RULES = "selection_rules@0.3"   # 0.3: the AI player's groups from decisions/ (docs/opus/35); 0.2: control B
 SCHEMA = "selection_scorecard@0.1"
@@ -292,10 +294,16 @@ def _empty_sample(expiry_ms: int, side: str, rnd: str) -> dict[str, Any]:
 
 
 def round_sample(root: Path, expiry_ms: int, side: str, rnd: str, outcomes_by_case: Mapping[str, Mapping[str, Any]],
-                 paths: Mapping[str, list], ledger: Mapping[str, list]) -> dict[str, Any]:
+                 paths: Mapping[str, list], ledger: Mapping[str, list],
+                 *, expected_short_delta_target_abs: float | None = None) -> dict[str, Any]:
     slot = expiry_ms - ROUND_HOURS_LEFT[rnd] * HOUR_MS
     sample = _empty_sample(expiry_ms, side, rnd)
-    case = _slot_case(root, slot, side)
+    target_delta = (
+        expected_short_delta_target_abs
+        if expected_short_delta_target_abs is not None
+        else discovery.DEFAULT_SHORT_DELTA_TARGET_ABS
+    )
+    case = _slot_case(root, slot, side, expected_short_delta_target_abs=target_delta)
     if case is None:
         return sample
     contract = case_entry(case, "L1.contract")

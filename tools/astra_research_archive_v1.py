@@ -55,6 +55,7 @@ if __package__:
     from . import astra_expiry_structure_v1 as expiry_structure
     from . import astra_level_behaviour_v1 as level_behaviour
     from . import astra_player_v1 as player
+    from . import astra_underwriting_discovery_v20 as discovery
 else:
     import astra_case_file_v1 as case_file_core
     import astra_deribit_cooldown_v1 as deribit_cooldown
@@ -72,6 +73,7 @@ else:
     import astra_expiry_structure_v1 as expiry_structure
     import astra_level_behaviour_v1 as level_behaviour
     import astra_player_v1 as player
+    import astra_underwriting_discovery_v20 as discovery
 
 SCHEMA_ROW = "ledger_row@0.1"
 # research fields added to ledger rows (user-approved 2026-10-20, Cici's pp-ledger-fields); additive
@@ -811,7 +813,7 @@ def _write_level_card(archive: "Archive", rel: str, expiry: int, rnd: str, side:
     snapshots, flow_rows, points = cache["snapshots"], cache["flow"], cache["points"]
     case = contract = None
     if side != "structure":
-        found = sel._slot_case(root, slot, side)
+        found = sel._slot_case(root, slot, side, expected_short_delta_target_abs=discovery.DEFAULT_SHORT_DELTA_TARGET_ABS)
         walls = case_entry(found, "L3.expiry_walls") if found else None
         built = ((found or {}).get("build") or {}).get("built_at_ms")
         if (isinstance(walls, Mapping) and walls.get("expiry_ms") == expiry and isinstance(built, int)
@@ -880,7 +882,7 @@ def backfill_levels(archive: "Archive", *, now_ms: int, since_ms: int | None = N
                     card = cards.get(key)
                     if card is None:
                         slot = expiry - hours * HOUR_MS
-                        case = sel._slot_case(root, slot, side)
+                        case = sel._slot_case(root, slot, side, expected_short_delta_target_abs=discovery.DEFAULT_SHORT_DELTA_TARGET_ABS)
                         walls = case_entry(case, "L3.expiry_walls") if case else None
                         if not isinstance(walls, Mapping) or walls.get("expiry_ms") != expiry:
                             case, report["no_case"] = None, report["no_case"] + 1
@@ -1968,7 +1970,8 @@ def backfill_slot_cases(
                     raise ValueError(f"corrupt existing {side} case on disk")
                 parsed_matches.append((mp, dc, _case_target(dc)))
             if inc_target is not None:
-                regime_matches = [m for m in parsed_matches if m[2] is None or abs(m[2] - inc_target) <= 1e-6]
+                exact_matches = [m for m in parsed_matches if m[2] is not None and abs(m[2] - inc_target) <= 1e-6]
+                regime_matches = exact_matches or [m for m in parsed_matches if m[2] is None]
             else:
                 regime_matches = parsed_matches
             if len(regime_matches) > 1:
@@ -2031,11 +2034,12 @@ def backfill_slot_cases(
         state_dirty = False
         for side in provided_sides:
             slot_key = f"{day}T{hh}|{side}"
+            side_inc_target = _case_target(validated[side])
             existing_entry = existing_by_side[side]
             if existing_entry is not None:
                 disk_case, disk_rel, disk_contract, _, _ = existing_entry
                 final_cases[side] = disk_case
-                if slot_key not in state["cases"] or (inc_target is not None and (state["cases"][slot_key] or {}).get("short_delta_target_abs") != inc_target):
+                if slot_key not in state["cases"] or (side_inc_target is not None and (state["cases"][slot_key] or {}).get("short_delta_target_abs") != side_inc_target):
                     state["cases"][slot_key] = {
                         "case_id": disk_case["case_id"],
                         "contract_key": f"{disk_contract['short_instrument']}|{disk_contract['long_instrument']}",
@@ -2045,7 +2049,7 @@ def backfill_slot_cases(
                     state_dirty = True
                 continue
             case = validated[side]
-            inc_target = _case_target(case)
+            inc_target = side_inc_target
             c = contracts_by_side[side]
             ckey = f"{c['short_instrument']}|{c['long_instrument']}"
             rel = f"cases/{day}/{hh}_{side}_{case['case_id']}.json.gz"
@@ -2071,6 +2075,7 @@ def backfill_slot_cases(
                         "asof_ms": case.get("asof_ms"),
                         "net_credit_after_fee_btc": credit,
                         "path": rel,
+                        **({"short_delta_target_abs": inc_target} if inc_target is not None else {}),
                     })
             wrote_sides.append(side)
             final_cases[side] = case

@@ -571,6 +571,20 @@ def test_regime_isolation_evidence_qual_deal_runner_archive_and_same_strike(tmp_
     bf_35_only = archive_mod.backfill_slot_cases(collect_arch, {"put": p24, "call": c24}, slot_ms=slot_ms, target_expiry_ms=exp_ms, now_ms=now_ms, input_profile="p0_strict@1")
     assert bf_35_only["ok"] is True
 
+    # Mid-hour regime cutover (0.35 + 0.24 in same hour): round_sample selects active 0.24 case by default!
+    # r2 hour is expiry - 18h; map round_sample slot cleanly via synthetic slot_r2
+    r2_exp = slot_ms + 18 * HOUR
+    p35_r2 = _make_p0_regime_case(side="put", short_inst="BTC-8DEC26-46500-P", long_inst="BTC-8DEC26-44500-P", short_strike=46500, long_strike=44500, expiry_ms=r2_exp, now_ms=slot_ms + 30_000, short_delta_target_abs=0.35, asof_offset_ms=-5_000)
+    p24_r2 = _make_p0_regime_case(side="put", short_inst="BTC-8DEC26-45500-P", long_inst="BTC-8DEC26-43500-P", short_strike=45500, long_strike=43500, expiry_ms=r2_exp, now_ms=slot_ms + 90_000, short_delta_target_abs=0.24, asof_offset_ms=-5_000)
+    p24_r2["case_id"] = "cf_24_r2_put"
+    p24_r2["build"]["content_sha256"] = evidence_qual.canonical_case_content_sha256(p24_r2)
+    r2_root = tmp_path / "r2_sel"
+    r2_arch = archive_mod.Archive(r2_root)
+    r2_arch.write_new(f"cases/{slot_dt:%Y-%m-%d}/{slot_dt:%H}_put_{p35_r2['case_id']}.json.gz", gzip.compress(json.dumps(p35_r2).encode("utf-8")), at_ms=slot_ms + 31_000, kind="case")
+    r2_arch.write_new(f"cases/{slot_dt:%Y-%m-%d}/{slot_dt:%H}_put_{p24_r2['case_id']}.json.gz", gzip.compress(json.dumps(p24_r2).encode("utf-8")), at_ms=slot_ms + 91_000, kind="case")
+    rs_24 = selection_mod.round_sample(r2_root, r2_exp, "put", "r2", {}, {}, {})
+    assert rs_24["case_id"] == "cf_24_r2_put"
+
 
 # ===========================================================================
 # Group 3: D2 buffer SSOT + no false rejection of 0.42x EM legal candidate
@@ -594,6 +608,9 @@ def test_d2_buffer_ssot_consistency_and_042x_em_admission(tmp_path: Path) -> Non
     assert candidate_readings._band(-0.2, -0.1) == "inside"
     assert "0.24Δ" in unsuitable.B_BUFFER and "0.71" in unsuitable.B_BUFFER and "仅理论参考" in unsuitable.B_BUFFER
     assert "0.35Δ" not in unsuitable.B_BUFFER and "0.4 倍" not in unsuitable.B_BUFFER and "约 0.4" not in unsuitable.B_BUFFER
+    from tools import astra_path_stats_v1 as path_stats
+    assert "一次大亏约抵四次" not in (ROOT / "tools" / "astra_decision_path_v1.py").read_text(encoding="utf-8")
+    assert "历史 0.35Δ" in path_stats.SURVIVAL_NOTE_CN
     rulebook_txt = (ROOT / "tools" / "astra_player_rulebook.md").read_text(encoding="utf-8")
     assert "0.24Δ" in rulebook_txt and "0.71" in rulebook_txt
 

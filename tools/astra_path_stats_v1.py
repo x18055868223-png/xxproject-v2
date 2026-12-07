@@ -13,7 +13,7 @@ SOURCE = "16 号 §3.3–3.4；17 号 §4"
 # still untouched at this hour of the 08:00-to-08:00 cycle -> later touch % / beyond the short leg at expiry %
 SURVIVAL = ((12, {"put": (51, 23), "call": (52, 27)}), (16, {"put": (30, 13), "call": (32, 16)}),
             (20, {"put": (19, 9), "call": (23, 13)}), (26, {"put": (7, 3), "call": (10, 6)}))   # 26 = 02:00
-SURVIVAL_NOTE_CN = "08:00 建仓并于次日 08:00 交割、短腿 0.4σ 的路径统计（16 号 §3.3），其他建仓时点和距离只作近似"
+SURVIVAL_NOTE_CN = "历史 0.35Δ（短腿约 0.4σ）08:00 建仓并于次日 08:00 交割的路径统计（16 号 §3.3），仅供旧版样本参照，其他目标 Delta 与建仓时点不直接套用"
 TOUCH_NOTE_CN = "触及时距到期的小时数分档（16 号 §3.4，08:00 交割；方向 A，幅度 C）"
 
 

@@ -605,7 +605,7 @@ def _q2(frame: Mapping[str, Any], g: Mapping[str, Any], q1: Mapping[str, Any]) -
     if loss_btc is not None:
         lines.append(_line("保护腿处净亏", f"{loss_btc:.4f} BTC（约 {_usd(loss_usd)} 美元）"
                            + ("，再往下按 BTC 计还会增加" if g["side"] == "put" else "；按 USD 计封顶，按 BTC 计越过后递减"),
-                           "", "B · 17 号 §2.3（一次大亏约抵四次全额收信用）"))
+                           "", "B · 17 号 §2.3（单次保护腿处满亏显著高于单次全额净信用，以当期实测倍数为准）"))
     edge, payout = _num(market.get("edge_usd")), _num(market.get("market_payout_usd"))
     if edge is not None and payout is not None:
         lines.append(_line("市场估价", f"按两腿标记价，到期平均赔付约 {_usd(payout)} 美元；净收比它"
@@ -642,7 +642,7 @@ def _h(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, Any]:
                    if isinstance(w, Mapping) and isinstance(w.get("at_ms"), int) and not w.get("in_progress")), None)
     if window:
         lines.append(_line("检查点", f"{window.get('label_cn') or '高波动窗口'}（北京时间 {_bjt(window['at_ms'])}）之前检查一次"
-                           "；窗口前后短腿更早被触及（在这类时点建仓，2 小时内触及约 35%，其他时点约 26%）", "",
+                           "；窗口前后短腿更早被触及（历史 0.35Δ 样本：在这类时点建仓 2 小时内触及约 35%，其他时点约 26%）", "",
                            f"{B_CLOCK}；{B_BUSY_NOTE}"))
     ok, why = path_stats.daily_basis(clock)
     left = _num(clock.get("hours_to_expiry"))

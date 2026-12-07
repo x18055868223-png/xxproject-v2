@@ -436,7 +436,7 @@ def _evidence(step_id: str, steps: Mapping[str, Any]) -> list[dict[str, Any]]:
     elif step_id == "T":
         note = _line(steps, "T", "时段提示")
         items = [
-            None if note is None else _ev("busy_window_note", "高波动时段建仓更快被触及（2 小时内约 35% 对 26%；单一市场回测）",
+            None if note is None else _ev("busy_window_note", "高波动时段建仓更快被触及（历史 0.35Δ 样本：2 小时内约 35% 对 26%；单一市场回测）",
                                           _v(note), "B", "neutral", "22 号 §2.3（平均结果不更差；持有中的盯盘提示）"),
             _entry_hour_item(steps),
             _state_item(steps),
