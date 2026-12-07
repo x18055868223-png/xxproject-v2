@@ -39,9 +39,9 @@ YEAR_HOURS = 8760.0
 CYCLE_MS = 24 * HOUR_MS
 REF_WINDOW_MS = 60 * 60_000          # rows within the first hour of the expiry's 24-hour cycle
 NARROW_MOVES = unsuitable.NARROW_MOVES
-# D2 of the Decision Path writes this bound as a literal ("标准附近" below it, "较远" from it on);
-# mirrored here, keep the two equal.
-STANDARD_MOVES_MAX = 0.55
+# D2 of the Decision Path mirrors this bound ("标准附近" below it, "较远" from it on);
+# single source of truth defined in astra_unsuitable_v1.
+STANDARD_MOVES_MAX = unsuitable.STANDARD_MOVES_MAX
 WALLS_MAX_AGE_MS = decision_path.WALLS_MAX_AGE_MS
 IV_SOURCE_CN = {"deribit_mark_own_expiry": "本期 Deribit 标记 ATM IV",
                 "gexmonitor_term": "期限结构 ATM IV（gexmonitor）",

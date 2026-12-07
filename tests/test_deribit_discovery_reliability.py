@@ -86,11 +86,11 @@ def _book_payload(name: str, now_ms: int, delta: float, index_price: float = 100
         "state": "open",
         "timestamp": now_ms - 100,
         "index_price": index_price,
-        "mark_price": 0.012 if name.endswith(("-97000-P", "-103000-C")) else 0.004,
+        "mark_price": 0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.004,
         "mark_iv": 52.0,
         "greeks": {"delta": delta, "gamma": 0.0001, "vega": 10.0, "theta": -200.0, "rho": -0.3},
-        "bids": [[0.012 if name.endswith(("-97000-P", "-103000-C")) else 0.004, 2.0]],
-        "asks": [[0.014 if name.endswith(("-97000-P", "-103000-C")) else 0.005, 2.0]],
+        "bids": [[0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.004, 2.0]],
+        "asks": [[0.014 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.005, 2.0]],
     }
 
 
@@ -236,7 +236,7 @@ def test_negative_cache_429_preserves_good_side_aborts_storm_and_auto_recovers(t
     call15 = next(c for c in view15["candidates"] if c["side"] == "call")
     assert put15["status"] == "snapshot" and put15["formal_evidence_eligible"] is True
     assert call15["status"] == "snapshot" and call15["formal_evidence_eligible"] is True
-    assert call15["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-103000-C"
+    assert call15["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-104000-C"
     assert view15["discovery_status"]["capture_state"] == "COMPLETE"
 
 
@@ -752,9 +752,9 @@ def test_nov20_candidate_rotation_never_mislocks_new_contract_and_reproduces_sha
     spot_box = {"spot": 100_000.0}
 
     def on_ob(name, ts):
-        # Initially 103k-C is +0.35; when spot moves to 101k, make 104k-C +0.35 and 103k-C +0.48!
+        # Initially 104k-C is +0.26; when spot moves to 101k, make 105k-C +0.24 and 104k-C +0.42!
         if spot_box["spot"] > 100_500.0 and name.endswith("-C"):
-            d_map = {102000: 0.55, 103000: 0.48, 104000: 0.35, 105000: 0.25, 106000: 0.16}
+            d_map = {102000: 0.55, 103000: 0.48, 104000: 0.42, 105000: 0.24, 106000: 0.16}
             strike = int(name.split("-")[2])
             return {"result": _book_payload(name, ts, d_map.get(strike, 0.15), spot_box["spot"])}
         return None
@@ -766,7 +766,7 @@ def test_nov20_candidate_rotation_never_mislocks_new_contract_and_reproduces_sha
     )
     v0 = wb.refresh(now_ms=clock[0], record_daily=False)
     call0 = next(c for c in v0["candidates"] if c["side"] == "call")
-    assert call0["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-103000-C"
+    assert call0["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-104000-C"
 
     # Build a hand frozen on 103000-C, then AI Accepts 103000-C
     d = dossier.Dossiers(d_root, lambda: clock[0])
@@ -801,13 +801,13 @@ def test_nov20_candidate_rotation_never_mislocks_new_contract_and_reproduces_sha
               model="fixture-model-1.3", requested=requested_ms, decided=clock[0],
               configuration={"reasoning_effort": "fixture"})
 
-    # Candidate discovery rotates after Accept from 103000-C -> 104000-C
+    # Candidate discovery rotates after Accept from 104000-C -> 105000-C
     clock[0] += 305_000
     spot_box["spot"] = 101_000.0
     write_fmz(snaps, native_gate(ts=clock[0] - 1000), now=clock[0])
     v_rot = wb.refresh(now_ms=clock[0], record_daily=False)
     call_rot = next(c for c in v_rot["candidates"] if c["side"] == "call")
-    assert call_rot["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-104000-C"
+    assert call_rot["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-105000-C"
 
     with serving(wb) as base:
         service = post(base, wb)
@@ -835,19 +835,19 @@ def test_nov20_candidate_rotation_never_mislocks_new_contract_and_reproduces_sha
         assert len(refresh_results) >= 1
         assert masked == {"state": "LINK_UNVERIFIED", "reason": "public_quote_stale"}
 
-        # 4. Contract-frozen fix: while workbench STILL shows rotated 104000-C, refresh_quote refreshes ONLY
-        # exact accepted 103000-C into request_key slot without overwriting _current_view (stays 104000-C),
-        # and even a subsequent concurrent _current_view clear still locks exact 103000-C cleanly!
+        # 4. Contract-frozen fix: while workbench STILL shows rotated 105000-C, refresh_quote refreshes ONLY
+        # exact accepted 104000-C into request_key slot without overwriting _current_view (stays 105000-C),
+        # and even a subsequent concurrent _current_view clear still locks exact 104000-C cleanly!
         ref_ok = service("refresh_quote", {"dossier_id": hand.parent.parent.name, "hand_id": hand.name})
         assert ref_ok["state"] == "QUOTE_REFRESHED"
-        assert next(c for c in wb._current_view["candidates"] if c["side"] == "call")["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-104000-C"
+        assert next(c for c in wb._current_view["candidates"] if c["side"] == "call")["snapshot"]["contract"]["short_instrument"] == "BTC-23NOV26-105000-C"
         with wb._view_lock:
             wb._current_view["candidates"] = []  # simulate transient gap clearing _current_view before lock()
         recovered_race = tracking.link(d, hand, service, RULE)
         assert recovered_race["state"] == "SHADOW_LOCK_CREATED"
         assert recovered_race["lock_mode"] == "DELAYED_LOCK" and recovered_race["delayed_lock"] is True
         assert len(wb.locked_candidates.list()) == 1
-        assert wb.locked_candidates.detail(wb.locked_candidates.list()[0]["episode_id"])["episode"]["contract"]["short_instrument"] == "BTC-23NOV26-103000-C"
+        assert wb.locked_candidates.detail(wb.locked_candidates.list()[0]["episode_id"])["episode"]["contract"]["short_instrument"] == "BTC-23NOV26-104000-C"
         # Idempotent retry reuses the same receipt and never creates a second episode
         assert tracking._link_with_fresh_quote(d, hand, service, RULE) == recovered_race
         assert len(wb.locked_candidates.list()) == 1
@@ -1036,10 +1036,10 @@ def test_quote_delta_reuse_and_strict_freshness_invariants(tmp_path, monkeypatch
 
     v1 = wb.refresh(now_ms=clock[0], record_daily=False)
     assert v1["discovery_status"]["capture_state"] == "COMPLETE"
-    assert v1["candidates"][0]["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-97000-P"
-    assert v1["candidates"][1]["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-103000-C"
+    assert v1["candidates"][0]["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-96000-P"
+    assert v1["candidates"][1]["discovery"]["candidate"]["short_instrument"] == "BTC-23NOV26-104000-C"
     # _record_quote_books populated _delta_mem_cache with verified depth=5 quote legs
-    for quoted_leg in ("BTC-23NOV26-97000-P", "BTC-23NOV26-95000-P", "BTC-23NOV26-103000-C", "BTC-23NOV26-105000-C"):
+    for quoted_leg in ("BTC-23NOV26-96000-P", "BTC-23NOV26-94000-P", "BTC-23NOV26-104000-C", "BTC-23NOV26-106000-C"):
         assert quoted_leg in wb._delta_mem_cache
 
     # At T+270s, discovery is a 300s DataEngine cache hit while initial T=0 deltas (>120s) have expired;
@@ -1057,12 +1057,13 @@ def test_quote_delta_reuse_and_strict_freshness_invariants(tmp_path, monkeypatch
     assert v2["discovery_status"]["capture_state"] == "COMPLETE"
     disc_ob_legs = [p["instrument_name"] for _, path, p in wire_log if path == "/public/get_order_book" and p.get("depth") == 1]
     quote_ob_legs = [p["instrument_name"] for _, path, p in wire_log if path == "/public/get_order_book" and p.get("depth") == 5]
-    # Quoted legs (40s old) were reused by discovery instead of re-fetched on the wire
-    for quoted_leg in ("BTC-23NOV26-97000-P", "BTC-23NOV26-95000-P", "BTC-23NOV26-103000-C", "BTC-23NOV26-105000-C"):
+    # Quoted short legs (40s old) were reused by discovery instead of re-fetched on the wire
+    # (under 0.24Δ, long wings 94000-P / 106000-C sit outside the 10-strike short candidate range)
+    for quoted_leg in ("BTC-23NOV26-96000-P", "BTC-23NOV26-94000-P", "BTC-23NOV26-104000-C", "BTC-23NOV26-106000-C"):
         assert quoted_leg not in disc_ob_legs
-    assert len(disc_ob_legs) == 6  # 10 total short legs - 4 reused from live quote cache
+    assert len(disc_ob_legs) == 8  # 10 total short legs - 2 short legs (96000-P, 104000-C) reused from quote cache
     # Live 2-leg quotes STILL fetched fresh depth=5 books on the wire and kept identical candidate ranking
-    assert quote_ob_legs == ["BTC-23NOV26-97000-P", "BTC-23NOV26-95000-P", "BTC-23NOV26-103000-C", "BTC-23NOV26-105000-C"]
+    assert quote_ob_legs == ["BTC-23NOV26-96000-P", "BTC-23NOV26-94000-P", "BTC-23NOV26-104000-C", "BTC-23NOV26-106000-C"]
     assert v2["candidates"][0]["snapshot"]["candidate_id"] == v1["candidates"][0]["snapshot"]["candidate_id"]
     assert v2["candidates"][1]["snapshot"]["candidate_id"] == v1["candidates"][1]["snapshot"]["candidate_id"]
     assert v2["candidates"][0]["snapshot"]["contract"] == v1["candidates"][0]["snapshot"]["contract"]
@@ -1244,7 +1245,7 @@ def _build_frozen_accept_hand(
                 retry_after_ms=10_000,
             )
         res = orig_quote_tr(path, params)
-        if path == "public/get_order_book" and quote_bid_103k and params["instrument_name"].endswith("-103000-C"):
+        if path == "public/get_order_book" and quote_bid_103k and params["instrument_name"].endswith(("-103000-C", "-104000-C")):
             res = dict(res)
             res["bids"] = [[quote_bid_103k["bid"], 2.0]]
             res["asks"] = [[round(quote_bid_103k["bid"] + 0.002, 6), 2.0]]
@@ -1315,7 +1316,7 @@ def test_pending_lock_429_recovery_delayed_lock_and_idempotent_polls(tmp_path, m
     assert pending["state"] == "PENDING_LOCK"
     assert pending["deadline_ms"] == min(expiry, decided_ms + 60 * M)
     assert pending["decided_at_ms"] == decided_ms
-    assert pending["contract"]["short_instrument"] == "BTC-23NOV26-103000-C"
+    assert pending["contract"]["short_instrument"] == "BTC-23NOV26-104000-C"
     assert first["reason"] == "DERIBIT_HTTP_429"
     assert pending["last_failure_reason"] == "DERIBIT_HTTP_429"
     assert len(pending["attempts"]) >= 1 and all(
@@ -1421,7 +1422,7 @@ def test_pending_lock_rotation_persistent_missing_timeout_and_declared_validity(
     orig_case_a_tr = workbench.public_quote.public_transport
 
     def missing_103k_tr(path, params):
-        if path == "public/get_order_book" and params["instrument_name"].endswith("-103000-C"):
+        if path == "public/get_order_book" and params["instrument_name"].endswith("-104000-C"):
             raise discovery.DeribitPublicError(
                 "instrument_not_found",
                 "DERIBIT_ERROR 13020: instrument_not_found",
@@ -1431,7 +1432,7 @@ def test_pending_lock_rotation_persistent_missing_timeout_and_declared_validity(
 
     monkeypatch.setattr(workbench.public_quote, "public_transport", missing_103k_tr)
     clock[0] += 305_000
-    spot["spot"] = 101_000.0  # discovery rotates Call to 104000-C while decision accepted 103000-C
+    spot["spot"] = 101_000.0  # discovery rotates Call from 104000-C -> 105000-C while decision accepted 104000-C
     write_fmz(snaps, native_gate(ts=clock[0] - 1000), now=clock[0])
     wb.refresh(now_ms=clock[0], record_daily=False)
     with serving(wb) as base:
@@ -1580,7 +1581,7 @@ def test_nov26_27nov26_46_call_strikes_tail_pruning_and_zero_delta_cache():
     assert call1["candidate"]["short_instrument"] == "BTC-27NOV26-61000-C"
     assert call1["candidate"]["long_instrument"] == "BTC-27NOV26-63000-C"
     assert put1["status"] == "candidate"
-    assert put1["candidate"]["short_instrument"] == "BTC-27NOV26-60000-P"
+    assert put1["candidate"]["short_instrument"] == "BTC-27NOV26-59000-P"
     pop1 = call1["delta_population"]
     assert pop1["complete"] is True
     assert pop1["delta_missing_or_invalid"] == []

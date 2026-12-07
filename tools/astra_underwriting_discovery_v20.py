@@ -24,7 +24,7 @@ DERIBIT_BASE_URL = "https://www.deribit.com/api/v2"
 TARGET_HOURS = 24.0
 DEFAULT_WIDTH_USD = 2_000.0
 DEFAULT_QUANTITY_BTC = 1.0
-DEFAULT_SHORT_DELTA_TARGET_ABS = 0.35
+DEFAULT_SHORT_DELTA_TARGET_ABS = 0.24
 DEFAULT_SHORT_DELTA_MAX_ABS = 0.5
 DEFAULT_DELTA_MAX_AGE_MS = 300_000
 
@@ -1143,6 +1143,7 @@ def capture_public_deribit_discovery(
     captured_ts_ms: int | None = None,
     quantity_btc: float = DEFAULT_QUANTITY_BTC,
     width_usd: float = DEFAULT_WIDTH_USD,
+    short_delta_target_abs: float = DEFAULT_SHORT_DELTA_TARGET_ABS,
     transport: Callable | None = None,
     pacer: DeribitPacer | None = None,
     min_interval_s: float | None = None,
@@ -1172,6 +1173,7 @@ def capture_public_deribit_discovery(
     index_price = _number("index_price", index_result.get("index_price"), positive=True)
     quantity = _number("quantity_btc", quantity_btc, positive=True)
     width = _number("width_usd", width_usd, positive=True)
+    delta_target = _number("short_delta_target_abs", short_delta_target_abs, positive=True)
     selected_expiry = _selected_expiry(instruments, selection_clock_ms, TARGET_HOURS)
     ordered_names, short_names, short_counts, _side_lists = _ordered_short_candidates(
         instruments, selected_expiry, captured=selection_clock_ms,
@@ -1206,6 +1208,7 @@ def capture_public_deribit_discovery(
         capture_completed_ms,
         quantity_btc=quantity,
         width_usd=width,
+        short_delta_target_abs=delta_target,
         failed_names=failed_names,
     )
     put_ok = discovered["candidates"]["put"]["status"] == "candidate"

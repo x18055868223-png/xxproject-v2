@@ -1138,6 +1138,7 @@ def observed_versions() -> dict[str, str]:
             "level_rules": level_behaviour.RULES,
             # the AI player's rulebook and prompt (docs/opus/35); registered by the user before scoring
             "rulebook": player.RULEBOOK_VERSION, "player_prompt": player.PROMPT_VERSION,
+            "short_delta_target_abs": str(_module_attr("astra_underwriting_discovery_v20", "DEFAULT_SHORT_DELTA_TARGET_ABS")),
             "expiry_structure": f"{expiry_structure.SNAPSHOT_SCHEMA}+{expiry_structure.FLOW_SCHEMA}"}
 
 
@@ -1436,13 +1437,49 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
     new_cases: list[tuple[str, Mapping[str, Any]]] = []
     # Defer early-hour (<15m) single-side case freeze across PARTIAL, COMPLETE single-side, or
     # single-side fetch_case errors so a recovering partner inside <15m preserves <=60s pair skew.
-    existing_hour_sides = {s for s in ("put", "call") if f"{hour}|{s}" in state["cases"]}
+    def _case_target_delta(case_obj: Mapping[str, Any] | None) -> float | None:
+        sel = case_entry(case_obj, "L2.selection") if isinstance(case_obj, Mapping) else None
+        raw = sel.get("short_delta_target_abs") if isinstance(sel, Mapping) else None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+            return round(float(raw), 6)
+        return None
+
+    def _same_delta_target(a: Any, b: Any) -> bool:
+        if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+            return False
+        return abs(float(a) - float(b)) <= 1e-6
+
+    def _slot_already_frozen(slot_key: str, cur_target: Any) -> bool:
+        prev_entry = state["cases"].get(slot_key)
+        if not isinstance(prev_entry, Mapping):
+            return False
+        if cur_target is None or isinstance(cur_target, bool) or not isinstance(cur_target, (int, float)):
+            return True
+        prev_target = prev_entry.get("short_delta_target_abs")
+        if prev_target is None and isinstance(prev_entry.get("path"), str):
+            try:
+                p_path = archive.root / prev_entry["path"]
+                if p_path.is_file():
+                    prev_doc = json.loads(gzip.decompress(p_path.read_bytes()).decode("utf-8"))
+                    prev_target = _case_target_delta(prev_doc)
+                    if prev_target is not None and isinstance(prev_entry, dict):
+                        prev_entry["short_delta_target_abs"] = prev_target
+            except Exception:
+                prev_target = None
+        if prev_target is None:
+            return True
+        return _same_delta_target(prev_target, cur_target)
+
+    existing_hour_sides: set[str] = set()
     fetched_ok: list[tuple[str, str | None, Mapping[str, Any]]] = []
     fetch_errors: list[tuple[str | None, Exception]] = []
     for key, item in displayed.items():
         side, snap = item.get("side"), item["snapshot"]
         slot_key = f"{hour}|{side}"
-        if slot_key in state["cases"]:
+        cur_target = (item.get("discovery") or {}).get("short_delta_target_abs")
+        if _slot_already_frozen(slot_key, cur_target):
+            if side in {"put", "call"}:
+                existing_hour_sides.add(side)
             continue
         try:
             fetched_ok.append((key, side, fetch_case(snap["snapshot_id"])))
@@ -1469,9 +1506,14 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
                 credit = econ_c.get("net_credit_after_entry_fee_btc")
                 if isinstance(fee_c.get("delivery_fee_rule"), Mapping):
                     state["contracts"][key]["delivery_fee_rule"] = dict(fee_c["delivery_fee_rule"])
-            state["cases"][slot_key] = {"case_id": case["case_id"], "path": rel, "contract_key": key}
+            case_delta = _case_target_delta(case)
+            state["cases"][slot_key] = {
+                "case_id": case["case_id"], "path": rel, "contract_key": key,
+                **({"short_delta_target_abs": case_delta} if case_delta is not None else {}),
+            }
             state["contracts"][key]["cases"].append({"case_id": case["case_id"], "asof_ms": case.get("asof_ms"),
-                                                     "net_credit_after_fee_btc": credit, "path": rel})
+                                                     "net_credit_after_fee_btc": credit, "path": rel,
+                                                     **({"short_delta_target_abs": case_delta} if case_delta is not None else {})})
             new_cases.append((side, case))
             report["cases"] += 1
         for side, exc in fetch_errors:
@@ -1906,16 +1948,34 @@ def backfill_slot_cases(
         state.setdefault("cases", {})
         case_dir = root / "cases" / day
         existing_by_side: dict[str, tuple[dict[str, Any], str, Mapping[str, Any], int, int] | None] = {}
+        def _case_target(cobj: Mapping[str, Any] | None) -> float | None:
+            sel = case_entry(cobj, "L2.selection") if isinstance(cobj, Mapping) else None
+            raw = sel.get("short_delta_target_abs") if isinstance(sel, Mapping) else None
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                return round(float(raw), 6)
+            return None
+
         for side in provided_sides:
-            matches = sorted(case_dir.glob(f"{hh}_{side}_*.json.gz")) if case_dir.is_dir() else []
-            if len(matches) > 1:
-                raise ValueError(f"multiple existing {side} cases on disk for {day}T{hh}")
-            if len(matches) == 1:
-                disk_path = matches[0]
-                disk_rel = disk_path.relative_to(root).as_posix()
-                disk_case = json.loads(gzip.decompress(disk_path.read_bytes()).decode("utf-8"))
-                if not isinstance(disk_case, dict):
+            raw_matches = sorted(case_dir.glob(f"{hh}_{side}_*.json.gz")) if case_dir.is_dir() else []
+            inc_target = _case_target(validated[side])
+            parsed_matches: list[tuple[Path, dict[str, Any], float | None]] = []
+            for mp in raw_matches:
+                try:
+                    dc = json.loads(gzip.decompress(mp.read_bytes()).decode("utf-8"))
+                except Exception as exc:
+                    raise ValueError(f"corrupt existing {side} case on disk") from exc
+                if not isinstance(dc, dict):
                     raise ValueError(f"corrupt existing {side} case on disk")
+                parsed_matches.append((mp, dc, _case_target(dc)))
+            if inc_target is not None:
+                regime_matches = [m for m in parsed_matches if m[2] is None or abs(m[2] - inc_target) <= 1e-6]
+            else:
+                regime_matches = parsed_matches
+            if len(regime_matches) > 1:
+                raise ValueError(f"multiple existing {side} cases on disk for {day}T{hh}")
+            if len(regime_matches) == 1:
+                disk_path, disk_case, _ = regime_matches[0]
+                disk_rel = disk_path.relative_to(root).as_posix()
                 disk_contract = case_entry(disk_case, "L1.contract")
                 if not isinstance(disk_contract, Mapping):
                     raise ValueError(f"existing {side} case missing L1.contract")
@@ -1975,15 +2035,17 @@ def backfill_slot_cases(
             if existing_entry is not None:
                 disk_case, disk_rel, disk_contract, _, _ = existing_entry
                 final_cases[side] = disk_case
-                if slot_key not in state["cases"]:
+                if slot_key not in state["cases"] or (inc_target is not None and (state["cases"][slot_key] or {}).get("short_delta_target_abs") != inc_target):
                     state["cases"][slot_key] = {
                         "case_id": disk_case["case_id"],
                         "contract_key": f"{disk_contract['short_instrument']}|{disk_contract['long_instrument']}",
                         "path": disk_rel,
+                        **({"short_delta_target_abs": _case_target(disk_case)} if _case_target(disk_case) is not None else {}),
                     }
                     state_dirty = True
                 continue
             case = validated[side]
+            inc_target = _case_target(case)
             c = contracts_by_side[side]
             ckey = f"{c['short_instrument']}|{c['long_instrument']}"
             rel = f"cases/{day}/{hh}_{side}_{case['case_id']}.json.gz"
@@ -1992,6 +2054,7 @@ def backfill_slot_cases(
                 "case_id": case["case_id"],
                 "contract_key": ckey,
                 "path": rel,
+                **({"short_delta_target_abs": inc_target} if inc_target is not None else {}),
             }
             if ckey in (state.get("contracts") or {}):
                 rec_cases = state["contracts"][ckey].setdefault("cases", [])

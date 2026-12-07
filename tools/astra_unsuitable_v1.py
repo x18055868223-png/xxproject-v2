@@ -23,11 +23,17 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
+try:
+    from .astra_underwriting_discovery_v20 import DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS
+except ImportError:
+    from astra_underwriting_discovery_v20 import DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS
+
 SCHEMA = "unsuitable@0.2"   # 0.2: net-income veto, reasons without counterparty attribution, unknown fee (docs/opus/27, 28)
-# a standard 0.35 delta short leg sits near 0.4 expected moves (docs/opus/17 §3.2); "narrow" is
-# clearly closer than that (unvalidated, veto only). The Decision Path and the readings use this.
+# Under a simplified normal approx, 0.24Δ sits near 0.71 expected moves (descriptive reference only,
+# NOT a hard gate or guaranteed distance); "narrow" (< 0.25) remains veto-only.
 NARROW_MOVES = 0.25
-STANDARD_MOVES = 0.4
+STANDARD_MOVES = 0.71
+STANDARD_MOVES_MAX = 0.90
 STANDARD_WIDTH_USD = 2000.0
 # a protection leg whose bid/ask spread reaches this share of its mid: its mark may be unreliable
 WIDE_BOOK = 0.5
@@ -41,7 +47,7 @@ TRANSIENT_QUOTE_CODES = frozenset({"leg_book_time_skew", "short_book_stale_or_fu
 QUOTE_HOLD_MS = 180_000
 
 B_WARNING = "未验证，只作否决 · 13 号 / 17 号 §3.2（阈值为 2026-10-20 初值）"
-B_BUFFER = "距离 · 本期 ATM IV 折算；标准 0.35Δ 短腿约 0.4 倍（17 号 §3.2）；窄（< 0.25 倍）只作否决，阈值未验证"
+B_BUFFER = "距离 · 本期 ATM IV 折算；当前目标 0.24Δ 短腿正态近似约 0.71 倍（仅理论参考，非必然距离或准入门槛）；窄（< 0.25 倍）只作否决，阈值未验证"
 B_DATA = "口径 · 读数前提（不是研究结论）"
 B_RESERVATION = ("定义 · 保留价 = 两腿标记价差 + 费用（净收不低于市场估价的最低两腿毛信用）；把标记价当公允价是假设；"
                  "费用每腿封顶 min(0.0003, 12.5% × 腿价)，随成交价略有变化")
@@ -170,7 +176,7 @@ def buffer_item(dist_pct: float | None, ratio: float | None, move_pct: float | N
     dist, ratio, move = _num(dist_pct), _num(ratio), _num(move_pct)
     if dist is None:
         return None
-    clears = f"改为更远的短腿（约 {STANDARD_MOVES} 倍预期波动），或等价格离开后，这一项才解除"
+    clears = f"改为更远的短腿（当前目标 {STANDARD_DELTA_TARGET_ABS:.2f}Δ 理论近似约 {STANDARD_MOVES:.2f} 倍预期波动），或等价格离开后，这一项才解除"
     if dist < 0:
         inward = "上方" if side == "put" else "下方"
         return item("inside", "veto", "现价已越过短腿", f"短腿在现价{inward} {abs(dist):.2f}%",
@@ -179,7 +185,8 @@ def buffer_item(dist_pct: float | None, ratio: float | None, move_pct: float | N
         return None
     return item("narrow", "veto", "缓冲窄",
                 f"短腿距现价 {dist:.2f}%，约 {ratio:.2f} 倍到期前预期波动"
-                + (f"（±{move:.2f}%）" if move is not None else "") + f"；标准 0.35Δ 短腿约 {STANDARD_MOVES} 倍",
+                + (f"（±{move:.2f}%）" if move is not None else "")
+                + f"；当前目标 {STANDARD_DELTA_TARGET_ABS:.2f}Δ 短腿正态近似约 {STANDARD_MOVES:.2f} 倍（理论参考，非准入门槛）",
                 f"不到 {NARROW_MOVES} 倍预期波动的正常波动就会触及短腿；这个阈值未验证，只作否决", clears, B_BUFFER)
 
 

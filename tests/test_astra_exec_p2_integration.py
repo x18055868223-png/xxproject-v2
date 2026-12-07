@@ -3230,7 +3230,7 @@ def test_real_p5_latest_dossier_contract_case_file_l1_and_ai_hold_unknown_recove
     wb, arch_root, dossier_root, plan_r16, _s, _exp, _wc, _sync = p5_e2e._setup_nov26_workbench_and_archive(
         tmp_path / "p5_real", monkeypatch, clock=clock
     )
-    accept_put = p5_e2e._strict_p5_reply_text("## Accept / Put", short_strike=60_000, long_strike=58_000)
+    accept_put = p5_e2e._strict_p5_reply_text("## Accept / Put", short_strike=59_000, long_strike=57_000)
 
     with (
         p5_e2e._sse_mock_server(lambda _i, _b: {"status": 200, "text": accept_put}) as (llm_url, _calls),

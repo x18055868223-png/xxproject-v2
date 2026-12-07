@@ -705,7 +705,7 @@
         "workbench.current",
         "manual_review_packet"
       ],
-      "scope_contract": "Scope includes BTC, target24h expiry, width2000, quantity1, target_delta0.35 and max_delta0.5.",
+      "scope_contract": "Scope includes BTC, target24h expiry, width2000, quantity1, target_delta0.24 and max_delta0.5.",
       "usage_policies": {
         "default": {
           "ttl_ms": 300000,

@@ -79,9 +79,10 @@ _GAP_CN = {
     "walls_stale": "本期墙数据偏旧", "snapshot_gaps": "快照另有缺口", "quote_old": "报价超过 2 分钟",
     "snapshot": "没有冻结快照", "expired": "合约已到期",
 }
-# D2: a standard 0.35Δ short leg sits near 0.4 expected moves (docs/opus/17 §3.2); "narrow" is
-# clearly closer than that (unvalidated, veto only). One constant, defined in astra_unsuitable_v1.
+# D2: simplified normal approx for 0.24Δ sits near 0.71 expected moves (descriptive only, not a hard gate);
+# "narrow" (< 0.25) remains veto-only. Single source of truth in astra_unsuitable_v1.
 NARROW_MOVES = unsuitable.NARROW_MOVES
+STANDARD_MOVES_MAX = unsuitable.STANDARD_MOVES_MAX
 # Walls older than this are left out of D2 (D0 already says they are stale).
 WALLS_MAX_AGE_MS = 2 * 3_600_000
 _REGIME = {"POSITIVE_GAMMA_PINNING": ("正 Gamma，波动倾向收敛", "ok"), "POSITIVE_GAMMA": ("正 Gamma，波动倾向收敛", "ok"),
@@ -429,7 +430,7 @@ def _d2(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, Any]:
         buffer = {"code": "unknown", "cn": "未知", "tone": "warn"}
     elif ratio < NARROW_MOVES:
         buffer = {"code": "narrow", "cn": "窄", "tone": "bad"}
-    elif ratio < 0.55:
+    elif ratio < STANDARD_MOVES_MAX:
         buffer = {"code": "standard", "cn": "标准附近", "tone": ""}
     else:
         buffer = {"code": "wide", "cn": "较远", "tone": ""}     # a distance, not a reason to take the contract
@@ -441,8 +442,7 @@ def _d2(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, Any]:
         text = f"{buffer['cn']}：短腿在现价{outward if dist >= 0 else inward} {abs(dist):.2f}%"
         if ratio is not None and move is not None and g["iv"] is not None:
             text += f"，约 {ratio:.2f} 倍到期前预期波动（±{move:.2f}%，{g['iv_basis']} {g['iv']:.1f}%）"
-    lines = [_line("缓冲", text, buffer["tone"],
-                   "距离 · 本期 ATM IV 折算；标准 0.35Δ 短腿约 0.4 倍（17 号 §3.2）；窄（< 0.25 倍）只作否决，阈值未验证")]
+    lines = [_line("缓冲", text, buffer["tone"], unsuitable.B_BUFFER)]
     spot, short = g["spot"], g["short"]
     on_way, beyond = [], []
     if spot is not None and short is not None:

@@ -31,7 +31,7 @@ def test_p5_instruction_to_simulated_position_management(tmp_path, monkeypatch, 
     monkeypatch.setenv("ASTRA_PLAYER_USAGE_LEDGER", str(tmp_path / "shadow-usage.json"))
     slot, _, spot, _, _ = joint.p5_e2e._nov26_27nov26_chain()
     text = joint.p5_e2e._strict_p5_reply_text(
-        "## Accept / Put", short_strike=60_000, long_strike=58_000, require_outside_at_t0=True,
+        "## Accept / Put", short_strike=59_000, long_strike=57_000, require_outside_at_t0=True,
     )
     wb, d, archive, root, hand, episode, contract, clock, sync_market, _ = joint._make_real_p5_accept(
         tmp_path / "deal", monkeypatch, slot_0=slot, accept_put=text, tag="v211-p5",

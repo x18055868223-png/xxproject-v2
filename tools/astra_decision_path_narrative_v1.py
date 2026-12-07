@@ -408,7 +408,7 @@ def _evidence(step_id: str, steps: Mapping[str, Any]) -> list[dict[str, Any]]:
             _state_item(steps),
             _direction_item(steps),
             _pin_item(steps),
-            _ev("win_loss_asymmetry", "胜负不对称：一次大亏约抵四次全额收信用", _v(_line(steps, "Q2", "保护腿处净亏")),
+            _ev("win_loss_asymmetry", "胜负不对称：单次保护腿处满亏显著高于单次全额净信用（以当期实测倍数为准）", _v(_line(steps, "Q2", "保护腿处净亏")),
                 "B", "decline", "17 号 §2.3"),
         ]
     elif step_id == "D2":
@@ -417,7 +417,7 @@ def _evidence(step_id: str, steps: Mapping[str, Any]) -> list[dict[str, Any]]:
         spatial = _line(steps, "D2", "空间位置（周度 / 0DTE 墙）")
         items = [
             None if cushion is None else _ev(
-                "cushion_vs_standard", "缓冲按本期预期波动折算：标准 0.35Δ 短腿约 0.4 倍；窄（< 0.25 倍）只作否决，阈值未验证",
+                "cushion_vs_standard", "缓冲按本期预期波动折算：当前目标 0.24Δ 短腿正态近似约 0.71 倍（仅理论参考，非准入门槛）；窄（< 0.25 倍）只作否决，阈值未验证",
                 _v(cushion), "C", "decline" if code in {"narrow", "inside"} else "neutral", "17 号 §3.2；22 号"),
             _pin_item(steps),
             None if spatial is None else _ev("spatial_position", "周度 / 0DTE 墙构成的空间位置当作缓冲", _v(spatial), "X",

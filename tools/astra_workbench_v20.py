@@ -217,10 +217,17 @@ DISCOVERY_CAPTURE_SCOPE = {
     "target_hours": 24,
     "width_usd": 2000,
     "quantity_btc": 1,
-    "delta_target": 0.35,
+    "delta_target": discovery.DEFAULT_SHORT_DELTA_TARGET_ABS,
     "delta_max": 0.5,
     "capture_contract": "complete_delta_population@1",
 }
+
+
+def _delta_target_matches(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, (int, float)) or not isinstance(b, (int, float)):
+        return False
+    fa, fb = float(a), float(b)
+    return math.isfinite(fa) and math.isfinite(fb) and abs(fa - fb) <= 1e-6
 _REAL_DISCOVERY_PUBLIC_GET = discovery._public_get
 _REAL_QUOTE_PUBLIC_TRANSPORT = public_quote.public_transport
 _DELTA_CACHE_PRODUCT = "deribit.btc.option.greeks_oi.v1"
@@ -251,6 +258,7 @@ def _build_last_valid_summary(item: Mapping[str, Any], *, discovered_at_ms: int 
         "width_usd": contract.get("width_usd"),
         "quantity_btc": contract.get("quantity_btc"),
         "short_delta": disc.get("short_delta"),
+        "short_delta_target_abs": disc.get("short_delta_target_abs"),
         "short_delta_observed_at_ms": disc.get("short_delta_observed_at_ms"),
         "valid_at_ms": valid_at_ms,
         "discovered_at_ms": discovered_at_ms if isinstance(discovered_at_ms, int) else valid_at_ms,
@@ -2774,28 +2782,36 @@ class AstraWorkbench:
         disc_health = (health.get("products") or {}).get(data_projection.DISCOVERY)
         if isinstance(disc_health, Mapping):
             entries = list(disc_health.get("current") or [])
-            primary = [
+            contract_entries = [
                 e for e in entries
                 if isinstance(e.get("scope"), Mapping)
                 and (e["scope"] or {}).get("capture_contract") == "complete_delta_population@1"
             ]
-            if primary:
-                primary.sort(key=lambda e: int(e.get("observation_end_ms") or 0), reverse=True)
-                latest = primary[0]
+            primary = [
+                e for e in contract_entries
+                if _delta_target_matches((e["scope"] or {}).get("delta_target"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
+            ]
+            if primary or contract_entries:
                 fetch_st = self.data_engine.fetch_status(data_projection.DISCOVERY, scope=DISCOVERY_CAPTURE_SCOPE) or {}
                 p_rec = self.data_engine.read(
                     data_projection.DISCOVERY, now_ms=now_ms, usage="health", scope=DISCOVERY_CAPTURE_SCOPE,
                 )
                 p_vals = ((p_rec.get("content") or {}).get("values") or {}) if isinstance(p_rec, Mapping) else {}
-                ud = latest.get("usage_decision") or {}
-                p_status = "OK" if ud.get("status") == "USABLE" else str(ud.get("status") or disc_health.get("status"))
-                if p_status == "OK":
-                    uds = latest.get("usage_decisions") or {}
-                    if any(name != "health" and not item.get("can_use") for name, item in uds.items()):
-                        p_status = "USAGE_LIMITED"
                 updated_disc = dict(disc_health)
-                updated_disc["current"] = [latest]
-                updated_disc["status"] = p_status
+                if primary:
+                    primary.sort(key=lambda e: int(e.get("observation_end_ms") or 0), reverse=True)
+                    latest = primary[0]
+                    ud = latest.get("usage_decision") or {}
+                    p_status = "OK" if ud.get("status") == "USABLE" else str(ud.get("status") or disc_health.get("status"))
+                    if p_status == "OK":
+                        uds = latest.get("usage_decisions") or {}
+                        if any(name != "health" and not item.get("can_use") for name, item in uds.items()):
+                            p_status = "USAGE_LIMITED"
+                    updated_disc["current"] = [latest]
+                    updated_disc["status"] = p_status
+                else:
+                    updated_disc["current"] = []
+                    updated_disc["status"] = "MISSING"
                 updated_disc["capture_state"] = p_vals.get("capture_state") if isinstance(p_vals, Mapping) else None
                 updated_disc["next_retry_at_ms"] = fetch_st.get("next_retry_at_ms")
                 updated_disc["last_error_code"] = fetch_st.get("last_error_code")
@@ -3448,10 +3464,16 @@ class AstraWorkbench:
                 else:
                     item["formal_evidence_eligible"] = False
                     item["live_lock_eligible"] = False
-                    hist = _annotate_historical_summary(
-                        prior_last_valid.get(side),
-                        (item.get("review_gate") or {}).get("reasons") or [],
-                        finished_at_ms,
+                    prior_side = prior_last_valid.get(side)
+                    hist = (
+                        _annotate_historical_summary(
+                            prior_side,
+                            (item.get("review_gate") or {}).get("reasons") or [],
+                            finished_at_ms,
+                        )
+                        if isinstance(prior_side, Mapping)
+                        and _delta_target_matches(prior_side.get("short_delta_target_abs"), DISCOVERY_CAPTURE_SCOPE["delta_target"])
+                        else None
                     )
                     if hist is not None:
                         item["last_valid_candidate"] = hist
@@ -3712,10 +3734,17 @@ class AstraWorkbench:
 
     @staticmethod
     def _quote_hold_key(item: Mapping[str, Any]) -> tuple | None:
-        raw = ((item.get("discovery") or {}).get("candidate") or {}) if isinstance(item, Mapping) else {}
+        disc = item.get("discovery") if isinstance(item, Mapping) and isinstance(item.get("discovery"), Mapping) else {}
+        raw = (disc.get("candidate") or {}) if isinstance(disc, Mapping) else {}
         if not raw.get("short_instrument") or not raw.get("long_instrument"):
             return None
-        return (item.get("side"), raw["short_instrument"], raw["long_instrument"], raw.get("quantity_btc"))
+        return (
+            item.get("side"),
+            raw["short_instrument"],
+            raw["long_instrument"],
+            raw.get("quantity_btc"),
+            disc.get("short_delta_target_abs"),
+        )
 
     def _transient_quote_gap(self, item: Mapping[str, Any]) -> tuple[bool, list[str]]:
         """(only transient, codes) of a capture's quote problem; (False, []) for a good capture."""

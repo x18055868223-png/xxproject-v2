@@ -347,6 +347,10 @@ def _compute_configuration_id(
     req_pv = req_doc.get("prompt_version") or req_meta.get("prompt_version") or fallback_prompt_version
     sys_sha = req_doc.get("system_sha256")
     render_ver = req_meta.get("render_version") or meta.get("render_version")
+    raw_sdt = req_meta.get("short_delta_target_abs")
+    sdt_part: tuple[str, ...] = ()
+    if isinstance(raw_sdt, (int, float)) and not isinstance(raw_sdt, bool) and math.isfinite(float(raw_sdt)):
+        sdt_part = (f"delta:{float(raw_sdt):.4f}",)
     if sys_sha or render_ver:
         cog_ver = req_meta.get("cognitive_version") or meta.get("cognitive_version")
         params = req_doc.get("parameters") if isinstance(req_doc.get("parameters"), Mapping) else {}
@@ -359,8 +363,32 @@ def _compute_configuration_id(
             sys_sha,
             params.get("reasoning_effort"),
             bool(req_meta.get("include_cognitive_notes")),
+            *sdt_part,
         )
-    return seal.identity("cfg", req_pv, model)
+    return seal.identity("cfg", req_pv, model, *sdt_part)
+
+
+def _extract_source_short_delta_target(source: Mapping[str, Any], plan_block: Mapping[str, Any]) -> float | None:
+    vals: list[float] = []
+    for c in source.get("cases") or ():
+        if not isinstance(c, Mapping):
+            continue
+        try:
+            sel = seal.extract_case_entry(c, "L2.selection")
+        except Exception:
+            sel = None
+        sel_vals = sel.get("values") if isinstance(sel, Mapping) else None
+        raw = sel_vals.get("short_delta_target_abs") if isinstance(sel_vals, Mapping) else None
+        if raw is None and isinstance(sel_vals, Mapping) and isinstance(sel_vals.get("candidate"), Mapping):
+            raw = sel_vals["candidate"].get("short_delta_target_abs")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)) and float(raw) > 0:
+            vals.append(round(float(raw), 6))
+    if vals:
+        return vals[0]
+    p_raw = plan_block.get("short_delta_target_abs") if isinstance(plan_block, Mapping) else None
+    if isinstance(p_raw, (int, float)) and not isinstance(p_raw, bool) and math.isfinite(float(p_raw)) and float(p_raw) > 0:
+        return round(float(p_raw), 6)
+    return None
 
 
 def _frozen_evidence_dir_write(
@@ -410,6 +438,8 @@ def _frozen_evidence_dir_write(
             "evidence_source_sha256": src_sha,
             "plan": plan_block,
         }
+        if id_doc.get("short_delta_target_abs") is not None:
+            expected_doc["short_delta_target_abs"] = id_doc["short_delta_target_abs"]
         if slot_ms is not None:
             expected_doc["sample"] = "SCHEDULED"
             expected_doc["scheduled_at_ms"] = int(slot_ms)
@@ -437,6 +467,9 @@ def _frozen_evidence_dir_write(
         "cognitive_plugin": getattr(plugin, "name", "custom"),
         "cognitive_version": getattr(plugin, "version", "v2.2"),
     }
+    source_delta_target = _extract_source_short_delta_target(source, plan_block)
+    if source_delta_target is not None:
+        identity_doc["short_delta_target_abs"] = source_delta_target
     observed_reads = [
         c["read_at_ms"]
         for c in (source.get("cards") or [])
@@ -470,6 +503,8 @@ def _frozen_evidence_dir_write(
         "evidence_source_sha256": src_sha,
         "plan": plan_block,
     }
+    if source_delta_target is not None:
+        expected_doc["short_delta_target_abs"] = source_delta_target
     if slot_ms is not None:
         expected_doc["sample"] = "SCHEDULED"
         expected_doc["scheduled_at_ms"] = int(slot_ms)
@@ -547,6 +582,7 @@ def _collect_scheduled_market_cases(
     cases_by_side: dict[str, dict[str, Any]] = {}
     archive_sides: set[str] = set()
     wb_sides: set[str] = set()
+    exp_target = market_snap.resolve_expected_short_delta_target(plan_doc)
     slot_dt = dt.datetime.fromtimestamp(slot_ms / 1000.0, tz=dt.timezone.utc)
     if archive_root is not None:
         case_dir = Path(archive_root) / "cases" / slot_dt.date().isoformat()
@@ -602,6 +638,10 @@ def _collect_scheduled_market_cases(
                     contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
                     if contract_exp is not None and contract_exp != expiry_ms:
                         continue
+                    row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
+                    row_dt = row_disc.get("short_delta_target_abs")
+                    if row_dt is not None and (isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6):
+                        continue
                     sid = snap.get("snapshot_id")
                     if isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
                         wb_cand_ids.setdefault(side, sid)
@@ -621,6 +661,7 @@ def _collect_scheduled_market_cases(
                         target_expiry_ms=expiry_ms,
                         slot_ms=slot_ms,
                         now_ms=view_now_ms,
+                        expected_short_delta_target_abs=exp_target,
                     )
                     for abs_side, proof in proven_abs.items():
                         if abs_side not in cases_by_side:
@@ -656,6 +697,10 @@ def _collect_scheduled_market_cases(
                         contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
                         if contract_exp is not None and contract_exp != expiry_ms:
                             continue
+                        row_disc = row.get("discovery") if isinstance(row.get("discovery"), Mapping) else {}
+                        row_dt = row_disc.get("short_delta_target_abs")
+                        if row_dt is not None and (isinstance(row_dt, bool) or not isinstance(row_dt, (int, float)) or not math.isfinite(float(row_dt)) or abs(float(row_dt) - exp_target) > 1e-6):
+                            continue
                         sid = snap.get("snapshot_id")
                         if side in {"put", "call"} and isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
                             wb_cand_ids.setdefault(side, sid)
@@ -689,6 +734,7 @@ def _collect_scheduled_market_cases(
                     target_expiry_ms=expiry_ms,
                     slot_ms=slot_ms,
                     now_ms=eval_now_ms,
+                    expected_short_delta_target_abs=exp_target,
                 )
                 retry_absent = {s_k: p_v for s_k, p_v in wb_abs.items() if s_k not in wb_fallback_pair}
             qual_wb = market_snap.qualify_foreground_deal_pair(
@@ -1272,6 +1318,8 @@ def _advance_hand_locked(
         req_metadata["render_version"] = meta["render_version"]
     if meta.get("cognitive_spec_version"):
         req_metadata["cognitive_spec_version"] = meta["cognitive_spec_version"]
+    if meta.get("short_delta_target_abs") is not None:
+        req_metadata["short_delta_target_abs"] = meta["short_delta_target_abs"]
     request_payload = {
         "verdict_seal": seal.VERDICT_SEAL,
         "verdict_interface": instruction.INTERFACE,

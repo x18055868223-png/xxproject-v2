@@ -12,10 +12,29 @@ from typing import Any
 
 try:
     from . import astra_evidence_qual_v1 as evidence_qual
+    from . import astra_underwriting_discovery_v20 as discovery
 except ImportError:
     import astra_evidence_qual_v1 as evidence_qual
+    import astra_underwriting_discovery_v20 as discovery
 
 DEFAULT_DEAL_INPUT_PROFILE = "p0_strict@1"
+DEFAULT_SHORT_DELTA_TARGET_ABS = discovery.DEFAULT_SHORT_DELTA_TARGET_ABS
+
+
+def resolve_expected_short_delta_target(plan: Mapping[str, Any] | None = None) -> float:
+    """Resolve active regime target |Delta| from explicit plan override or discovery SSOT."""
+    if isinstance(plan, Mapping) and plan.get("short_delta_target_abs") is not None:
+        val = evidence_qual.finite_num(plan.get("short_delta_target_abs"))
+        if val is not None and 0.0 < val <= 1.0:
+            return float(val)
+    return float(discovery.DEFAULT_SHORT_DELTA_TARGET_ABS)
+
+
+def _target_matches(raw: Any, expected: float | None) -> bool:
+    if expected is None or raw is None:
+        return True
+    val = evidence_qual.finite_num(raw)
+    return val is not None and abs(val - float(expected)) <= 1e-6
 _SUPPORTED_DEAL_INPUT_PROFILES = frozenset({"p0_strict@1"})
 _UNSET = object()
 _CAPTURE_ERR_CODES = frozenset({
@@ -32,6 +51,7 @@ def extract_proven_absent_sides_from_view(
     slot_ms: int,
     now_ms: int,
     quote_hold_ms: int = evidence_qual.DEFAULT_DEAL_QUOTE_HOLD_MS,
+    expected_short_delta_target_abs: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Extract verified single-side market absence proofs from read-only `/api/workbench?view=full`.
 
@@ -57,6 +77,8 @@ def extract_proven_absent_sides_from_view(
     selected_expiry_ms = disc_obj.get("selected_expiry_ms")
     if type(selected_expiry_ms) is int and selected_expiry_ms != target_expiry_ms:
         return {}
+    if not _target_matches(disc_obj.get("short_delta_target_abs"), expected_short_delta_target_abs):
+        return {}
 
     cand_list = [c for c in (view.get("candidates") or []) if isinstance(c, Mapping)]
     disc_cands = disc_obj.get("candidates") if isinstance(disc_obj.get("candidates"), Mapping) else {}
@@ -66,6 +88,12 @@ def extract_proven_absent_sides_from_view(
     for side in ("put", "call"):
         item = next((c for c in cand_list if c.get("side") == side), None)
         disc_side = disc_cands.get(side) if isinstance(disc_cands.get(side), Mapping) else None
+        if isinstance(disc_side, Mapping) and not _target_matches(disc_side.get("short_delta_target_abs"), expected_short_delta_target_abs):
+            return {}
+        if isinstance(item, Mapping):
+            item_disc = item.get("discovery") if isinstance(item.get("discovery"), Mapping) else {}
+            if not _target_matches(item_disc.get("short_delta_target_abs"), expected_short_delta_target_abs):
+                return {}
         snap = item.get("snapshot") if isinstance(item, Mapping) and isinstance(item.get("snapshot"), Mapping) else None
         contract = snap.get("contract") if isinstance(snap, Mapping) and isinstance(snap.get("contract"), Mapping) else {}
         side_exp = (
@@ -171,6 +199,7 @@ def qualify_archive_single_side(
         if not isinstance(raw_p, str) or raw_p.strip() not in _SUPPORTED_DEAL_INPUT_PROFILES:
             return False
         eff_profile = raw_p.strip()
+    exp_target = resolve_expected_short_delta_target(plan)
     qual = evidence_qual.qualify_deal_case_pair(
         case if side == "put" else None,
         case if side == "call" else None,
@@ -181,6 +210,7 @@ def qualify_archive_single_side(
         require_live_fresh=True,
         input_profile=eff_profile,
         allow_single_side=True,
+        expected_short_delta_target_abs=exp_target,
     )
     return bool(qual.get("ok"))
 
@@ -266,6 +296,7 @@ def qualify_foreground_deal_pair(
                 "reason_codes": [f"{missing_side}_absent_unexplained"],
             }
 
+    exp_target = resolve_expected_short_delta_target(plan)
     qual = evidence_qual.qualify_deal_case_pair(
         present.get("put"),
         present.get("call"),
@@ -278,6 +309,7 @@ def qualify_foreground_deal_pair(
         require_l3=require_l3,
         input_profile=eff_profile,
         allow_single_side=single_side,
+        expected_short_delta_target_abs=exp_target,
     )
     if not qual.get("ok"):
         return {

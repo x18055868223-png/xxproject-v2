@@ -784,6 +784,16 @@ def _case_layer_values(case: Mapping[str, Any], ref: str) -> Mapping[str, Any] |
     return vals if isinstance(vals, Mapping) else None
 
 
+def _extract_case_short_delta_target(case: Mapping[str, Any]) -> tuple[bool, float | None]:
+    sel_vals = _case_layer_values(case, "L2.selection")
+    if sel_vals is None:
+        return False, None
+    raw = sel_vals.get("short_delta_target_abs")
+    if raw is None and isinstance(sel_vals.get("candidate"), Mapping):
+        raw = sel_vals["candidate"].get("short_delta_target_abs")
+    return True, finite_num(raw)
+
+
 def qualify_deal_case_pair(
     put_case: Mapping[str, Any] | None,
     call_case: Mapping[str, Any] | None,
@@ -801,6 +811,8 @@ def qualify_deal_case_pair(
     max_pair_skew_ms: int = DEFAULT_DEAL_PAIR_SKEW_MS,
     max_l3_age_ms: int = DEFAULT_DEAL_L3_MAX_AGE_MS,
     allow_single_side: bool = False,
+    expected_short_delta_target_abs: float | None = None,
+    require_short_delta_target: bool = False,
 ) -> dict[str, Any]:
     """Single-source qualification of target-expiry Put/Call native case(s)."""
     present_cases = [
@@ -828,9 +840,16 @@ def qualify_deal_case_pair(
     if now_ms is not None and not is_clock(now_ms):
         return {"ok": False, "reason_codes": ["invalid_now_ms"], "error": "now_ms must be a positive integer"}
 
+    expected_target = None
+    if expected_short_delta_target_abs is not None:
+        expected_target = finite_num(expected_short_delta_target_abs)
+        if expected_target is None or expected_target <= 0 or expected_target > 1.0:
+            return {"ok": False, "reason_codes": ["invalid_expected_short_delta_target"], "error": "expected_short_delta_target_abs invalid"}
+
     built_by_side: dict[str, int] = {}
     val_ts_by_side: dict[str, int] = {}
     contracts_by_side: dict[str, Mapping[str, Any]] = {}
+    delta_targets_by_side: dict[str, float] = {}
     val_floor_ms = (
         (slot_ms if min_valuation_at_slot else (slot_ms - quote_hold_ms))
         if (require_in_slot and slot_ms is not None)
@@ -886,6 +905,16 @@ def qualify_deal_case_pair(
             return {"ok": False, "reason_codes": [f"{side}_expiry_mismatch"], "error": f"{side} L1.contract expiry_ms mismatch"}
         if not clean_text(contract.get("short_instrument")) or not clean_text(contract.get("long_instrument")):
             return {"ok": False, "reason_codes": [f"{side}_missing_instruments"], "error": f"missing {side} contract instruments"}
+
+        sel_present, actual_target = _extract_case_short_delta_target(case)
+        if sel_present:
+            if actual_target is None or actual_target <= 0 or actual_target > 1.0:
+                return {"ok": False, "reason_codes": [f"{side}_invalid_short_delta_target"], "error": f"{side} L2.selection missing or invalid short_delta_target_abs"}
+            delta_targets_by_side[side] = actual_target
+            if expected_target is not None and abs(actual_target - expected_target) > 1e-6:
+                return {"ok": False, "reason_codes": [f"{side}_short_delta_target_mismatch"], "error": f"{side} short_delta_target_abs {actual_target} != expected {expected_target}"}
+        elif require_short_delta_target and expected_target is not None:
+            return {"ok": False, "reason_codes": [f"{side}_missing_short_delta_target"], "error": f"{side} missing L2.selection short_delta_target_abs"}
 
         quote = _case_layer_values(case, "L2.quote")
         if not isinstance(quote, Mapping):
@@ -973,6 +1002,8 @@ def qualify_deal_case_pair(
     if "put" in contracts_by_side and "call" in contracts_by_side:
         if contracts_by_side["put"]["expiry_ms"] != contracts_by_side["call"]["expiry_ms"]:
             return {"ok": False, "reason_codes": ["pair_expiry_mismatch"], "error": "pair L1.contract expiry_ms mismatch"}
+        if "put" in delta_targets_by_side and "call" in delta_targets_by_side and abs(delta_targets_by_side["put"] - delta_targets_by_side["call"]) > 1e-6:
+            return {"ok": False, "reason_codes": ["pair_short_delta_target_mismatch"], "error": "pair L2.selection short_delta_target_abs mismatch"}
         if abs(built_by_side["put"] - built_by_side["call"]) > max_pair_skew_ms:
             return {"ok": False, "reason_codes": ["pair_built_skew_exceeded"], "error": "pair built_at_ms skew exceeds 60s"}
         if abs(val_ts_by_side["put"] - val_ts_by_side["call"]) > max_pair_skew_ms:

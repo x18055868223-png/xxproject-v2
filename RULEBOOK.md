@@ -28,7 +28,7 @@ The program derives instrument legs, candidate facts, M1 monitoring cadence and 
 
 ## 2. Underlying & Inverse Liability Math (`astra_commercial_math_v17.py` / `astra_exec_contracts_v1.py`)
 
-- **Instruments**: Deribit BTC-settled European options expiring at the next `08:00 UTC` (`settlement_period` in `day`, `week`, or `month` — including Friday weekly and month-end expiries that are Deribit's sole next-`08:00 UTC` listings), OTM short leg (`|Δ| ≈ 0.35`, `|Δ| ≤ 0.50`, fresh within 5m) paired with protective long wing `2,000 USD` further OTM (`Put: K_l < K_s < S`, `Call: S < K_s < K_l`). Contracts meeting the next-`08:00 UTC` expiry window are never blocked solely for `week`/`month` tags.
+- **Instruments**: Deribit BTC-settled European options expiring at the next `08:00 UTC` (`settlement_period` in `day`, `week`, or `month` — including Friday weekly and month-end expiries that are Deribit's sole next-`08:00 UTC` listings), OTM short leg (`|Δ| ≈ 0.24` — MEBO-OPT authorized migration from historical `0.35`, nearest listed strict-OTM contract and NOT a hard Delta cap, `|Δ| ≤ 0.50`, fresh within 5m) paired with protective long wing `2,000 USD` further OTM (`Put: K_l < K_s < S`, `Call: S < K_s < K_l`). Contracts meeting the next-`08:00 UTC` expiry window are never blocked solely for `week`/`month` tags.
 - **Native Inverse Payoff (for executed quantity $q$ BTC and official 30m TWAP delivery $S_T > 0$)**:
   - **Put**: $L_P = q \cdot \min(W, \max(0, K_s - S_T)) / S_T$
   - **Call**: $L_C = q \cdot \min(W, \max(0, S_T - K_s)) / S_T$

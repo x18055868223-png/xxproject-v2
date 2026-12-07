@@ -3,8 +3,10 @@ from copy import deepcopy
 from typing import Any, Mapping
 
 if __package__:
+    from . import astra_underwriting_discovery_v20 as discovery
     from . import astra_underwriting_v20 as core
 else:
+    import astra_underwriting_discovery_v20 as discovery
     import astra_underwriting_v20 as core
 
 BRIDGE = "fmz.bridge.snapshots.v1"
@@ -160,10 +162,22 @@ def candidate_manifest(engine, payload: Mapping[str, Any], fact: Mapping[str, An
                                     data_state="OK" if risk.get("support_verified") else "INVALID"))
     discovery_ts = _clock(discovered.get("captured_ts_ms"))
     if discovery_ts is not None:
+        d_target = discovered.get("short_delta_target_abs")
+        d_max = discovered.get("short_delta_max_abs")
+        d_width = discovered.get("width_usd")
+        d_qty = discovered.get("quantity_btc")
+        d_hours = discovered.get("target_hours")
+        d_scope = {
+            "asset": "BTC",
+            "target_hours": int(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) and float(d_hours).is_integer() else (float(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) else 24),
+            "width_usd": int(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) and float(d_width).is_integer() else (float(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) else 2000),
+            "quantity_btc": int(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) and float(d_qty).is_integer() else (float(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) else 1),
+            "delta_target": round(float(d_target), 6) if isinstance(d_target, (int, float)) and not isinstance(d_target, bool) else discovery.DEFAULT_SHORT_DELTA_TARGET_ABS,
+            "delta_max": round(float(d_max), 6) if isinstance(d_max, (int, float)) and not isinstance(d_max, bool) else discovery.DEFAULT_SHORT_DELTA_MAX_ABS,
+        }
         records.append(engine.ingest(DISCOVERY, discovered, observation_end_ms=discovery_ts,
                                     retrieved_at_ms=None, ingested_at_ms=now,
-                                    scope={"asset": "BTC", "target_hours": 24, "width_usd": 2000,
-                                           "quantity_btc": 1, "delta_target": .35, "delta_max": .5}))
+                                    scope=d_scope))
     critical = {BOOK: "candidate_quote", "deribit.btc.option.instrument.v1": "contract_definition",
                 "deribit.btc.index.v1": "candidate_quote", "deribit.btc.option.fee_schedule.v1": "underwriting_accounting",
                 "risk.astra.frozen_mu.reference.v1": "underwriting_accounting"}

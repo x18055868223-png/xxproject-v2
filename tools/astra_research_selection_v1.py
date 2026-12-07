@@ -195,10 +195,14 @@ def halves_same_sign(values: Sequence[tuple[float, str]]) -> bool | None:
 
 # ---------------------------------------------------------------- samples
 
-def _slot_case(root: Path, slot_ms: int, side: str) -> dict[str, Any] | None:
-    """The case of this hour and side. The archive freezes one per hour; should a reset state have
-    frozen two, the earliest freeze inside the window wins (file names sort by case_id, not by time).
-    Unreadable files count as missing; verify() reports the files themselves."""
+def _slot_case(
+    root: Path,
+    slot_ms: int,
+    side: str,
+    *,
+    expected_short_delta_target_abs: float | None = None,
+) -> dict[str, Any] | None:
+    """The case of this hour and side. Filter by target delta if multiple regimes froze inside the hour."""
     hour = dt.datetime.fromtimestamp(slot_ms / 1000, dt.timezone.utc)
     cases = []
     for path in sorted((root / "cases" / hour.strftime("%Y-%m-%d")).glob(f"{hour.strftime('%H')}_{side}_*.json.gz")):
@@ -206,6 +210,14 @@ def _slot_case(root: Path, slot_ms: int, side: str) -> dict[str, Any] | None:
             cases.append(load_case(path))
         except Exception:
             continue
+    if expected_short_delta_target_abs is not None and len(cases) > 1:
+        matched = [
+            c for c in cases
+            if isinstance((case_entry(c, "L2.selection") or {}).get("short_delta_target_abs"), (int, float))
+            and abs(float(case_entry(c, "L2.selection")["short_delta_target_abs"]) - float(expected_short_delta_target_abs)) <= 1e-6
+        ]
+        if matched:
+            cases = matched
     built = (lambda c: (c.get("build") or {}).get("built_at_ms"))
     timed = [c for c in cases if isinstance(built(c), int)]
     inside = [c for c in timed if slot_ms <= built(c) <= slot_ms + ENTRY_LOOKBACK_MS]

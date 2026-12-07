@@ -8,6 +8,11 @@ import gzip
 import io
 import json
 
+try:
+    from . import astra_underwriting_discovery_v20 as _discovery
+except ImportError:
+    import astra_underwriting_discovery_v20 as _discovery
+
 
 def gzip_json(value, *, compresslevel=1):
     """Serialize without materializing a second full JSON string/byte pair."""
@@ -129,11 +134,19 @@ def workbench_page(reading):
                 e for e in entries
                 if isinstance(e, dict) and isinstance(e.get("scope"), dict)
                 and e["scope"].get("capture_contract") == "complete_delta_population@1"
+                and isinstance(e["scope"].get("delta_target"), (int, float))
+                and not isinstance(e["scope"].get("delta_target"), bool)
+                and abs(float(e["scope"]["delta_target"]) - _discovery.DEFAULT_SHORT_DELTA_TARGET_ABS) <= 1e-6
             ]
+            has_contract_entry = any(
+                isinstance(e, dict) and isinstance(e.get("scope"), dict)
+                and e["scope"].get("capture_contract") == "complete_delta_population@1"
+                for e in entries
+            )
             if primary:
                 primary.sort(key=lambda e: int(e.get("observation_end_ms") or 0), reverse=True)
                 first = primary[0]
-        if first is None and entries:
+        if first is None and entries and not (product_id == "deribit.btc.discovery.current.v1" and has_contract_entry):
             dict_entries = [e for e in entries if isinstance(e, dict)]
             first = max(dict_entries, key=lambda e: int(e.get("observation_end_ms") or 0)) if dict_entries else None
         products[product_id] = {
