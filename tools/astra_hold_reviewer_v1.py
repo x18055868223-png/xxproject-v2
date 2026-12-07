@@ -596,8 +596,7 @@ def _review_active_episode_locked(
             now_ms=now_ms,
         )
     cond_plan = sealed["condition_plan"] or {}
-    c_text, c_clauses = seal.parse_frozen_c_clauses(cond_plan.get("accepted_conditions"))
-    frozen_c_ids = {cl["id"] for cl in c_clauses}
+    c_text, frozen_c_ids = seal.extract_frozen_c_ids(cond_plan.get("accepted_conditions"))
     cond_sha = str(sealed["condition_sha256"])
 
     es_fill_ms = episode.m1_entry_at_ms or episode.entry_closed_at_ms
@@ -768,23 +767,12 @@ def _review_active_episode_locked(
             "unavailable — cannot authorize discretionary REVOKE solely from spot/touch)."
         )
     obs_note = f"\nUnverified Observational Note (non-authoritative):\n{clean_extra_ev}\n" if clean_extra_ev else ""
-    ordered_ids = sorted(frozen_c_ids, key=seal.c_clause_sort_key)
-    valid_ids_str = ", ".join(ordered_ids) if ordered_ids else "NONE"
-    non_explicit_map = [
-        f"{cl['id']}={cl['marker']}"
-        for cl in c_clauses
-        if cl.get("marker") and cl["marker"].upper() != cl["id"]
-    ]
-    clause_mapping_note = f"; Clause Mapping: {', '.join(non_explicit_map)}" if non_explicit_map else ""
-    if len(c_clauses) >= 2 and any(not cl.get("marker") for cl in c_clauses):
-        rendered_c_text = "\n".join(f"[{cl['id']}] {cl['text']}" for cl in c_clauses)
-    else:
-        rendered_c_text = c_text or "NONE"
+    valid_ids_str = ", ".join(sorted(frozen_c_ids)) if frozen_c_ids else "NONE"
     prompt_body = (
         f"Episode: {episode.episode_id} ({episode.short_instrument} / {episode.long_instrument})\n"
         f"Side: {episode.side}, Short Strike: {episode.short_strike_usd}, Spot: {spot_usd}\n"
         f"Position Scope: {position_scope}, Touch Status: {touch_eval['status']}\n"
-        f"Original C Clauses (Valid IDs: {valid_ids_str}{clause_mapping_note}):\n{rendered_c_text}\n"
+        f"Original C Clauses (Valid IDs: {valid_ids_str}):\n{c_text or 'NONE'}\n"
         f"Qualified Post-ES Incremental Evidence:\n{inc_facts_text}\n"
         f"{obs_note}"
     )

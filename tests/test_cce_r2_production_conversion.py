@@ -1,4 +1,4 @@
-"""Round 4 verification: P5 C-clause identity, p0_strict@1.2 deterministic cognitive assistance, and A0+ isolation."""
+"""Round 4/5 verification: P5 structural boundary preservation, p0_strict@1.2 deterministic assistance, and A0+ isolation."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -37,150 +37,77 @@ def _utc_ms(y: int, m: int, d: int, hh: int, mm: int, ss: int = 0) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Part 1 (Category A): P5 C-Clause Identity & End-to-End Hold/Coordinator/Policy
+# Part 1 (Category A — Deferred Clause Splitting): Structural Boundary & E2E
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("raw_conditions", "expected_ids", "expected_markers"),
-    [
-        # Explicit C1..C4 forms (space, colon, CJK bracket, CJK adjacent, lowercase, C(1))
-        (
-            "C1 冻结不利。\nC2 核心理由。\nC3 不确定性。\nC4 独立证伪。",
-            ["C1", "C2", "C3", "C4"],
-            ["C1", "C2", "C3", "C4"],
-        ),
-        (
-            "C1：冻结不利。C2：核心理由。C3：不确定性。C4：独立证伪。",
-            ["C1", "C2", "C3", "C4"],
-            ["C1", "C2", "C3", "C4"],
-        ),
-        (
-            "【C1 冻结不利】详情。【C2 核心理由】详情。【C3 不确定性】详情。【C4 证伪】详情。",
-            ["C1", "C2", "C3", "C4"],
-            ["C1", "C2", "C3", "C4"],
-        ),
-        (
-            "c1冻结不利事实明显。c2核心理由足够充分。c3不确定性明确标注。c4越界前可观测证伪。",
-            ["C1", "C2", "C3", "C4"],
-            ["c1", "c2", "c3", "c4"],
-        ),
-        (
-            "C(1) 冻结不利事实完整。\nC(2) 核心持续承担理由。\nC(3) 关键不确定性标注。\nC(4) 独立前置可观测证伪。",
-            ["C1", "C2", "C3", "C4"],
-            ["C(1)", "C(2)", "C(3)", "C(4)"],
-        ),
-        # Unlabelled homogeneous sequential ordinals: (1)..(4), （1）..（4）, mixed ()/（）, 1)..4), 1. .. 3.
-        (
-            "C（独立）：(1) 冻结时最强已知不利事实与容忍范围；(2) 核心持续承担理由及原因；(3) 关键来源/时钟/覆盖不确定性；(4) 独立于M1的可观测证伪事实。",
-            ["C1", "C2", "C3", "C4"],
-            ["(1)", "(2)", "(3)", "(4)"],
-        ),
-        (
-            "（1）冻结时最强已知不利事实。\n（2）核心持续承担理由说明。\n（3）关键来源与时钟不确定性。\n（4）越界前可观测证伪事实。",
-            ["C1", "C2", "C3", "C4"],
-            ["（1）", "（2）", "（3）", "（4）"],
-        ),
-        (
-            "1) 冻结最强不利与容忍：余量充足；2) 持续承担核心理由：流向背离；3) 来源/时钟不确定性：OBSERVED_ALIGNED；4) 独立于M1可观测证伪：转卖时重审。",
-            ["C1", "C2", "C3", "C4"],
-            ["1)", "2)", "3)", "4)"],
-        ),
-        (
-            "1. 冻结时最强不利事实充分。\n2. 核心持续承担理由充分。\n3. 关键来源与时钟不确定性。\n4. 独立前置可观测证伪事实。",
-            ["C1", "C2", "C3", "C4"],
-            ["1.", "2.", "3.", "4."],
-        ),
-        (
-            "1、冻结时最强不利事实充分。\n2、核心持续承担理由充分。\n3、关键来源与时钟不确定性。",
-            ["C1", "C2", "C3"],
-            ["1、", "2、", "3、"],
-        ),
-        # List/Sequence inputs: full explicit, unlabelled, and partial explicit labels
-        (
-            ["C1 冻结不利。", "C2 核心理由。", "C3 不确定性。", "C4 独立证伪。"],
-            ["C1", "C2", "C3", "C4"],
-            ["C1", "C2", "C3", "C4"],
-        ),
-        (
-            ["冻结时不利事实完整", "核心持续承担理由完整", "关键不确定性标注完整", "独立证伪事实完整"],
-            ["C1", "C2", "C3", "C4"],
-            ["", "", "", ""],
-        ),
-        (
-            ["C1: 第一项不利事实", "第二项核心理由", "第三项不确定性", "第四项证伪"],
-            ["C1", "C2", "C3", "C4"],
-            ["C1", "", "", ""],
-        ),
-    ],
-)
-def test_parse_frozen_c_clauses_valid_formats(
-    raw_conditions: Any,
-    expected_ids: list[str],
-    expected_markers: list[str],
-) -> None:
-    c_text, clauses = seal.parse_frozen_c_clauses(raw_conditions)
-    assert [c["id"] for c in clauses] == expected_ids
-    assert [c["marker"] for c in clauses] == expected_markers
-    _, ids = seal.extract_frozen_c_ids(raw_conditions)
-    assert ids == set(expected_ids)
-    # Verbatim preservation: concatenated slices match original text (up to boundary whitespace)
-    if isinstance(raw_conditions, str):
-        assert c_text == raw_conditions.strip()
-    assert all(c["text"] for c in clauses)
+def test_heuristic_c_clause_parser_reverted_and_structural_boundary() -> None:
+    """Confirm heuristic clause splitting is cleanly removed rather than masking financial-instruction@2."""
+    assert not hasattr(seal, "parse_frozen_c_clauses")
+    # financial-instruction@2 exposes `conditions` as a single unstructured string
+    schema_obj = instruction.schema({"put-1": {}})
+    accept_branch = schema_obj["properties"]["verdict"]["anyOf"][0]
+    assert accept_branch["properties"]["conditions"]["type"] == "string"
 
 
 @pytest.mark.parametrize(
     ("raw_conditions", "expected_ids"),
     [
-        # Inline cross-references must NOT collapse or invent extra clauses
-        ("（1）冻结时不利事实较明显。（2）核心理由见 C4 复核。（3）不确定性说明在此。（4）独立前置证伪事实。", ["C1", "C2", "C3", "C4"]),
-        # Forward sentence-start C4 cross-ref inside C2 must still keep C1..C4 contiguous
-        ("C1 已知最强不利事实与容忍。C2 核心理由。C4 见下文。C3 关键不确定性说明。C4 独立于 M1 可观测证伪。", ["C1", "C2", "C3", "C4"]),
-        # Bogus / out-of-range tokens C0, C01, C99, C2026, C100BTC
-        ("保持净买，见 C0、C01、C99、C2026 与 C100BTC 说明，无其他条款。", ["C1"]),
-        ("C1：冻结不利事实充分。\nC99：超出合法范围的编号。", ["C1"]),
-        # Micro inline enumeration (< _MIN_ORDINAL_SEG_CHARS) must NOT split
-        ("注意：(1)价；(2)流；(3)锚。", ["C1"]),
-        # Long preamble trailing list (>= 45% preamble) must NOT falsely become C1/C2
+        # Unlabelled prose with shared preamble + trailer stays ONE indivisible whole-responsibility C1
         (
-            "这是一段持续承担条件主陈述，要求现货主动流维持正向且短腿外侧保持足够余量，并结合到期隐含波动和同口径锚点迁移做审慎复核，提示：",
-            ["C1"],
+            "独立持续承担条件C（独立于机械M1，仅启动独立复核）："
+            "（1）冻结时最强已知不利事实与容忍范围；"
+            "（2）核心持续承担理由及原因；"
+            "（3）关键来源、时钟或覆盖不确定性；"
+            "（4）独立于M1、越界前可观测证伪事实。"
+            "共同约束：任一条件下不得越权豁免。",
+            {"C1"},
         ),
-        (
-            "这是一段持续承担条件主陈述，要求现货主动流维持正向且短腿外侧保持足够余量，并结合到期隐含波动和同口径锚点迁移做审慎复核。(1) 补充观察时间；(2) 补充回填标记。",
-            ["C1"],
-        ),
-        # Nested (1)/(2) sublists inside (4) or inside (1) (both sentence and semicolon boundaries)
-        (
-            "（1）冻结时最强不利事实完整说明。（2）核心持续承担理由完整说明。（3）关键来源与时钟不确定性。（4）越界前证伪：(1) 剩余余量持续收缩；(2) 现货流转为同向净卖。",
-            ["C1", "C2", "C3", "C4"],
-        ),
-        (
-            "（1）冻结不利事实包括：(1) 盘中余量偏窄；(2) 历史曾深穿。（2）核心持续承担理由完整说明。（3）关键来源与时钟不确定性。（4）越界前可观测证伪事实。",
-            ["C1", "C2", "C3", "C4"],
-        ),
-        # Nested sub-bullets (a)/(b)/①/② and decimal numbers
-        (
-            "（1）冻结时不利事实完整，要求维持 1.5 倍尺度及 2.0 小时稳定。（2）核心承担理由包括 ①余量优势；②价流背离。（3）不确定性说明。（4）前置证伪：(a) 余量收缩；(b) 现货转卖。",
-            ["C1", "C2", "C3", "C4"],
-        ),
-        # Inline parenthetical cross-references mid-sentence
-        ("若触发见(1)与见(2)所述情形，启动人工复核。", ["C1"]),
-        # Mismatched brackets like (1） should not match ordinal pair
-        ("（1) 非匹配括号开头。（2) 第二条内容。", ["C1"]),
-        # Empty / NOT_RECORDED / None / bool / invalid dict type
-        ("NOT_RECORDED", []),
-        ("", []),
-        ([None, True, False, "", "NOT_RECORDED"], []),
-        ({"C1": "冻结不利", "C2": "理由"}, []),
-        # Historical unlabelled plain prose keeps C1 compatibility
-        ("Exit mechanically via M1.", ["C1"]),
+        # Explicit C1..C4 labels
+        ("C1：冻结不利。C2：核心理由。C3：不确定性。C4：独立证伪。", {"C1", "C2", "C3", "C4"}),
+        # Explicit skipped IDs (C1, C2, C4 omitting C3; C2, C3 without C1) MUST NOT be silently dropped or renumbered
+        ("C1 冻结不利。C2 核心理由。C4 独立证伪。", {"C1", "C2", "C4"}),
+        ("C2 核心理由。C3 不确定性。", {"C2", "C3"}),
+        # Sequence compatibility preserves explicit or positional IDs
+        (["冻结不利", "核心理由", "不确定性", "独立证伪"], {"C1", "C2", "C3", "C4"}),
+        # Empty / NOT_RECORDED / invalid dict stay rejected
+        ("NOT_RECORDED", set()),
+        ("", set()),
+        ({"C1": "冻结不利", "C2": "理由"}, set()),
+        ("Exit mechanically via M1.", {"C1"}),
     ],
 )
-def test_parse_frozen_c_clauses_counterexamples_and_compat(raw_conditions: Any, expected_ids: list[str]) -> None:
-    _, clauses = seal.parse_frozen_c_clauses(raw_conditions)
-    assert [c["id"] for c in clauses] == expected_ids
+def test_extract_frozen_c_ids_preserves_identity_and_shared_constraints(
+    raw_conditions: Any,
+    expected_ids: set[str],
+) -> None:
+    c_text, ids = seal.extract_frozen_c_ids(raw_conditions)
+    assert ids == expected_ids
+    if isinstance(raw_conditions, str) and expected_ids:
+        assert c_text == raw_conditions.strip()
+
+
+def test_build_entry_decision_basis_preserves_full_text_and_shared_preamble() -> None:
+    """Verify entry_decision_basis keeps verbatim shared preambles, constraints, and trailers intact."""
+    prose_conds = (
+        "独立持续承担条件C（独立于机械M1，仅启动独立复核）："
+        "（1）冻结不利；（2）核心理由；（3）不确定性；（4）独立前置证伪。"
+        "共同边界：M1与P5保持双通道独立。"
+    )
+    basis = player_review.build_entry_decision_basis(
+        hand_id="hand_basis_verbatim",
+        episode_id="ep_basis_verbatim",
+        initial_decision={"attempt_id": "att_1", "judgment": {"side": "put", "comparison": "cmp", "put_counter": "cnt"}},
+        frozen_condition={
+            "contract": {"side": "put", "short_strike_usd": 58_000, "long_strike_usd": 56_000, "expiry_ms": 1_800_000_000_000},
+            "invalidation": "new_entry",
+            "check_clock": {"interval_ms": 300_000},
+            "accepted_conditions": prose_conds,
+            "historical_facts": "hist",
+        },
+    )
+    assert basis["C"] == {"C1": prose_conds}
+    assert basis["valid_condition_ids"] == ["M1", "C1", "H1", "S1"]
 
 
 def _extract_ann_json(doc: dict[str, Any]) -> dict[str, Any]:
@@ -195,37 +122,42 @@ def _extract_ann_json(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_real_repo_fixtures_and_strict_malformed_json_rejection() -> None:
-    """Verify real fixture conditions parsing & preserve strict rejection of R1 ord04 malformed JSON."""
+    """Verify real fixture identity preservation & strict rejection of R1 ord04 malformed JSON."""
     fdir = ROOT / "tests" / "fixtures"
-    # Sample-1: list[str] C1..C4
+    # Sample-1: list[str] explicit C1..C4
     s1 = _extract_ann_json(
         json.loads((fdir / "financial_verdict_incidents" / "sample-1" / "reply.json").read_text(encoding="utf-8"))
     )
-    _, c1 = seal.parse_frozen_c_clauses(s1["condition_plan"]["accepted_conditions"])
-    assert [c["id"] for c in c1] == ["C1", "C2", "C3", "C4"]
+    _, ids1 = seal.extract_frozen_c_ids(s1["condition_plan"]["accepted_conditions"])
+    assert ids1 == {"C1", "C2", "C3", "C4"}
 
-    # Sample-2: single-str (1)/(2)/(3)/(4)
+    # Sample-2: single-str (1)/(2)/(3)/(4) preserves full verbatim text as whole-responsibility C1
     s2 = _extract_ann_json(
         json.loads((fdir / "financial_verdict_incidents" / "sample-2" / "reply.json").read_text(encoding="utf-8"))
     )
-    _, c2 = seal.parse_frozen_c_clauses(s2["condition_plan"]["accepted_conditions"])
-    assert [c["id"] for c in c2] == ["C1", "C2", "C3", "C4"]
+    raw_s2 = s2["condition_plan"]["accepted_conditions"]
+    c_text_s2, ids2 = seal.extract_frozen_c_ids(raw_s2)
+    assert ids2 == {"C1"}
+    assert c_text_s2 == raw_s2.strip()
 
-    # Legacy dict replies remain strictly rejected (return empty set)
+    # Legacy dict-only replies fail closed cleanly without dict-coercion
     for bad_name in ("sample-1/fresh_reply.json", "sample-1/v205_reply.json", "sample-2/fresh_reply.json"):
         bad_doc = _extract_ann_json(
             json.loads((fdir / "financial_verdict_incidents" / bad_name).read_text(encoding="utf-8"))
         )
-        _, bad_c = seal.parse_frozen_c_clauses(bad_doc["condition_plan"]["accepted_conditions"])
-        assert bad_c == []
+        # On e890ef4 dict is not a Sequence/str, so extract_frozen_c_ids returns empty set
+        if isinstance(bad_doc["condition_plan"]["accepted_conditions"], dict):
+            _, bad_ids = seal.extract_frozen_c_ids(bad_doc["condition_plan"]["accepted_conditions"])
+            assert bad_ids == set()
 
-    # 2026-11-29 / 2026-11-30 plain unlabelled paragraphs retain C1 backward compatibility
+    # 2026-11-29 / 2026-11-30 plain unlabelled paragraphs retain C1 compatibility
     hist_plans = sorted((fdir / "historical_dossiers_20261129_1201").rglob("condition_plan.json"))
     assert len(hist_plans) == 2
     for hp in hist_plans:
         cp_hist = json.loads(hp.read_text(encoding="utf-8"))
-        _, c_hist = seal.parse_frozen_c_clauses(cp_hist["accepted_conditions"])
-        assert [c["id"] for c in c_hist] == ["C1"]
+        c_hist_txt, ids_hist = seal.extract_frozen_c_ids(cp_hist["accepted_conditions"])
+        assert ids_hist == {"C1"}
+        assert c_hist_txt == cp_hist["accepted_conditions"].strip()
 
     # Malformed unescaped quote JSON (R1 ord04 failure pattern) must STILL be strictly rejected
     bad_raw = '{"verdict":{"action":"Accept","candidate":"put-1","m1":"new_entry","ard":{"depends":false},"conditions":"(1) 不利","strongest_counter":"x","rationale":"覆盖口径凭据"已知"测试"}}'
@@ -240,13 +172,14 @@ def _read_revoke_body(hand_dir: Path, review_id: str) -> dict[str, Any]:
 
 
 def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path) -> None:
-    """E2E: unlabelled (1)..(4) prose -> hold_reviewer prompt -> verify_p5_revoke_evidence -> Coordinator -> Policy."""
+    """E2E: unlabelled (1)..(4) prose with shared preamble -> whole-responsibility C1 REVOKE -> Coordinator -> Policy."""
     now_ms = _utc_ms(2026, 12, 7, 16, 10, 0)
     expiry_ms = now_ms + 8 * HOUR
     es_fill_ms = now_ms - 5 * MINUTE
 
     prose_conds = (
-        "独立持续承担条件C：（1）冻结时正面承担的最强已知不利事实与容忍范围：短腿外侧余量仅0.35EM；"
+        "独立持续承担条件C（独立于机械M1，仅启动独立复核）："
+        "（1）冻结时正面承担的最强已知不利事实与容忍范围：短腿外侧余量仅0.35EM；"
         "（2）核心持续承担理由及原因：现货12h流未转恶化；"
         "（3）关键来源、时钟或覆盖不确定性：现货量价为OBSERVED_ALIGNED；"
         "（4）独立于M1、越界前可观测证伪事实：同口径4h现货流转向下行净卖。"
@@ -254,8 +187,8 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
     dos_root = tmp_path / "dos"
     hand_dir = _build_direct_sealed_hand(
         dos_root,
-        dossier_id="D_P5_C4",
-        hand_id="hand_c4_e2e",
+        dossier_id="D_P5_C1",
+        hand_id="hand_c1_e2e",
         side="put",
         short_inst="BTC-TEST-58000-P",
         long_inst="BTC-TEST-56000-P",
@@ -265,7 +198,7 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         decided_at_ms=now_ms - 10 * MINUTE,
         spot_usd=60_000,
     )
-    bundle_dir = hand_dir / "responses" / "att_hand_c4_e2e"
+    bundle_dir = hand_dir / "responses" / "att_hand_c1_e2e"
     cp_obj = json.loads((bundle_dir / "condition_plan.json").read_text(encoding="utf-8"))
     cp_obj["accepted_conditions"] = prose_conds
     cp_bytes = seal.encode(cp_obj)
@@ -276,12 +209,12 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
     (hand_dir / "decision.json").write_bytes(seal.encode(seal.decision_projection(att_obj)))
     cp_before = (bundle_dir / "condition_plan.json").read_bytes()
     cond_sha = seal.sha(cp_before)
-    p5_ep_id = seal.identity("episode", "D_P5_C4", "hand_c4_e2e", "att_hand_c4_e2e", cond_sha)
+    p5_ep_id = seal.identity("episode", "D_P5_C1", "hand_c1_e2e", "att_hand_c1_e2e", cond_sha)
 
-    # Verify SSOT delegation in player_review.build_entry_decision_basis
+    # Basis preserves complete verbatim text + shared preamble
     basis = player_review.build_entry_decision_basis(
-        hand_id="hand_c4_e2e",
-        episode_id="ep_c4",
+        hand_id="hand_c1_e2e",
+        episode_id="ep_c1",
         initial_decision={"attempt_id": "att_sealed", "judgment": {"side": "put", "comparison": "cmp", "put_counter": "cnt"}},
         frozen_condition={
             "contract": {"side": "put", "short_strike_usd": 58_000, "long_strike_usd": 56_000, "expiry_ms": expiry_ms},
@@ -291,16 +224,16 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
             "historical_facts": "hist",
         },
     )
-    assert list(basis["C"].keys()) == ["C1", "C2", "C3", "C4"]
-    assert basis["valid_condition_ids"] == ["M1", "C1", "C2", "C3", "C4", "H1", "S1"]
+    assert basis["C"] == {"C1": prose_conds}
+    assert basis["valid_condition_ids"] == ["M1", "C1", "H1", "S1"]
 
     def _mk_ep() -> contracts.EpisodeState:
         return contracts.EpisodeState(
-            episode_id="ep_c4",
+            episode_id="ep_c1",
             env="LIVE",
             subaccount_id="sub-1",
-            dossier_id="D_P5_C4",
-            hand_id="hand_c4_e2e",
+            dossier_id="D_P5_C1",
+            hand_id="hand_c1_e2e",
             p5_episode_id=p5_ep_id,
             side="put",
             short_instrument="BTC-TEST-58000-P",
@@ -339,21 +272,21 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         }
     ]
 
-    mode = {"c_ids": ["C4"], "c_basis": "C4 falsified [E_FLOW_4H]"}
+    mode = {"c_ids": ["C1"], "c_basis": "C1 (4) 4h现货流转向下行净卖 [E_FLOW_4H]"}
 
     def _script(body):
         args = json.dumps({
             "verdict": "REVOKE",
             "affected_conditions": list(mode["c_ids"]),
             "key_facts": {"min_buffer_usd": "0", "path_summary": "exact touch 58000", "c_basis": mode["c_basis"]},
-            "public_reply": "revoke on C4",
+            "public_reply": "revoke on C1",
         })
-        item = {"type": "function_call", "id": "fc_c4", "status": "completed", "call_id": "call_c4", "name": "deliver_hold_verdict", "arguments": args}
+        item = {"type": "function_call", "id": "fc_c1", "status": "completed", "call_id": "call_c1", "name": "deliver_hold_verdict", "arguments": args}
         return [_response_event("response.created", body), _done(item, 0), _response_event("response.completed", body, [item])]
 
     with _responses_server(_script) as (ep_url, posted):
         cfg = {"endpoint": ep_url, "api_key": "k", "model": "deepseek-v4-pro", "timeout_s": 5}
-        # 1) Exact touch + qualified E_FLOW_4H + C4 -> REVOKE authorized end-to-end
+        # 1) Exact touch + qualified E_FLOW_4H + C1 -> REVOKE authorized end-to-end with verbatim prompt
         res_ok = hold_reviewer.review_active_episode(
             episode=_mk_ep(),
             hand_dir=hand_dir,
@@ -367,12 +300,13 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         assert res_ok["status"] == "AI_REVOKE_AUTHORIZED"
         user_msg = (hand_dir / "reviews" / res_ok["review_id"] / "input.md").read_text(encoding="utf-8")
         assert posted[-1][1]["input"] == user_msg
-        assert "Valid IDs: C1, C2, C3, C4; Clause Mapping: C1=（1）, C2=（2）, C3=（3）, C4=（4）" in user_msg
-        assert prose_conds in user_msg  # Raw text kept verbatim
+        assert "Original C Clauses (Valid IDs: C1):" in user_msg
+        assert "Clause Mapping:" not in user_msg
+        assert prose_conds in user_msg  # Full verbatim shared preamble + (1)..(4)
 
-        # Verify Coordinator & Policy consume this exact C4 revoke
+        # Verify Coordinator & Policy consume this C1 revoke cleanly
         p5c, _ = coord_mod._parse_direct_sealed_hand_contract(
-            dossier_dir=dos_root / "dossiers" / "D_P5_C4",
+            dossier_dir=dos_root / "dossiers" / "D_P5_C1",
             hand_dir=hand_dir,
         )
         assert p5c is not None
@@ -381,7 +315,7 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         rkind, rreason = exec_policy.classify_p5_revoke_for_episode(p5c, _mk_ep())
         assert (rkind, rreason) == ("EXIT", "AI_REVOKE")
 
-        # 2) Valid C4 ID WITHOUT touch STILL cannot authorize REVOKE (recognized ID != exit eligibility)
+        # 2) Valid C1 ID WITHOUT touch STILL cannot authorize REVOKE
         res_no_touch = hold_reviewer.review_active_episode(
             episode=_mk_ep(),
             hand_dir=hand_dir,
@@ -395,7 +329,7 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         assert res_no_touch["status"] == "AI_REVOKE_UNVERIFIED"
         assert _read_revoke_body(hand_dir, res_no_touch["review_id"])["unverified_reason"] == "short_strike_touch_unconfirmed"
 
-        # 2b) Touch confirmed + valid C4 ID WITHOUT qualified evidence STILL fails
+        # 2b) Touch confirmed + valid C1 ID WITHOUT qualified evidence STILL fails
         res_no_qual = hold_reviewer.review_active_episode(
             episode=_mk_ep(),
             hand_dir=hand_dir,
@@ -409,55 +343,25 @@ def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path
         assert res_no_qual["status"] == "AI_REVOKE_UNVERIFIED"
         assert _read_revoke_body(hand_dir, res_no_qual["review_id"])["unverified_reason"] == "missing_qualified_c_clause_evidence"
 
-        # 3) Non-existent clause ID C5 MUST fail
-        mode["c_ids"] = ["C5"]
-        mode["c_basis"] = "C5 broken [E_FLOW_4H]"
-        res_bad_id = hold_reviewer.review_active_episode(
-            episode=_mk_ep(),
-            hand_dir=hand_dir,
-            index_points=[(es_fill_ms + MINUTE, 58_000.0)],
-            llm_config=cfg,
-            spot_usd=D("58000"),
-            qualified_evidence=qual_ev,
-            clock=lambda: now_ms + 2_000,
-            recheck_episode=_mk_ep,
-        )
-        assert res_bad_id["status"] == "AI_REVOKE_UNVERIFIED"
-        assert _read_revoke_body(hand_dir, res_bad_id["review_id"])["unverified_reason"] == "affected_condition_not_in_frozen_c"
-
-        # 4) Numeric sorting order C1..C10 + unlabelled list[str] [C#] prompt rendering in hold_reviewer
-        assert sorted({"C1", "C10", "C2", "C3"}, key=seal.c_clause_sort_key) == ["C1", "C2", "C3", "C10"]
-        list_conds = [f"条款说明第{i}项内容完整" for i in range(1, 11)]
-        cp_obj2 = dict(cp_obj, accepted_conditions=list_conds)
-        cp_bytes2 = seal.encode(cp_obj2)
-        (bundle_dir / "condition_plan.json").write_bytes(cp_bytes2)
-        att_obj2 = dict(att_obj, verdict_sha256=seal.verdict_digest(hand_dir, att_obj, cp_bytes2))
-        (bundle_dir / "attempt.json").write_bytes(seal.encode(att_obj2))
-        (hand_dir / "decision.json").write_bytes(seal.encode(seal.decision_projection(att_obj2)))
-        mode["c_ids"] = ["C10"]
-        mode["c_basis"] = "C10 falsified [E_FLOW_4H]"
-        res_c10 = hold_reviewer.review_active_episode(
-            episode=_mk_ep(),
-            hand_dir=hand_dir,
-            index_points=[(es_fill_ms + MINUTE, 58_000.0)],
-            llm_config=cfg,
-            spot_usd=D("58000"),
-            qualified_evidence=qual_ev,
-            clock=lambda: now_ms + 3_000,
-            recheck_episode=_mk_ep,
-        )
-        assert res_c10["status"] == "AI_REVOKE_AUTHORIZED"
-        user_msg_c10 = (hand_dir / "reviews" / res_c10["review_id"] / "input.md").read_text(encoding="utf-8")
-        assert "Valid IDs: C1, C2, C3, C4, C5, C6, C7, C8, C9, C10)" in user_msg_c10
-        assert "[C10] 条款说明第10项内容完整" in user_msg_c10
-
-        # Restore original prose_conds seal so post-block check remains meaningful
-        (bundle_dir / "condition_plan.json").write_bytes(cp_before)
-        (bundle_dir / "attempt.json").write_bytes(seal.encode(att_obj))
-        (hand_dir / "decision.json").write_bytes(seal.encode(seal.decision_projection(att_obj)))
+        # 3) Citing unindexed clause IDs (C4 or C5) against whole-responsibility C1 MUST fail closed
+        for bad_cid in ("C4", "C5"):
+            mode["c_ids"] = [bad_cid]
+            mode["c_basis"] = f"{bad_cid} broken [E_FLOW_4H]"
+            res_bad_id = hold_reviewer.review_active_episode(
+                episode=_mk_ep(),
+                hand_dir=hand_dir,
+                index_points=[(es_fill_ms + MINUTE, 58_000.0)],
+                llm_config=cfg,
+                spot_usd=D("58000"),
+                qualified_evidence=qual_ev,
+                clock=lambda: now_ms + (2_000 if bad_cid == "C4" else 3_000),
+                recheck_episode=_mk_ep,
+            )
+            assert res_bad_id["status"] == "AI_REVOKE_UNVERIFIED"
+            assert _read_revoke_body(hand_dir, res_bad_id["review_id"])["unverified_reason"] == "affected_condition_not_in_frozen_c"
 
     # Sealed condition_plan.json bytes untouched!
-    assert (hand_dir / "responses" / "att_hand_c4_e2e" / "condition_plan.json").read_bytes() == cp_before
+    assert (hand_dir / "responses" / "att_hand_c1_e2e" / "condition_plan.json").read_bytes() == cp_before
 
 
 def test_p5_historical_c1_revoke_backward_compatibility(tmp_path: Path) -> None:
