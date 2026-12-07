@@ -1048,58 +1048,89 @@ def test_five_state_freeze_crash_recovery_os_race_and_v21_compat(
         assert res_cor["status"] == "DELIVERY_UNKNOWN_FENCED", (fname, res_cor)
 
     # 6) 2-process OS race + V2.1 check_plan_compatibility / settle_due / audit_record compat
-    with _responses_server(lambda body: (time.sleep(0.25), _script(body, side="put", rule="new_entry"))[1]) as (mp_url, mp_posted):
-        dos_mp = tmp_path / "dos_mp_v224"
-        env = dict(os.environ)
-        env.update({"LLM_API_KEY": "test-key", "LLM_BASE_URL": mp_url, "LLM_MODEL": "gpt-test", "PYTHONPATH": str(ROOT)})
-        cmd = [
-            sys.executable, str(ROOT / "tools" / "astra_deal_runner_v1.py"),
-            "--root", str(dos_mp), "--archive", str(arch), "--workbench-url", "none",
-            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
-        ]
-        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        o1, e1 = p1.communicate(timeout=30)
-        o2, e2 = p2.communicate(timeout=30)
-        assert p1.returncode == 0, f"p1: {o1} {e1}"
-        assert p2.returncode == 0, f"p2: {o2} {e2}"
-        assert len(mp_posted) == 1
-        decs = list((dos_mp / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
-        assert len(decs) == 1
-        v22_hand = decs[0].parent
+    max_r = max(int(put_ok["build"]["built_at_ms"]), int(call_ok["build"]["built_at_ms"]))
+    mock_pts = [[max_r - 180_000, 62_000.0], [max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
+    with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+        with _responses_server(lambda body: (time.sleep(0.25), _script(body, side="put", rule="new_entry"))[1]) as (mp_url, mp_posted):
+            dos_mp = tmp_path / "dos_mp_v224"
+            env = dict(os.environ)
+            env.update({
+                "LLM_API_KEY": "test-key",
+                "LLM_BASE_URL": mp_url,
+                "LLM_MODEL": "gpt-test",
+                "ASTRA_DERIBIT_PUBLIC_URL": d_url,
+                "PYTHONPATH": str(ROOT),
+            })
+            cmd = [
+                sys.executable, str(ROOT / "tools" / "astra_deal_runner_v1.py"),
+                "--root", str(dos_mp), "--archive", str(arch), "--workbench-url", "none",
+                "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            ]
+            p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            o1, e1 = p1.communicate(timeout=30)
+            o2, e2 = p2.communicate(timeout=30)
+            assert p1.returncode == 0, f"p1: {o1} {e1}"
+            assert p2.returncode == 0, f"p2: {o2} {e2}"
+            assert len(mp_posted) == 1
+            decs = list((dos_mp / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
+            assert len(decs) == 1
+            v22_hand = decs[0].parent
 
-        # Check V2.1 compatibility on 16:00Z/08:00Z official slot: check_plan_compatibility, settle_due, & audit_record
-        official_plan = json.loads(OFFICIAL_PLAN_PATH.read_text(encoding="utf-8"))
-        compat_slot = int(official_plan["effective_at_ms"])
-        compat_expiry = compat_slot + int(official_plan["expiry_offset_ms"])
-        compat_dt = dt.datetime.fromtimestamp(compat_expiry / 1000.0, tz=dt.timezone.utc)
-        compat_did = f"Deribit_BTC_{compat_dt:%Y%m%dT%H%M%SZ}"
-        compat_hid = seal.identity("hand", "Deribit", "BTC", compat_expiry, "SCHEDULED", compat_slot)
-        c_put = _make_p0_case(
-            side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
-            short_strike=58_000, long_strike=56_000, expiry_ms=compat_expiry, now_ms=compat_slot,
-        )
-        c_call = _make_p0_case(
-            side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
-            short_strike=66_000, long_strike=68_000, expiry_ms=compat_expiry, now_ms=compat_slot,
-        )
-        _, cc_put = _make_case_and_card(
-            side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
-            short_strike=58_000, long_strike=56_000, expiry_ms=compat_expiry, now_ms=compat_slot, spot_usd=62_000,
-        )
-        _, cc_call = _make_case_and_card(
-            side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
-            short_strike=66_000, long_strike=68_000, expiry_ms=compat_expiry, now_ms=compat_slot, spot_usd=62_000,
-        )
-        cc_put["case_id"] = c_put["case_id"]
-        cc_call["case_id"] = c_call["case_id"]
-        dos_compat = tmp_path / "dos_compat"
-        h_compat = deal_runner._frozen_evidence_dir_write(
-            dos_compat, dossier_id=compat_did, hand_id=compat_hid, expiry_ms=compat_expiry,
-            source={"cases": [c_put, c_call], "cards": [cc_put, cc_call], "received_at_ms": compat_slot},
-            plugin=cognitive.get_plugin("default_v1"), now_ms=compat_slot + 1_000,
-            slot_ms=compat_slot, plan_doc=official_plan,
-        )
+            # Check V2.1 compatibility on 16:00Z/08:00Z official slot: check_plan_compatibility, settle_due, & audit_record
+            official_plan = json.loads(OFFICIAL_PLAN_PATH.read_text(encoding="utf-8"))
+            compat_slot = int(official_plan["effective_at_ms"])
+            compat_expiry = compat_slot + int(official_plan["expiry_offset_ms"])
+            compat_dt = dt.datetime.fromtimestamp(compat_expiry / 1000.0, tz=dt.timezone.utc)
+            compat_did = f"Deribit_BTC_{compat_dt:%Y%m%dT%H%M%SZ}"
+            compat_hid = seal.identity("hand", "Deribit", "BTC", compat_expiry, "SCHEDULED", compat_slot)
+            c_put = _make_p0_case(
+                side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+                short_strike=58_000, long_strike=56_000, expiry_ms=compat_expiry, now_ms=compat_slot,
+            )
+            c_call = _make_p0_case(
+                side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+                short_strike=66_000, long_strike=68_000, expiry_ms=compat_expiry, now_ms=compat_slot,
+            )
+            _, cc_put = _make_case_and_card(
+                side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+                short_strike=58_000, long_strike=56_000, expiry_ms=compat_expiry, now_ms=compat_slot, spot_usd=62_000,
+            )
+            _, cc_call = _make_case_and_card(
+                side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+                short_strike=66_000, long_strike=68_000, expiry_ms=compat_expiry, now_ms=compat_slot, spot_usd=62_000,
+            )
+            cc_put["case_id"] = c_put["case_id"]
+            cc_call["case_id"] = c_call["case_id"]
+            cc_put["read_at_ms"] = int(c_put["build"]["built_at_ms"])
+            cc_call["read_at_ms"] = int(c_call["build"]["built_at_ms"])
+            cc_put["levels"] = []
+            cc_call["levels"] = []
+            compat_max_r = max(cc_put["read_at_ms"], cc_call["read_at_ms"])
+            dos_compat = tmp_path / "dos_compat"
+            h_compat = deal_runner._frozen_evidence_dir_write(
+                dos_compat, dossier_id=compat_did, hand_id=compat_hid, expiry_ms=compat_expiry,
+                source={
+                    "cases": [c_put, c_call],
+                    "cards": [cc_put, cc_call],
+                    "index_path": {
+                        "schema": "index_path@0.1",
+                        "index_name": "btc_usd",
+                        "expiry_ms": compat_expiry,
+                        "fetched_at_ms": compat_max_r,
+                        "timestamp_semantics": "unverified_minute_label",
+                        "points": [[compat_max_r - 120_000, 62_000.0], [compat_max_r - 60_000, 62_000.0]],
+                    },
+                    "history": [],
+                    "received_at_ms": compat_slot,
+                },
+                plugin=cognitive.get_plugin("default_v1"), now_ms=compat_slot + 1_000,
+                slot_ms=compat_slot, plan_doc=official_plan,
+            )
         compat = dossier.check_plan_compatibility(dos_compat, official_plan, now_ms=compat_slot + 2_000)
         assert compat["ok"] is True, compat
 

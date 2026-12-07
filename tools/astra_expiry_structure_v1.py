@@ -23,7 +23,10 @@ Pure functions except that fetch_trades calls the page function it is given.
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -281,3 +284,136 @@ def flow_sum(flow_rows: Sequence[Mapping[str, Any]], k: float, from_ms: int, to_
     out["truncated"] = any(bool(r.get("truncated")) for r in rows)
     out["gap"] = bool(gap)
     return out
+
+
+def normalize_legacy_structure_row(r: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize pre-clocked structure_snapshot@0.1 rows with explicit compat backfill markers."""
+    row = dict(r)
+    if row.get("schema") == SNAPSHOT_SCHEMA and ("available_at_ms" not in row or row.get("available_at_ms") is None):
+        at = row.get("at_ms")
+        if type(at) is int and at > 0:
+            pin = _num(((row.get("profile") or {}).get("walls") or {}).get("pin"))
+            row.update(
+                available_at_ms=at,
+                pin_source=row.get("pin_source") or PIN_SOURCE,
+                pin_method=row.get("pin_method") or PIN_METHOD,
+                pin_status=row.get("pin_status") or ("ok" if pin is not None and pin > 0 else "unavailable"),
+                compat_backfill_applied=True,
+                backfill_source="structure_snapshot.at_ms",
+            )
+    return row
+
+
+def _case_l3_walls_entry(case: Mapping[str, Any]) -> Mapping[str, Any]:
+    addr = (case.get("refs") or {}).get("L3.expiry_walls") if isinstance(case, Mapping) else None
+    if not isinstance(addr, Mapping):
+        return {}
+    try:
+        row = case["layers"][addr["layer"]][addr["index"]]
+    except (KeyError, IndexError, TypeError):
+        return {}
+    return row if isinstance(row, Mapping) and row.get("ref") == "L3.expiry_walls" else {}
+
+
+def collect_live_structure_rows(
+    candidates: Iterable[Mapping[str, Any]] | None, expiry_ms: int, max_read_ms: int
+) -> list[dict[str, Any]]:
+    """Build native structure_snapshot@0.1 rows from usable L3.expiry_walls without backfilling gaps."""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for case in candidates or ():
+        row = _case_l3_walls_entry(case)
+        asof = row.get("asof_ms")
+        if type(asof) is not int or asof <= 0 or row.get("quality") != "ok" or not (0 <= max_read_ms - asof <= GAP_MS):
+            continue
+        raw_avail = row.get("available_at_ms")
+        if raw_avail is not None:
+            if type(raw_avail) is not int or raw_avail < asof or raw_avail > max_read_ms:
+                continue
+            avail = raw_avail
+        else:
+            avail = asof
+        wall = row.get("values") or {}
+        if wall.get("expiry_ms") != expiry_ms or wall.get("stale") is True:
+            continue
+        pin = _num((wall.get("walls") or {}).get("pin"))
+        if pin is None or pin <= 0:
+            continue
+        pin_method = row.get("pin_method") or wall.get("pin_method") or PIN_METHOD
+        pin_source = row.get("pin_source") or wall.get("pin_source") or PIN_SOURCE
+        pin_status = row.get("pin_status") or wall.get("pin_status") or "ok"
+        dedup_key = (asof, pin, pin_method, pin_source)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        profile: dict[str, Any] = {"walls": dict(wall.get("walls") or {"pin": pin})}
+        for k in ("top", "totals"):
+            if isinstance(wall.get(k), dict):
+                profile[k] = wall[k]
+        snap: dict[str, Any] = {
+            "schema": SNAPSHOT_SCHEMA,
+            "expiry_ms": expiry_ms,
+            "at_ms": asof,
+            "available_at_ms": avail,
+            "pin_source": pin_source,
+            "pin_method": pin_method,
+            "pin_status": pin_status,
+            "source_layer": "L3.expiry_walls",
+            "profile": profile,
+        }
+        for k in ("atm_iv_pct", "expected_move_usd", "forward_usd"):
+            val = _num(wall.get(k))
+            if val is not None:
+                snap[k] = val
+        out.append(snap)
+    out.sort(key=lambda r: r["at_ms"])
+    return out
+
+
+def load_structure_history(
+    archive_root: Path | str | None,
+    expiry_ms: int,
+    max_read_ms: int,
+    *,
+    cases: Iterable[Mapping[str, Any]] = (),
+    errors: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Load `structure/<expiry_day>.jsonl` rows <= max_read_ms and merge live `L3.expiry_walls` snapshots."""
+    history: list[dict[str, Any]] = []
+    if archive_root is not None:
+        exp_day = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc).date().isoformat()
+        struct_path = Path(archive_root) / "structure" / f"{exp_day}.jsonl"
+        if struct_path.is_file():
+            try:
+                lines = struct_path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                if errors is not None:
+                    errors.append(f"structure_read:{type(exc).__name__}:{exc}")
+                lines = []
+            for idx, line in enumerate(lines, 1):
+                if not line.strip():
+                    continue
+                try:
+                    raw = json.loads(line)
+                except ValueError as exc:
+                    if errors is not None:
+                        errors.append(f"structure_json:{idx}:{exc}")
+                    continue
+                if not isinstance(raw, Mapping) or raw.get("expiry_ms") != expiry_ms:
+                    continue
+                at_val = raw.get("at_ms")
+                if type(at_val) is not int or at_val > max_read_ms:
+                    continue
+                history.append(normalize_legacy_structure_row(raw))
+    covered_at = {r.get("at_ms") for r in history if type(r.get("at_ms")) is int}
+    for live_row in collect_live_structure_rows(cases, expiry_ms, max_read_ms):
+        if live_row["at_ms"] not in covered_at:
+            history.append(live_row)
+            covered_at.add(live_row["at_ms"])
+    history.sort(
+        key=lambda r: (
+            r["available_at_ms"] if type(r.get("available_at_ms")) is int else (r.get("at_ms") or 0),
+            r.get("at_ms") or 0,
+        )
+    )
+    return history

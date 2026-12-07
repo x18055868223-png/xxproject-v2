@@ -34,6 +34,7 @@ _SPOT_END_CLOCK_KEYS = ('end_ts_ms', 'complete_ts_ms', 'window_end_ms', 'end_ms'
 INPUT_PROFILE_LEGACY = 'legacy_v1'
 INPUT_PROFILE_P0_STRICT = 'p0_strict@1'
 SUPPORTED_INPUT_PROFILES = (INPUT_PROFILE_LEGACY, INPUT_PROFILE_P0_STRICT)
+RENDER_VERSION = 'player_input_p0_strict@1.1'
 ARD_READING = ('\n\nARD责任判读：责任边界→入区前路径→短腿穿越与回收→ARD→量价反证→两侧择优→条件冻结。'
                '读取可得的贴近、离返、迁移事实，结合Pin相对两侧短腿的位置、当前余量与剩余期限，'
                '分别说明它支持、削弱或限制哪项承担条件；若关系延续或破坏，哪侧责任更不利。'
@@ -1295,7 +1296,7 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
     absent_side = 'call' if primary_side == 'put' else 'put'
     absent_info = absent_sides.get(absent_side) if isinstance(absent_sides, Mapping) else None
     absent_reason = (
-        (absent_info.get('reason') if isinstance(absent_info, Mapping) else str(absent_info))
+        (absent_info.get('reason') if isinstance(absent_info, Mapping) else (str(absent_info) if absent_info is not None else ''))
         or '完整市场发现确认无合格价差候选'
     )
     if is_single_side:
@@ -1369,6 +1370,13 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
         if strict_profile
         else '破坏规则须写清UTC检查锚点及间隔、采用哪个指数采样、触及/严格进入/返回的边界和确认方式；“进入且仍未返回”只能在预先固定的时点判断，不能让每次续判另选时间。一次触及、一次进入、连续采样留区内是不同事实；'
     )
+    exit_review_note = (
+        '若入场后出现新增重大反证或安全余量实质消耗，可由独立持仓复核（P5）按冻结条件审查并留痕；'
+        '机械M1独立触发且不等待模型确认，P5虽不必等待M1触发，但实盘短腿建仓后的实际退出仍须同时满足程序核验通过的入场后触腿事实与合格C条款破坏证据，'
+        '认知复核、风险提醒或承担条件失效判断本身不构成实际退出权限。'
+        if strict_profile
+        else '若入场后出现新增重大反证或安全余量实质消耗，将由事中事件门独立审查原承担条件是否仍成立（并不必等到机械越界才退出）。'
+    )
     return f"""# AI牌手完整输入
 
 ## 这是什么局
@@ -1403,7 +1411,7 @@ Deribit BTC末日轮信用垂直价差，BTC结算，到期{stamp(primary_contra
 ## 读完后另写
 
 {closing_guide}
-零站与历史未进入不构成已证实的结构缓冲；反复穿过的Gamma位或同位属性，不得仅因地理上介于现价与短腿之间就被赋予“可靠阻挡力”。若价格沿通向该侧责任的方向接近已列Pin，且同窗现货主动净流与该接近同向，把剩余路径余量收缩列为承担条件的复核提醒；不把Pin视为吸附保证，也不新增独立Accept/Reject或退出触发；若入场后出现新增重大反证或安全余量实质消耗，将由事中事件门独立审查原承担条件是否仍成立（并不必等到机械越界才退出）。期权Put净主动卖不等于标的下行净流，4h/12h净流不能确认最近5分钟同向运动。
+零站与历史未进入不构成已证实的结构缓冲；反复穿过的Gamma位或同位属性，不得仅因地理上介于现价与短腿之间就被赋予“可靠阻挡力”。若价格沿通向该侧责任的方向接近已列Pin，且同窗现货主动净流与该接近同向，把剩余路径余量收缩列为承担条件的复核提醒；不把Pin视为吸附保证，也不新增独立Accept/Reject或退出触发；{exit_review_note}期权Put净主动卖不等于标的下行净流，4h/12h净流不能确认最近5分钟同向运动。
 压力变化只用同源、同口径、可核验的相邻不重叠窗口比较；不等长窗口不能直接比净流绝对额。若存在可核验的近4小时不利价流同向压力，须作为当前已成立反证正面处理；选择承受不利现货流的一侧时，必须正面解释为何该责任仍可承担，不以“增强未确认”或近5分钟小幅回落淡化。资料不足就写“目前没有确认压力已经缓和”，不改写成“已证明增强”。小幅反弹、Pin或同位多个属性不能自动抵消较长窗口反证。后续新低只能进后续截面，不能倒灌旧牌面，也不自动成为承保机会。
 {rejection_output}；Unknown仅写真正阻塞项。不用后来的盈亏改写牌面。
 

@@ -33,6 +33,7 @@ from tests import test_astra_exec_p2_integration as exec_p2
 from tests import test_p5_exec_unified_joint as joint
 from tests.test_v21_instruction_joint import _done, _response_event, _responses_server, _script
 from tests.test_v22_direct_admission import _build_direct_sealed_hand, _make_case_and_card
+from tests.test_v222_migration_integrity import _make_p0_case, _mock_deribit_http_server
 
 
 D = contracts.D
@@ -834,20 +835,32 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
 
         # Concurrent freeze_and_advance_hand on the SAME scheduled slot shares dossier_root .writer.lock -> 1 POST & 1 decision
         from tools import cognitive
-        put_c, _ = _make_case_and_card(
+        put_c = _make_p0_case(
             side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
             short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
         )
-        call_c, _ = _make_case_and_card(
+        call_c = _make_p0_case(
             side="call", short_inst="BTC-TEST-70000-C", long_inst="BTC-TEST-72000-C",
             short_strike=70_000, long_strike=72_000, expiry_ms=expiry_ms, now_ms=now_ms, spot_usd=62_000,
         )
+        pr = int(put_c["build"]["built_at_ms"])
+        cr = int(call_c["build"]["built_at_ms"])
+        slot_max_r = max(pr, cr)
         slot_src = {
             "cases": [put_c, call_c],
             "cards": [
-                {"schema": "level_card@0.1", "case_id": put_c["case_id"], "side": "put", "expiry_ms": expiry_ms, "contract_key": "BTC-TEST-58000-P|BTC-TEST-56000-P", "read_at_ms": now_ms, "index_usd": 62_000},
-                {"schema": "level_card@0.1", "case_id": call_c["case_id"], "side": "call", "expiry_ms": expiry_ms, "contract_key": "BTC-TEST-70000-C|BTC-TEST-72000-C", "read_at_ms": now_ms, "index_usd": 62_000},
+                {"schema": "level_card@0.1", "case_id": put_c["case_id"], "side": "put", "expiry_ms": expiry_ms, "contract_key": "BTC-TEST-58000-P|BTC-TEST-56000-P", "read_at_ms": pr, "index_usd": 62_000, "levels": []},
+                {"schema": "level_card@0.1", "case_id": call_c["case_id"], "side": "call", "expiry_ms": expiry_ms, "contract_key": "BTC-TEST-70000-C|BTC-TEST-72000-C", "read_at_ms": cr, "index_usd": 62_000, "levels": []},
             ],
+            "index_path": {
+                "schema": "index_path@0.1",
+                "index_name": "btc_usd",
+                "expiry_ms": expiry_ms,
+                "fetched_at_ms": slot_max_r,
+                "timestamp_semantics": "unverified_minute_label",
+                "points": [[slot_max_r - 120_000, 62_000.0], [slot_max_r - 60_000, 62_000.0]],
+            },
+            "history": [],
         }
         slot_root = tmp_path / "dos_slot_race"
         slot_hid = seal.identity("hand", "Deribit", "BTC", expiry_ms, "SCHEDULED", now_ms + 50)
@@ -964,21 +977,28 @@ def test_concurrent_new_and_legacy_deal_single_post_single_decision_and_recovery
         with gzip.open(cdir / f"{slot_dt:%H}_{side_s}_{case_obj['case_id']}.json.gz", "wt", encoding="utf-8") as gf:
             json.dump(case_obj, gf)
 
-    with _responses_server(slow_script) as (ep_url, sched_posted):
-        monkeypatch.setenv("LLM_API_KEY", "test-key")
-        monkeypatch.setenv("LLM_BASE_URL", ep_url)
-        monkeypatch.setenv("LLM_MODEL", "gpt-test")
-        rc_sched = deal_runner.main(
-            [
-                "--root", str(dos_sched),
-                "--archive", str(arch_sched),
-                "--workbench-url", "none",
-                "--schedule", str(sched_file),
-            ]
-        )
-        assert rc_sched == 0
-        assert len(sched_posted) == 1
-        assert len(list((dos_sched / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))) == 1
+    mock_pts = [[sched_now - 180_000, 62_000.0], [sched_now - 120_000, 62_000.0], [sched_now - 60_000, 62_000.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": exp_sched, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
+    with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+        monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+        with _responses_server(slow_script) as (ep_url, sched_posted):
+            monkeypatch.setenv("LLM_API_KEY", "test-key")
+            monkeypatch.setenv("LLM_BASE_URL", ep_url)
+            monkeypatch.setenv("LLM_MODEL", "gpt-test")
+            rc_sched = deal_runner.main(
+                [
+                    "--root", str(dos_sched),
+                    "--archive", str(arch_sched),
+                    "--workbench-url", "none",
+                    "--schedule", str(sched_file),
+                ]
+            )
+            assert rc_sched == 0
+            assert len(sched_posted) == 1
+            assert len(list((dos_sched / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))) == 1
 
     # Crash mid-flight recovery: legacy unfinished dispatch.json (no delivery_state) -> FENCED (0 extra POST), then saved reply recovers
     hand_crash = _freeze_evidence_only_hand(

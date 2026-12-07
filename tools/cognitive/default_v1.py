@@ -1,7 +1,9 @@
 """Default neutral cognitive plugin wrapping frozen market/evidence rendering."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -13,15 +15,86 @@ _DEFAULT_PROMPT_PATH = (
 )
 
 
+def _is_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def _validate_index_path(index_path: Any, *, expected_expiry_ms: int, max_read_ms: int) -> Mapping[str, Any]:
+    if not isinstance(index_path, Mapping):
+        raise ValueError("index_path must be a mapping")
+    if index_path.get("index_name") != "btc_usd" or index_path.get("expiry_ms") != expected_expiry_ms:
+        raise ValueError("index_path_identity_or_time_conflict:expiry_or_index_name")
+    points = index_path.get("points")
+    if not isinstance(points, list):
+        raise ValueError("index_path_identity_or_time_conflict:invalid_points")
+    for row in points:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            raise ValueError("index_path_identity_or_time_conflict:malformed_point")
+        t_val, p_val = row[0], row[1]
+        if (
+            isinstance(t_val, bool)
+            or isinstance(p_val, bool)
+            or not isinstance(t_val, (int, float))
+            or not isinstance(p_val, (int, float))
+            or not math.isfinite(float(t_val))
+            or not math.isfinite(float(p_val))
+            or float(p_val) <= 0
+        ):
+            raise ValueError("index_path_identity_or_time_conflict:invalid_point_value")
+        if float(t_val) > max_read_ms:
+            raise ValueError(f"index_path_identity_or_time_conflict:future_point:{t_val}>{max_read_ms}")
+    return index_path
+
+
+def _validate_history(source: Mapping[str, Any], *, expected_expiry_ms: int, max_read_ms: int) -> list[Any]:
+    if "history" not in source or not isinstance(source.get("history"), list):
+        raise ValueError("missing_required_source_evidence:history")
+    history = list(source["history"])
+    if "ard_history" in source and source.get("ard_history") != source.get("history"):
+        raise ValueError("conflicting_history_keys")
+    for row in history:
+        if not isinstance(row, Mapping):
+            raise ValueError("history_identity_or_time_conflict:non_mapping_row")
+        if row.get("schema") == "structure_snapshot@0.1":
+            if row.get("expiry_ms") != expected_expiry_ms:
+                raise ValueError("history_identity_or_time_conflict:wrong_expiry")
+            at_val = row.get("at_ms")
+            if type(at_val) is int and at_val > max_read_ms:
+                raise ValueError(f"history_identity_or_time_conflict:future_at_ms:{at_val}>{max_read_ms}")
+    return history
+
+
+def _validate_band_snapshot(source: Mapping[str, Any], *, min_read_ms: int) -> Mapping[str, Any] | None:
+    if "ard_band_snapshot" in source and source.get("ard_band_snapshot") != source.get("band_snapshot"):
+        raise ValueError("conflicting_band_snapshot_keys")
+    band_snapshot = source.get("band_snapshot")
+    if band_snapshot is None:
+        return None
+    if not isinstance(band_snapshot, Mapping):
+        raise ValueError("band_snapshot_identity_or_time_conflict:non_mapping")
+    anchor = ((band_snapshot.get("factor_snapshot") or {}).get("anchor") or {}) if isinstance(
+        band_snapshot.get("factor_snapshot"), Mapping
+    ) else {}
+    for field_name, ts in (
+        ("source_available_at_ms", band_snapshot.get("source_available_at_ms")),
+        ("snapshot_exported_ms", band_snapshot.get("snapshot_exported_ms")),
+        ("gex_source_ts_ms", anchor.get("gex_source_ts_ms") if isinstance(anchor, Mapping) else None),
+    ):
+        if type(ts) is int and ts > min_read_ms:
+            raise ValueError(f"band_snapshot_future_time_conflict:{field_name}:{ts}>{min_read_ms}")
+    return band_snapshot
+
+
 class DefaultCognitivePlugin:
     name = "default_v1"
-    version = "player_initial_system@1.6-underwriting"
+    version = "player_initial_system@1.6-underwriting+render-1.1"
+    render_version = "player_input_p0_strict@1.1"
     include_cognitive_notes = True
 
     def __init__(self, prompt_path: Path | None = None) -> None:
         self._prompt_path = prompt_path or _DEFAULT_PROMPT_PATH
 
-    def system_prompt(self, context: Mapping[str, Any]) -> str:
+    def _load_prompt_doc(self, context: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         ctx_pf = context.get("prompt_file") if isinstance(context, Mapping) else None
         if ctx_pf:
             raw_pf = str(ctx_pf).strip()
@@ -34,78 +107,121 @@ class DefaultCognitivePlugin:
                 raise FileNotFoundError(f"prompt_file not found: {raw_pf}")
             doc = json.loads(pf.read_bytes().decode("utf-8"))
             if isinstance(doc, Mapping) and doc.get("system_prompt"):
-                return str(doc["system_prompt"])
+                return doc
             raise ValueError(f"prompt_file missing system_prompt: {raw_pf}")
         if self._prompt_path.is_file():
             doc = json.loads(self._prompt_path.read_bytes().decode("utf-8"))
             if isinstance(doc, Mapping) and doc.get("system_prompt"):
-                return str(doc["system_prompt"])
+                return doc
+        return {}
+
+    def system_prompt(self, context: Mapping[str, Any]) -> str:
+        doc = self._load_prompt_doc(context)
+        if doc:
+            return str(doc["system_prompt"])
         return (
             "你是承保影子牌手。阅读冻结牌面，调用 deliver_verdict 输出 Accept、Reject 或 Unknown。"
         )
 
-    def render_evidence(self, source: Mapping[str, Any], context: Mapping[str, Any]) -> str:
-        cases = source.get("cases") or []
-        cards = source.get("cards") or []
+    def prompt_version(self, context: Mapping[str, Any] | None = None) -> str:
+        doc = self._load_prompt_doc(context)
+        pv = doc.get("prompt_version") if doc else None
+        return str(pv).strip() if isinstance(pv, str) and pv.strip() else self.version
+
+    def provenance(self) -> dict[str, Any]:
         try:
-            try:
-                from .. import astra_player_input_v1 as player_input
-            except ImportError:
-                import astra_player_input_v1 as player_input
+            from .. import astra_player_input_v1 as player_input
         except ImportError:
-            player_input = None
+            import astra_player_input_v1 as player_input
 
-        if player_input is not None and cases and len(cases) == len(cards):
-            by_side: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
-            for case, card in zip(cases, cards):
-                side = str((card or {}).get("side") or "").lower()
-                if side in {"put", "call"} and isinstance(case, Mapping) and isinstance(card, Mapping):
-                    by_side[side] = (case, card)
-            if by_side:
-                put_case, put_card = by_side.get("put", (None, None))
-                call_case, call_card = by_side.get("call", (None, None))
-                try:
-                    return player_input.build_input(
-                        put_case,
-                        call_case,
-                        put_card,
-                        call_card,
-                        input_profile="p0_strict@1",
-                        absent_sides=source.get("absent_sides"),
-                    )
-                except player_input.HandNotDealt:
-                    raise
-                except (ValueError, KeyError, TypeError):
-                    pass
+        tools_dir = Path(__file__).resolve().parents[1]
+        gen: dict[str, str] = {}
+        for mod_path in (
+            Path(__file__).resolve(),
+            tools_dir / "astra_player_input_v1.py",
+            tools_dir / "astra_anchor_relative_v1.py",
+            tools_dir / "astra_player_condition_v1.py",
+            tools_dir / "astra_level_behaviour_v1.py",
+        ):
+            if mod_path.is_file():
+                gen[mod_path.name] = hashlib.sha256(mod_path.read_bytes()).hexdigest()
+        return {
+            "render_version": getattr(player_input, "RENDER_VERSION", self.render_version),
+            "generator": gen,
+        }
 
-        lines = [f"# Hand Evidence ({context.get('dossier_id', '')} / {context.get('hand_id', '')})", ""]
-        readiness = source.get("readiness_status")
-        absent_sides = source.get("absent_sides")
-        if readiness == "MARKET_SINGLE_SIDE_ONLY" or (isinstance(absent_sides, Mapping) and absent_sides):
-            lines.append(f"readiness_status: {readiness or 'MARKET_SINGLE_SIDE_ONLY'}")
-            if isinstance(absent_sides, Mapping):
-                for abs_side, proof in sorted(absent_sides.items()):
-                    if isinstance(proof, Mapping):
-                        reason = proof.get("reason") or proof.get("status") or "absent"
-                        lines.append(f"## {str(abs_side).upper()} ABSENT ({proof.get('status', 'gap')}): {reason}")
-                    else:
-                        lines.append(f"## {str(abs_side).upper()} ABSENT: {proof}")
-            lines.append("")
+    def render_evidence(self, source: Mapping[str, Any], context: Mapping[str, Any]) -> str:
+        try:
+            from .. import astra_player_input_v1 as player_input
+        except ImportError:
+            import astra_player_input_v1 as player_input
+
+        if not isinstance(source, Mapping):
+            raise ValueError("source must be a mapping")
+        cases = source.get("cases")
+        cards = source.get("cards")
+        if not isinstance(cases, list) or not isinstance(cards, list) or not cases or len(cases) != len(cards):
+            raise ValueError("non-empty aligned cases and cards are required")
+
+        by_side: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
+        reads: list[int] = []
+        expiries: set[int] = set()
         for case, card in zip(cases, cards):
-            side = str((card or {}).get("side") or "").upper()
-            c_key = (card or {}).get("contract_key") or ""
-            idx = (card or {}).get("index_usd")
-            lines.append(f"## {side} {c_key} (Index={idx})")
-            raw_layers = (case or {}).get("layers") or {}
-            # Strip L8* recommendation/decision-path layers so raw engine outputs never leak into cognitive input.
-            safe_layers = (
-                {k: v for k, v in raw_layers.items() if not str(k).startswith("L8")}
-                if isinstance(raw_layers, Mapping)
-                else raw_layers
-            )
-            lines.append(json.dumps(safe_layers, ensure_ascii=False, sort_keys=True))
-            lines.append("")
-        return "\n".join(lines)
+            if not isinstance(case, Mapping) or not isinstance(card, Mapping):
+                raise ValueError("case and card entries must be mappings")
+            side = str(card.get("side") or "").lower()
+            if side not in {"put", "call"} or side in by_side:
+                raise ValueError(f"invalid or duplicate card side: {side!r}")
+            read_at_ms = card.get("read_at_ms")
+            expiry_ms = card.get("expiry_ms")
+            if not _is_int(read_at_ms) or not _is_int(expiry_ms):
+                raise ValueError(f"missing positive int read_at_ms/expiry_ms on {side} card")
+            lvls = card.get("levels")
+            if not isinstance(lvls, list) or any(not isinstance(r, Mapping) or "k" not in r for r in lvls):
+                raise ValueError(f"missing_required_source_evidence:levels on {side} card")
+            by_side[side] = (case, card)
+            reads.append(read_at_ms)
+            expiries.add(expiry_ms)
+
+        if len(expiries) != 1:
+            raise ValueError("pair expiry_ms mismatch across cards")
+        expected_expiry_ms = next(iter(expiries))
+        ctx_exp = context.get("expiry_ms") if isinstance(context, Mapping) else None
+        if _is_int(ctx_exp) and ctx_exp != expected_expiry_ms:
+            raise ValueError(f"context expiry_ms mismatch: {ctx_exp} != {expected_expiry_ms}")
+
+        if len(by_side) == 1:
+            absent_sides = source.get("absent_sides")
+            expected_absent = {"put", "call"} - set(by_side)
+            if not isinstance(absent_sides, Mapping) or set(absent_sides.keys()) != expected_absent:
+                raise ValueError("single-side source requires absent_sides matching missing side")
+
+        if "index_path" not in source or source.get("index_path") is None:
+            raise ValueError("missing_required_source_evidence:index_path")
+        min_read_ms = min(reads)
+        max_read_ms = max(reads)
+        index_path = _validate_index_path(
+            source["index_path"],
+            expected_expiry_ms=expected_expiry_ms,
+            max_read_ms=max_read_ms,
+        )
+        history = _validate_history(source, expected_expiry_ms=expected_expiry_ms, max_read_ms=max_read_ms)
+        band_snapshot = _validate_band_snapshot(source, min_read_ms=min_read_ms)
+
+        put_case, put_card = by_side.get("put", (None, None))
+        call_case, call_card = by_side.get("call", (None, None))
+        return player_input.build_input(
+            put_case,
+            call_case,
+            put_card,
+            call_card,
+            events=source.get("events"),
+            index_path=index_path,
+            ard_history=history,
+            ard_band_snapshot=band_snapshot,
+            input_profile="p0_strict@1",
+            absent_sides=source.get("absent_sides"),
+        )
 
 
 register_plugin(DefaultCognitivePlugin())

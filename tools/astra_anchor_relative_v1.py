@@ -8,7 +8,10 @@ scale centred on Pin, not the original Flip score or evidence of attraction.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import math
+import os
+from pathlib import Path
 
 try:
     from .astra_expiry_structure_v1 import GAP_MS, PIN_METHOD, PIN_SOURCE
@@ -48,6 +51,54 @@ def frozen_band(snapshot, start):
         return None
     return dict(half_width_usd=half, band_clamped=a.get('band_clamped'), frozen_at_ms=start, source_at_ms=observed,
                 available_at_ms=available, source='factor_snapshot.anchor.band_half')
+
+
+def resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=None, *, errors=None):
+    """Resolve the newest pre-window native FMZ band snapshot qualifying at start = cutoff_ms - 4h."""
+    if band_snapshot is not None:
+        return band_snapshot
+    if archive_root is None or not clock(cutoff_ms):
+        return None
+    start = cutoff_ms - 4 * HOUR
+    root = Path(archive_root)
+    direct = root / 'band_snapshot.json'
+    if direct.is_file():
+        try:
+            cand = json.loads(direct.read_text(encoding='utf-8'))
+            if frozen_band(cand, start) is not None:
+                return cand
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            if errors is not None:
+                errors.append(f'band_direct:{type(exc).__name__}:{exc}')
+    band_days = []
+    for ts in (start, cutoff_ms):
+        day_str = datetime.fromtimestamp(ts / 1000.0, timezone.utc).date().isoformat()
+        if day_str not in band_days:
+            band_days.append(day_str)
+    archived_paths = [root / 'band_snapshots' / f'{day_str}.jsonl' for day_str in band_days]
+    fmz_env = os.environ.get('ASTRA_WORKBENCH_SNAPSHOTS_JSONL')
+    extra_paths = ([Path(fmz_env)] if fmz_env else []) + [root.parent / 'native-fmz.jsonl']
+    for candidate_path in archived_paths + extra_paths:
+        if not candidate_path.is_file():
+            continue
+        try:
+            lines = candidate_path.read_text(encoding='utf-8').splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            if errors is not None:
+                errors.append(f'band_read:{candidate_path.name}:{type(exc).__name__}:{exc}')
+            continue
+        for line in reversed(lines):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                if errors is not None:
+                    errors.append(f'band_json:{candidate_path.name}:{exc}')
+                continue
+            if frozen_band(row, start) is not None:
+                return row
+    return None
 
 
 def analyze(history, index_path, *, expiry_ms, cutoff_ms, band_snapshot=None, window_ms=4*HOUR, strict_asof=False):

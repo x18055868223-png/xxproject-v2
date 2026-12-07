@@ -315,10 +315,18 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
         _write_archive_case(arch_ok, slot_ms, "put", put_ok)
         _write_archive_case(arch_ok, slot_ms, "call", call_ok)
         dos_ok = tmp_path / "dos_ok"
-        assert deal_runner.main([
-            "--root", str(dos_ok), "--archive", str(arch_ok),
-            "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
-        ]) == 0
+        max_r = max(int(put_ok["build"]["built_at_ms"]), int(call_ok["build"]["built_at_ms"]))
+        mock_pts = [[max_r - 180_000, 62_000.0], [max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]]
+        mock_inst = [
+            {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+            for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+        ]
+        with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+            monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+            assert deal_runner.main([
+                "--root", str(dos_ok), "--archive", str(arch_ok),
+                "--workbench-url", "none", "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            ]) == 0
         assert len(posted) == 1
         exp_files = list((dos_ok / "dossiers").glob("Deribit_BTC_*/hands/hand_*/expected.json"))
         assert len(exp_files) == 1
@@ -362,21 +370,23 @@ def test_section4_p0_strict_l4_and_proven_single_side_via_formal_cli(
                 },
             ],
         }
-        with _readonly_workbench_server(view_single, {"snap_put_1": put_ok}) as wb_url:
-            dos_single = tmp_path / "dos_single"
-            assert deal_runner.main([
-                "--root", str(dos_single),
-                "--archive", str(tmp_path / "missing_archive"),
-                "--workbench-url", wb_url,
-                "--cognitive-spec", str(OFFICIAL_COG_SPEC),
-                "--plan", str(plan_file),
-            ]) == 0
-            assert len(posted) == 2
-            src_files = list((dos_single / "dossiers").glob("Deribit_BTC_*/hands/hand_*/evidence/source.json"))
-            assert len(src_files) == 1
-            src_doc = json.loads(src_files[0].read_text(encoding="utf-8"))
-            assert src_doc["readiness_status"] == "MARKET_SINGLE_SIDE_ONLY"
-            assert "call" in src_doc["absent_sides"] and len(src_doc["cases"]) == 1
+        with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+            monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+            with _readonly_workbench_server(view_single, {"snap_put_1": put_ok}) as wb_url:
+                dos_single = tmp_path / "dos_single"
+                assert deal_runner.main([
+                    "--root", str(dos_single),
+                    "--archive", str(tmp_path / "missing_archive"),
+                    "--workbench-url", wb_url,
+                    "--cognitive-spec", str(OFFICIAL_COG_SPEC),
+                    "--plan", str(plan_file),
+                ]) == 0
+                assert len(posted) == 2
+                src_files = list((dos_single / "dossiers").glob("Deribit_BTC_*/hands/hand_*/evidence/source.json"))
+                assert len(src_files) == 1
+                src_doc = json.loads(src_files[0].read_text(encoding="utf-8"))
+                assert src_doc["readiness_status"] == "MARKET_SINGLE_SIDE_ONLY"
+                assert "call" in src_doc["absent_sides"] and len(src_doc["cases"]) == 1
 
         # 7) Upstream capture error masquerading as missing side -> BLOCKED (0 extra POSTs)
         view_err = json.loads(json.dumps(view_single))
@@ -511,34 +521,42 @@ def test_sec5_freeze_crash_and_mp_race(
         time.sleep(0.35)
         return _script(body, side="put", rule="new_entry")
 
-    with _responses_server(_slow_script) as (mp_url, mp_posted):
-        dos_mp = tmp_path / "mp"
-        env = dict(os.environ)
-        env.update({
-            "LLM_API_KEY": "test-key",
-            "LLM_BASE_URL": mp_url,
-            "LLM_MODEL": "gpt-test",
-            "PYTHONPATH": str(ROOT),
-        })
-        cmd = [
-            sys.executable,
-            str(ROOT / "tools" / "astra_deal_runner_v1.py"),
-            "--root", str(dos_mp),
-            "--archive", str(arch),
-            "--workbench-url", "none",
-            "--cognitive-spec", str(OFFICIAL_COG_SPEC),
-            "--plan", str(plan_file),
-        ]
-        p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
-        out1, err1 = p1.communicate(timeout=30)
-        out2, err2 = p2.communicate(timeout=30)
-        assert p1.returncode == 0, f"p1 failed: {out1} {err1}"
-        assert p2.returncode == 0, f"p2 failed: {out2} {err2}"
-        assert len(mp_posted) == 1, f"expected 1 POST across 2 OS processes, got {len(mp_posted)}"
-        decs = list((dos_mp / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
-        assert len(decs) == 1
-        assert seal.verify_sealed_hand_decision(decs[0].parent)["decision"]["attempt_id"]
+    max_r = max(int(put_ok["build"]["built_at_ms"]), int(call_ok["build"]["built_at_ms"]))
+    mock_pts = [[max_r - 180_000, 62_000.0], [max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
+    with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+        with _responses_server(_slow_script) as (mp_url, mp_posted):
+            dos_mp = tmp_path / "mp"
+            env = dict(os.environ)
+            env.update({
+                "LLM_API_KEY": "test-key",
+                "LLM_BASE_URL": mp_url,
+                "LLM_MODEL": "gpt-test",
+                "ASTRA_DERIBIT_PUBLIC_URL": d_url,
+                "PYTHONPATH": str(ROOT),
+            })
+            cmd = [
+                sys.executable,
+                str(ROOT / "tools" / "astra_deal_runner_v1.py"),
+                "--root", str(dos_mp),
+                "--archive", str(arch),
+                "--workbench-url", "none",
+                "--cognitive-spec", str(OFFICIAL_COG_SPEC),
+                "--plan", str(plan_file),
+            ]
+            p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            p2 = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+            assert p1.returncode == 0, f"p1 failed: {out1} {err1}"
+            assert p2.returncode == 0, f"p2 failed: {out2} {err2}"
+            assert len(mp_posted) == 1, f"expected 1 POST across 2 OS processes, got {len(mp_posted)}"
+            decs = list((dos_mp / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
+            assert len(decs) == 1
+            assert seal.verify_sealed_hand_decision(decs[0].parent)["decision"]["attempt_id"]
 
 
 def test_sec5_post_commit_freeze_corruption_fails_closed(
@@ -578,8 +596,26 @@ def test_sec5_post_commit_freeze_corruption_fails_closed(
     )
     card_put["case_id"] = put_ok["case_id"]
     card_call["case_id"] = call_ok["case_id"]
+    card_put["read_at_ms"] = int(put_ok["build"]["built_at_ms"])
+    card_call["read_at_ms"] = int(call_ok["build"]["built_at_ms"])
+    card_put["levels"] = []
+    card_call["levels"] = []
+    max_r = max(card_put["read_at_ms"], card_call["read_at_ms"])
     plugin = cognitive.get_plugin("default_v1")
-    source_doc = {"cases": [put_ok, call_ok], "cards": [card_put, card_call], "received_at_ms": now_ms}
+    source_doc = {
+        "cases": [put_ok, call_ok],
+        "cards": [card_put, card_call],
+        "index_path": {
+            "schema": "index_path@0.1",
+            "index_name": "btc_usd",
+            "expiry_ms": expiry_ms,
+            "fetched_at_ms": max_r,
+            "timestamp_semantics": "unverified_minute_label",
+            "points": [[max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]],
+        },
+        "history": [],
+        "received_at_ms": now_ms,
+    }
 
     def _snapshot_tree(root_dir: Path) -> dict[str, bytes]:
         return {
@@ -886,15 +922,23 @@ def test_section10_full_single_chain_official_plan_to_settlement(
     _write_archive_case(arch_root, slot_ms, "call", call_ok)
 
     # 1. Formal Deal Runner CLI runs official Plan -> freezes evidence -> 1 SSE POST -> seals decision.json
-    with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, posted):
-        monkeypatch.setenv("LLM_API_KEY", "test-key")
-        monkeypatch.setenv("LLM_BASE_URL", ep_url)
-        monkeypatch.setenv("LLM_MODEL", "gpt-test")
-        rc = deal_runner.main([
-            "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
-            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
-        ])
-        assert rc == 0 and len(posted) == 1
+    max_r = max(int(put_ok["build"]["built_at_ms"]), int(call_ok["build"]["built_at_ms"]))
+    mock_pts = [[max_r - 180_000, 62_000.0], [max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
+    with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+        monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+        with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, posted):
+            monkeypatch.setenv("LLM_API_KEY", "test-key")
+            monkeypatch.setenv("LLM_BASE_URL", ep_url)
+            monkeypatch.setenv("LLM_MODEL", "gpt-test")
+            rc = deal_runner.main([
+                "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
+                "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            ])
+            assert rc == 0 and len(posted) == 1
 
     decs = list((dos_root / "dossiers").glob("Deribit_BTC_*/hands/hand_*/decision.json"))
     assert len(decs) == 1
@@ -967,7 +1011,12 @@ def test_section10_full_single_chain_official_plan_to_settlement(
 
 
 @contextmanager
-def _mock_deribit_http_server(spot_price: float, chart_points: list[list[float]]):
+def _mock_deribit_http_server(
+    spot_price: float,
+    chart_points: list[list[float]],
+    *,
+    instruments: list[dict[str, Any]] | None = None,
+):
     class _DHandler(BaseHTTPRequestHandler):
         def log_message(self, _fmt, *_args):
             return
@@ -977,6 +1026,8 @@ def _mock_deribit_http_server(spot_price: float, chart_points: list[list[float]]
                 body = json.dumps({"result": {"index_price": spot_price}}).encode("utf-8")
             elif self.path.startswith("/api/v2/public/get_index_chart_data"):
                 body = json.dumps({"result": {"data": chart_points}}).encode("utf-8")
+            elif self.path.startswith("/api/v2/public/get_instruments") and instruments is not None:
+                body = json.dumps({"result": instruments}).encode("utf-8")
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -1048,14 +1099,23 @@ def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
         }
         return [created, _done(item, 0), _response_event("response.completed", body, [item])]
 
+    max_r = max(int(put_ok["build"]["built_at_ms"]), int(call_ok["build"]["built_at_ms"]))
+    mock_pts = [[max_r - 180_000, 62_000.0], [max_r - 120_000, 62_000.0], [max_r - 60_000, 62_000.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
     with _responses_server(_dual_sse_router) as (ep_url, posted):
         monkeypatch.setenv("LLM_API_KEY", "test-key")
         monkeypatch.setenv("LLM_BASE_URL", ep_url)
         monkeypatch.setenv("LLM_MODEL", "gpt-test")
-        assert deal_runner.main([
-            "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
-            "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
-        ]) == 0
+        with _mock_deribit_http_server(62_000.0, mock_pts, instruments=mock_inst) as d_url:
+            monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+            assert deal_runner.main([
+                "--root", str(dos_root), "--archive", str(arch_root), "--workbench-url", "none",
+                "--cognitive-spec", str(OFFICIAL_COG_SPEC), "--plan", str(plan_file),
+            ]) == 0
+        monkeypatch.delenv("ASTRA_DERIBIT_PUBLIC_URL", raising=False)
         capsys.readouterr()
         assert len(posted) == 1
 

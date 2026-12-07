@@ -186,22 +186,30 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
         clock_state["t"] += 3_000
         return clock_state["t"]
 
-    with _readonly_workbench_server(
-        view, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}
-    ) as wb_url:
-        diag: dict[str, Any] = {}
-        collected = deal_runner._collect_scheduled_market_cases(
-            slot_ms=slot_ms,
-            expiry_ms=expiry_ms,
-            now_ms=now_ms,
-            archive_root=tmp_path / "empty_arch",
-            workbench_url=wb_url,
-            plan_doc=json.loads((ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v8_financial_instruction.json").read_text(encoding="utf-8")),
-            clock=_advancing_clock,
-            diagnostics=diag,
-        )
-        assert collected is not None, diag
-        assert all(card["index_usd"] == 62_500.0 for card in collected["cards"])
+    max_r = max(int(put_case["build"]["built_at_ms"]), int(call_case["build"]["built_at_ms"]))
+    mock_pts = [[max_r - 180_000, 62_500.0], [max_r - 120_000, 62_500.0], [max_r - 60_000, 62_500.0]]
+    mock_inst = [
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
+    ]
+    with _mock_deribit_http_server(62_500.0, mock_pts, instruments=mock_inst) as d_url:
+        monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url)
+        with _readonly_workbench_server(
+            view, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}
+        ) as wb_url:
+            diag: dict[str, Any] = {}
+            collected = deal_runner._collect_scheduled_market_cases(
+                slot_ms=slot_ms,
+                expiry_ms=expiry_ms,
+                now_ms=now_ms,
+                archive_root=tmp_path / "empty_arch",
+                workbench_url=wb_url,
+                plan_doc=json.loads((ROOT / "deploy" / "player_dossier" / "plan.daily_r16.v8_financial_instruction.json").read_text(encoding="utf-8")),
+                clock=_advancing_clock,
+                diagnostics=diag,
+            )
+            assert collected is not None, diag
+            assert all(card["index_usd"] == 62_500.0 for card in collected["cards"])
 
     # Workbench failure surfaces workbench_error in diagnostics rather than vanishing silently
     err_diag: dict[str, Any] = {}
@@ -216,14 +224,26 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
     )
     assert res_err is None and "workbench_error" in err_diag
 
-    # B) Cognitive plugin strips L8* layers in fallback & raises HandNotDealt without creating evidence dir
+    # B) Cognitive plugin fails closed on malformed stub (no raw JSON dump) & strips L8* cleanly on canonical case
     plugin = default_v1.DefaultCognitivePlugin()
-    leaked_source = {
+    leaked_stub = {
         "cases": [{"case_id": "cf_l8", "layers": {"L1": [], "L8.decision": [{"recommend": "Accept"}]}}],
         "cards": [{"side": "put", "contract_key": "K", "index_usd": 62000}],
     }
-    rendered_fb = plugin.render_evidence(leaked_source, {"dossier_id": "D", "hand_id": "h"})
-    assert "L8" not in rendered_fb
+    with pytest.raises(ValueError):
+        plugin.render_evidence(leaked_stub, {"dossier_id": "D", "hand_id": "h"})
+    put_with_l8 = json.loads(json.dumps(put_case))
+    put_with_l8["layers"]["L8.decision"] = [{"recommend": "Accept"}]
+    rendered_clean = plugin.render_evidence(
+        {
+            "cases": [put_with_l8, call_case],
+            "cards": collected["cards"],
+            "index_path": collected["index_path"],
+            "history": collected["history"],
+        },
+        {"dossier_id": "D", "hand_id": "h"},
+    )
+    assert rendered_clean.startswith("# AI牌手完整输入") and "L8" not in rendered_clean
 
     blocking_put = json.loads(json.dumps(put_case))
     blocking_put["layers"]["L7"][0]["values"] = {
@@ -245,7 +265,12 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
             dossier_id="D_ND",
             hand_id="hand_nd_001",
             expiry_ms=expiry_ms,
-            source={"cases": [blocking_put, blocking_call], "cards": [collected["cards"][0], collected["cards"][1]]},
+            source={
+                "cases": [blocking_put, blocking_call],
+                "cards": [collected["cards"][0], collected["cards"][1]],
+                "index_path": collected["index_path"],
+                "history": collected["history"],
+            },
             plugin=plugin,
             now_ms=clock_state["t"],
         )
@@ -296,7 +321,12 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
         dossier_id="D_RET",
         hand_id="hand_ret_001",
         expiry_ms=expiry_ms,
-        source={"cases": [put_case, call_case], "cards": collected["cards"]},
+        source={
+            "cases": [put_case, call_case],
+            "cards": collected["cards"],
+            "index_path": collected["index_path"],
+            "history": collected["history"],
+        },
         plugin=plugin,
         now_ms=clock_state["t"],
         slot_ms=slot_ms,
@@ -336,7 +366,12 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
         dossier_id="D_HTTP",
         hand_id="hand_http_001",
         expiry_ms=expiry_ms,
-        source={"cases": [put_case, call_case], "cards": collected["cards"]},
+        source={
+            "cases": [put_case, call_case],
+            "cards": collected["cards"],
+            "index_path": collected["index_path"],
+            "history": collected["history"],
+        },
         plugin=plugin,
         now_ms=clock_state["t"],
         slot_ms=slot_ms,

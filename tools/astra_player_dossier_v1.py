@@ -484,98 +484,16 @@ def _hand_available_sides(hand):
 
 
 def _normalize_legacy_structure_row(r):
-    if r.get('schema') == 'structure_snapshot@0.1' and ('available_at_ms' not in r or r.get('available_at_ms') is None):
-        at = r.get('at_ms')
-        if player.ard.clock(at):
-            pin = player.ard.num(((r.get('profile') or {}).get('walls') or {}).get('pin'))
-            return {
-                **r,
-                'available_at_ms': at,
-                'pin_source': r.get('pin_source') or archive.expiry_structure.PIN_SOURCE,
-                'pin_method': r.get('pin_method') or archive.expiry_structure.PIN_METHOD,
-                'pin_status': r.get('pin_status') or ('ok' if pin is not None and pin > 0 else 'unavailable'),
-                'compat_backfill_applied': True,
-                'backfill_source': 'structure_snapshot.at_ms',
-            }
-    return r
+    return archive.expiry_structure.normalize_legacy_structure_row(r)
 
 
 def collect_live_structure_rows(candidates, expiry, max_read_ms):
     """Build native structure_snapshot@0.1 rows from usable L3.expiry_walls without backfilling gaps."""
-    out = []
-    seen = set()
-    for case in candidates or ():
-        row = player.entry(case, 'L3.expiry_walls')
-        asof = row.get('asof_ms')
-        if not player.ard.clock(asof) or not player.usable(row, max_read_ms, archive.expiry_structure.GAP_MS):
-            continue
-        wall = row.get('values') or {}
-        if wall.get('expiry_ms') != expiry or wall.get('stale') is True:
-            continue
-        pin = player.number((wall.get('walls') or {}).get('pin'))
-        if pin is None or pin <= 0:
-            continue
-        pin_method = row.get('pin_method') or wall.get('pin_method') or archive.expiry_structure.PIN_METHOD
-        pin_source = row.get('pin_source') or wall.get('pin_source') or archive.expiry_structure.PIN_SOURCE
-        pin_status = row.get('pin_status') or wall.get('pin_status') or 'ok'
-        dedup_key = (asof, pin, pin_method, pin_source)
-        if dedup_key in seen:
-            continue
-        seen.add(dedup_key)
-        profile = {'walls': dict(wall.get('walls') or {'pin': pin})}
-        for k in ('top', 'totals'):
-            if isinstance(wall.get(k), dict):
-                profile[k] = wall[k]
-        snap = {
-            'schema': archive.expiry_structure.SNAPSHOT_SCHEMA,
-            'expiry_ms': expiry,
-            'at_ms': asof,
-            'available_at_ms': asof,
-            'pin_source': pin_source,
-            'pin_method': pin_method,
-            'pin_status': pin_status,
-            'source_layer': 'L3.expiry_walls',
-            'profile': profile,
-        }
-        for k in ('atm_iv_pct', 'expected_move_usd', 'forward_usd'):
-            val = player.number(wall.get(k))
-            if val is not None:
-                snap[k] = val
-        out.append(snap)
-    out.sort(key=lambda r: r['at_ms'])
-    return out
+    return archive.expiry_structure.collect_live_structure_rows(candidates, expiry, max_read_ms)
 
 
 def _resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=None):
-    if band_snapshot is not None:
-        return band_snapshot
-    start = cutoff_ms - 4 * 60 * MINUTE
-    root = Path(archive_root)
-    direct = root / 'band_snapshot.json'
-    if direct.is_file():
-        try:
-            cand = read(direct)
-            if player.ard.frozen_band(cand, start) is not None:
-                return cand
-        except Exception:
-            pass
-    band_days = []
-    for ts in (start, cutoff_ms):
-        day_str = utc(ts).date().isoformat()
-        if day_str not in band_days:
-            band_days.append(day_str)
-    archived_paths = [root / 'band_snapshots' / f'{day_str}.jsonl' for day_str in band_days]
-    fmz_env = os.environ.get('ASTRA_WORKBENCH_SNAPSHOTS_JSONL')
-    extra_paths = ([Path(fmz_env)] if fmz_env else []) + [root.parent / 'native-fmz.jsonl']
-    for candidate_path in archived_paths + extra_paths:
-        if candidate_path.is_file():
-            try:
-                for row in reversed(rows(candidate_path)):
-                    if player.ard.frozen_band(row, start) is not None:
-                        return row
-            except Exception:
-                pass
-    return None
+    return player.ard.resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=band_snapshot)
 
 
 def _normalize_fallback_cases(fallback_cases):
