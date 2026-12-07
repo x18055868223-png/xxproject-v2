@@ -500,31 +500,6 @@ def _due_scheduled_slots(schedule_doc: Mapping[str, Any] | None, now_ms: int) ->
     return out
 
 
-def _extract_case_index_usd(case: Mapping[str, Any]) -> float | None:
-    """Resolve authoritative BTC spot/index price from real `case_file@0.1` layers."""
-    l1_e = seal.extract_case_entry(case, "L1.economics").get("values") or {}
-    l2_b = seal.extract_case_entry(case, "L2.book.short").get("values") or {}
-    l2_s_vals = (
-        l2_b.get("values") if isinstance(l2_b, Mapping) and isinstance(l2_b.get("values"), Mapping) else l2_b
-    ) or {}
-    l0_cs = seal.extract_case_entry(case, "L0.cross_section").get("values") or {}
-    l0_anchor = l0_cs.get("anchor") if isinstance(l0_cs, Mapping) else {}
-    l0_fmz = seal.extract_case_entry(case, "L0.fmz_fact").get("values") or {}
-    l2_q = seal.extract_case_entry(case, "L2.quote").get("values") or {}
-    candidates = (
-        l1_e.get("valuation_spot_usd") if isinstance(l1_e, Mapping) else None,
-        l2_s_vals.get("index_price") if isinstance(l2_s_vals, Mapping) else None,
-        l0_anchor.get("price_usd") if isinstance(l0_anchor, Mapping) else None,
-        l0_fmz.get("current_price_usd") if isinstance(l0_fmz, Mapping) else None,
-        l2_q.get("index_usd") if isinstance(l2_q, Mapping) else None,
-        case.get("index_usd"),
-    )
-    for val in candidates:
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) > 0:
-            return float(val)
-    return None
-
-
 def _load_expiry_jsonl(
     archive_root: Path | None,
     subdir: str,
@@ -624,9 +599,12 @@ def _collect_scheduled_market_cases(
                     if side not in {"put", "call"}:
                         continue
                     snap = row.get("snapshot") if isinstance(row.get("snapshot"), Mapping) else {}
+                    contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
+                    if contract_exp is not None and contract_exp != expiry_ms:
+                        continue
                     sid = snap.get("snapshot_id")
                     if isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
-                        wb_cand_ids[side] = sid
+                        wb_cand_ids.setdefault(side, sid)
                         if side not in cases_by_side:
                             case_doc = _http_get_json(
                                 f"{wb_base}/api/workbench/case-file/{quote(sid, safe='')}",
@@ -675,9 +653,12 @@ def _collect_scheduled_market_cases(
                             continue
                         side = row.get("side")
                         snap = row.get("snapshot") if isinstance(row.get("snapshot"), Mapping) else {}
+                        contract_exp = (snap.get("contract") or {}).get("expiry_ms") if isinstance(snap.get("contract"), Mapping) else None
+                        if contract_exp is not None and contract_exp != expiry_ms:
+                            continue
                         sid = snap.get("snapshot_id")
                         if side in {"put", "call"} and isinstance(sid, str) and sid and row.get("formal_evidence_eligible") is True:
-                            wb_cand_ids[side] = sid
+                            wb_cand_ids.setdefault(side, sid)
             except Exception as exc:
                 if diagnostics is not None:
                     diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
@@ -701,18 +682,28 @@ def _collect_scheduled_market_cases(
                     if diagnostics is not None:
                         diagnostics["workbench_error"] = f"{type(exc).__name__}:{exc}"
             eval_now_ms = max(eval_now_ms, int(clock())) if clock is not None else eval_now_ms
+            retry_absent: dict[str, Any] = {}
+            if len(wb_fallback_pair) < 2 and isinstance(wb_view, Mapping):
+                wb_abs = market_snap.extract_proven_absent_sides_from_view(
+                    wb_view,
+                    target_expiry_ms=expiry_ms,
+                    slot_ms=slot_ms,
+                    now_ms=eval_now_ms,
+                )
+                retry_absent = {s_k: p_v for s_k, p_v in wb_abs.items() if s_k not in wb_fallback_pair}
             qual_wb = market_snap.qualify_foreground_deal_pair(
                 wb_fallback_pair,
-                absent_sides=absent_sides or None,
+                absent_sides=retry_absent or None,
                 target_expiry_ms=expiry_ms,
                 slot_ms=slot_ms,
                 now_ms=eval_now_ms,
-                allow_single_side=bool(absent_sides),
+                allow_single_side=bool(retry_absent),
                 plan=plan_doc,
             )
             if qual_wb.get("ready"):
                 qual = qual_wb
                 wb_sides = fetched_wb_sides
+                absent_sides = retry_absent
 
     if not qual.get("ready"):
         if diagnostics is not None:
@@ -732,21 +723,54 @@ def _collect_scheduled_market_cases(
     max_read = max(reads)
 
     client = public_client if public_client is not None else _get_deribit_public_client()
-    wanted = {
-        str(seal.extract_case_entry(case, "L1.contract").get("values", {}).get(leg) or "")
-        for case in cases_list
-        for leg in ("short_instrument", "long_instrument")
-    }
+    expected_legs: dict[str, tuple[str, float]] = {}
+    for case in cases_list:
+        l1_vals = seal.extract_case_entry(case, "L1.contract").get("values") or {}
+        c_side = str(l1_vals.get("side") or "").lower()
+        for leg_name, strike_key in (("short_instrument", "short_strike_usd"), ("long_instrument", "long_strike_usd")):
+            iname = str(l1_vals.get(leg_name) or "")
+            raw_k = l1_vals.get(strike_key)
+            if not iname or c_side not in {"put", "call"} or isinstance(raw_k, bool) or not isinstance(raw_k, (int, float)) or not math.isfinite(float(raw_k)) or float(raw_k) <= 0:
+                if diagnostics is not None:
+                    diagnostics["instruments_error"] = f"invalid_contract_leg:{leg_name}"
+                return None
+            expected_legs[iname] = (c_side, float(raw_k))
+    wanted = set(expected_legs)
     try:
         raw_instruments = client.get_instruments(currency="BTC", kind="option", expired=False)
-        instrument_proof = [r for r in raw_instruments if isinstance(r, Mapping) and r.get("instrument_name") in wanted]
-        verified_names = {
-            r["instrument_name"]
-            for r in instrument_proof
-            if r.get("expiration_timestamp") == expiry_ms
-            and r.get("settlement_currency") == "BTC"
-            and r.get("is_active") is True
-        }
+        matching_rows = [r for r in raw_instruments if isinstance(r, Mapping) and r.get("instrument_name") in wanted]
+        by_iname_bytes: dict[str, dict[bytes, dict[str, Any]]] = {}
+        for r in matching_rows:
+            iname = str(r["instrument_name"])
+            by_iname_bytes.setdefault(iname, {})[seal.encode(dict(r))] = dict(r)
+        conflicting_names = sorted(k for k, v in by_iname_bytes.items() if len(v) > 1)
+        if conflicting_names:
+            if diagnostics is not None:
+                diagnostics["instruments_error"] = f"conflicting_instrument_rows:{conflicting_names}"
+            return None
+        instrument_proof = [next(iter(v.values())) for v in by_iname_bytes.values()]
+        verified_names: set[str] = set()
+        for r in instrument_proof:
+            iname = str(r["instrument_name"])
+            exp_side, exp_strike = expected_legs[iname]
+            exp_ts = r.get("expiration_timestamp")
+            r_strike = r.get("strike")
+            r_kind = r.get("kind")
+            r_base = r.get("base_currency")
+            if (
+                type(exp_ts) is int
+                and exp_ts == expiry_ms
+                and r.get("settlement_currency") == "BTC"
+                and r.get("is_active") is True
+                and str(r.get("option_type") or "").lower() == exp_side
+                and not isinstance(r_strike, bool)
+                and isinstance(r_strike, (int, float))
+                and math.isfinite(float(r_strike))
+                and abs(float(r_strike) - exp_strike) <= 1e-6
+                and (r_kind is None or r_kind == "option")
+                and (r_base is None or r_base == "BTC")
+            ):
+                verified_names.add(iname)
         if not wanted or verified_names != wanted:
             if diagnostics is not None:
                 diagnostics["instruments_error"] = f"unverified_legs:{sorted(wanted - verified_names)}"
@@ -761,22 +785,32 @@ def _collect_scheduled_market_cases(
         received_at_ms = max(eval_now_ms, int(clock())) if clock is not None else max(eval_now_ms, int(time.time() * 1000))
         if received_at_ms < max_read:
             received_at_ms = max_read
-        points: list[list[Any]] = []
+        pts_by_ts: dict[int, float] = {}
         for row in raw_points or ():
-            if not isinstance(row, (list, tuple)) or len(row) < 2:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
                 continue
             t_raw, p_raw = row[0], row[1]
             if isinstance(t_raw, bool) or isinstance(p_raw, bool):
                 continue
-            try:
+            if isinstance(t_raw, int):
+                t_val = t_raw
+            elif isinstance(t_raw, float) and math.isfinite(t_raw) and t_raw.is_integer():
                 t_val = int(t_raw)
+            else:
+                continue
+            try:
                 p_val = float(p_raw)
             except (TypeError, ValueError):
                 continue
             if t_val <= 0 or not math.isfinite(p_val) or p_val <= 0 or t_val > max_read:
                 continue
-            points.append([t_val, p_val])
-        points.sort(key=lambda pt: pt[0])
+            prev_p = pts_by_ts.get(t_val)
+            if prev_p is not None and prev_p != p_val:
+                if diagnostics is not None:
+                    diagnostics["index_path_error"] = f"conflicting_duplicate_timestamp:{t_val}"
+                return None
+            pts_by_ts[t_val] = p_val
+        points = [[t, p] for t, p in sorted(pts_by_ts.items())]
         if not points:
             if diagnostics is not None:
                 diagnostics["index_path_error"] = "empty_index_points"
@@ -793,6 +827,11 @@ def _collect_scheduled_market_cases(
         if not cut or (tick - cut[-1][0]) > levels.PATH_EDGE_MS:
             if diagnostics is not None:
                 diagnostics["index_path_error"] = f"{side_str}:edge_uncovered"
+            return None
+        eligible_cut = [p for p in points if p[0] <= tick - 60_000]
+        if not eligible_cut or (tick - eligible_cut[-1][0]) > levels.PATH_EDGE_MS:
+            if diagnostics is not None:
+                diagnostics["index_path_error"] = f"{side_str}:no_eligible_point_before_boundary"
             return None
 
     aux_errors: list[str] = []
@@ -839,43 +878,46 @@ def _collect_scheduled_market_cases(
         if len(native) == 1:
             card = native[0]
         else:
-            # Delay unverified minute bucket (tick - 60s, tick] so synthesized card matches unverified_minute_label as-of discipline.
             eligible_cut = [p for p in points if p[0] <= tick - 60_000]
-            if not eligible_cut or (tick - eligible_cut[-1][0]) > levels.PATH_EDGE_MS:
-                if diagnostics is not None:
-                    diagnostics["index_path_error"] = f"{side_str}:no_eligible_point_before_boundary"
-                return None
             snaps = [
                 r
                 for r in history
-                if type(r.get("available_at_ms")) is int
-                and r["available_at_ms"] <= tick
+                if r.get("schema") == expiry_structure.SNAPSHOT_SCHEMA
+                and type(r.get("at_ms")) is int
+                and type(r.get("available_at_ms")) is int
+                and 0 < r["at_ms"] <= r["available_at_ms"] <= tick
                 and r.get("compat_backfill_applied") is not True
                 and isinstance(r.get("strikes"), list)
                 and r["strikes"]
             ]
+            best_snap = max(snaps, key=lambda r: (r["at_ms"], r["available_at_ms"])) if snaps else None
             strikes = (
                 [
                     g["k"]
-                    for g in (snaps[-1].get("strikes") or [])
-                    if isinstance(g, Mapping) and g.get("k") is not None
+                    for g in (best_snap.get("strikes") or [])
+                    if isinstance(g, Mapping)
+                    and not isinstance(g.get("k"), bool)
+                    and isinstance(g.get("k"), (int, float))
+                    and math.isfinite(float(g["k"]))
                 ]
-                if snaps
+                if best_snap is not None
                 else []
             )
             side_flow = sorted(
                 (
                     r
                     for r in existing_flow
-                    if (r.get("expiry_ms") is None or r.get("expiry_ms") == expiry_ms)
+                    if r.get("schema") == expiry_structure.FLOW_SCHEMA
+                    and (r.get("expiry_ms") is None or r.get("expiry_ms") == expiry_ms)
+                    and type(r.get("from_ms")) is int
                     and type(r.get("to_ms")) is int
-                    and r["to_ms"] <= tick
+                    and 0 < r["from_ms"] <= r["to_ms"] <= tick
                     and (
                         r.get("available_at_ms") is None
-                        or (type(r.get("available_at_ms")) is int and r["available_at_ms"] <= tick)
+                        or (type(r.get("available_at_ms")) is int and r["to_ms"] <= r["available_at_ms"] <= tick)
                     )
                 ),
-                key=lambda r: (r.get("from_ms") or 0, r.get("to_ms") or 0),
+                key=lambda r: (r["from_ms"], r["to_ms"]),
             )
             walls = seal.extract_case_entry(case, "L3.expiry_walls").get("values") or {}
             gap = "targeted_backfill_card_from_native_case" if side_str in wb_sides else "scheduled_card_from_native_case"
@@ -1087,6 +1129,42 @@ def _advance_hand_locked(
                         "attempt_id": call_dir.name,
                         "reason": "invalid_request_verdict_seal",
                     }
+                req_meta = req_doc.get("metadata") if isinstance(req_doc.get("metadata"), Mapping) else {}
+                digest_mismatch: str | None = None
+                if "user_sha256" in req_doc and req_doc.get("user_sha256") != meta["input_sha256"]:
+                    digest_mismatch = "saved_request_user_sha256_mismatch"
+                elif "source_sha256" in req_meta and req_meta.get("source_sha256") != meta["source_sha256"]:
+                    digest_mismatch = "saved_request_source_sha256_mismatch"
+                elif "messages_sha256" in req_doc and (
+                    not isinstance(req_doc.get("messages"), list)
+                    or req_doc.get("messages_sha256") != transport.digest(req_doc["messages"])
+                ):
+                    digest_mismatch = "saved_request_messages_sha256_mismatch"
+                elif "system_sha256" in req_doc and (
+                    not isinstance(req_doc.get("messages"), list)
+                    or not req_doc["messages"]
+                    or not isinstance(req_doc["messages"][0], Mapping)
+                    or req_doc.get("system_sha256") != seal.sha(str(req_doc["messages"][0].get("content") or "").encode("utf-8"))
+                ):
+                    digest_mismatch = "saved_request_system_sha256_mismatch"
+                elif "body_sha256" in req_doc and req_doc.get("body_sha256") != transport.digest(instruction.request_body(req_doc)):
+                    digest_mismatch = "saved_request_body_sha256_mismatch"
+                elif "provider_body_sha256" in req_doc and req_doc.get("provider_body_sha256") != req_doc.get("body_sha256"):
+                    digest_mismatch = "saved_request_provider_body_sha256_mismatch"
+                elif (
+                    "provider_body_sha256" in req_doc or "request_body_sha256" in reply_doc
+                ) and (
+                    not isinstance(reply_doc.get("request_body_sha256"), str)
+                    or reply_doc.get("request_body_sha256") != req_doc.get("body_sha256")
+                ):
+                    digest_mismatch = "saved_reply_request_body_sha256_mismatch"
+                if digest_mismatch is not None:
+                    return {
+                        "status": "DELIVERY_UNKNOWN_FENCED",
+                        "hand_id": hand_dir.name,
+                        "attempt_id": call_dir.name,
+                        "reason": digest_mismatch,
+                    }
                 return _reduce_and_seal_saved_reply(
                     hand_dir,
                     attempt_id=call_dir.name,
@@ -1156,6 +1234,12 @@ def _advance_hand_locked(
                 "reason": str(ntp_res.get("error") or "NTP_SKEW_HIGH"),
             }
 
+    raw_input_bytes = input_path.read_bytes()
+    user_sha = seal.sha(raw_input_bytes)
+    if user_sha != meta["input_sha256"]:
+        raise ValueError("input.md digest mismatches frozen identity.json input_sha256")
+    raw_input = raw_input_bytes.decode("utf-8")
+
     api_calls_dir.mkdir(parents=True, exist_ok=True)
     # 5. Single live provider request via unified transport
     existing_calls = [p for p in api_calls_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
@@ -1163,13 +1247,9 @@ def _advance_hand_locked(
     call_dir = api_calls_dir / attempt_id
     call_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_input = input_path.read_text(encoding="utf-8")
     sys_prompt = str(prompt_spec.get("system_prompt") or "")
     prompt_ver = str(prompt_spec.get("prompt_version") or "v22")
     endpoint = instruction.responses_endpoint(str(llm_config["endpoint"]))
-    user_sha = seal.sha(raw_input.encode("utf-8"))
-    if user_sha != meta["input_sha256"]:
-        raise ValueError("input.md digest mismatches frozen identity.json input_sha256")
     sys_sha = seal.sha(sys_prompt.encode("utf-8"))
     messages = [
         {"role": "system", "content": sys_prompt},
@@ -1266,7 +1346,7 @@ def _advance_hand_locked(
         }
 
     sent_sha = reply.get("request_body_sha256")
-    if sent_sha is not None and sent_sha != body_sha:
+    if not isinstance(sent_sha, str) or sent_sha != body_sha:
         _atomic_write_bytes(
             call_dir / "dispatch.json",
             seal.encode(

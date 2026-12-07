@@ -189,7 +189,7 @@ def test_v225_deal_runner_transport_and_cognitive_invariants(
     max_r = max(int(put_case["build"]["built_at_ms"]), int(call_case["build"]["built_at_ms"]))
     mock_pts = [[max_r - 180_000, 62_500.0], [max_r - 120_000, 62_500.0], [max_r - 60_000, 62_500.0]]
     mock_inst = [
-        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "is_active": True}
+        {"instrument_name": n, "expiration_timestamp": expiry_ms, "settlement_currency": "BTC", "base_currency": "BTC", "kind": "option", "option_type": ("put" if n.endswith("-P") else "call"), "strike": float(n.split("-")[2]), "is_active": True}
         for n in ("BTC-TEST-58000-P", "BTC-TEST-56000-P", "BTC-TEST-66000-C", "BTC-TEST-68000-C")
     ]
     with _mock_deribit_http_server(62_500.0, mock_pts, instruments=mock_inst) as d_url:

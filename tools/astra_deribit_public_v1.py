@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import ssl
 import time
 from decimal import Decimal
@@ -126,8 +127,22 @@ class DeribitPublicClient:
         out: list[tuple[int, float]] = []
         for row in rows:
             if isinstance(row, (list, tuple)) and len(row) >= 2:
+                t_raw, p_raw = row[0], row[1]
+                if isinstance(t_raw, bool) or isinstance(p_raw, bool):
+                    continue
+                if isinstance(t_raw, int):
+                    t_val = t_raw
+                elif isinstance(t_raw, float) and math.isfinite(t_raw) and t_raw.is_integer():
+                    t_val = int(t_raw)
+                else:
+                    continue
+                if t_val <= 0:
+                    continue
                 try:
-                    out.append((int(row[0]), float(row[1])))
+                    p_val = float(p_raw)
                 except (TypeError, ValueError):
                     continue
+                if not math.isfinite(p_val) or p_val <= 0:
+                    continue
+                out.append((t_val, p_val))
         return tuple(out)

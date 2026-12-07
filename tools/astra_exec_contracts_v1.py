@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_DOWN, ROUND_UP
 from enum import Enum
 import hashlib
 import json
@@ -48,6 +48,16 @@ def opt_dec(value: Any) -> Decimal | None:
     if isinstance(value, str) and not value.strip():
         return None
     return D(value)
+
+
+def _safe_pos_dec(value: Any) -> Decimal | None:
+    try:
+        px = opt_dec(value)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if px is None or not px.is_finite() or px <= ZERO:
+        return None
+    return px
 
 
 def dec_str(value: Decimal | None) -> str | None:
@@ -932,6 +942,9 @@ class ExchangeFacts:
     trades_complete: bool | None = None
     positions_complete: bool = True
     clock_rtt_ok: bool = True
+    authenticated_account_id: str = ""
+    authenticated_account_username: str = ""
+    venue_host: str = ""
     order_probes: dict[str, OrderReconcileProbe] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1913,31 +1926,49 @@ def _book_from_evidence_dict(raw: Any, fallback_name: str, fallback_ts: int) -> 
         st = BookStatus(status_s)
     except ValueError:
         st = BookStatus.OK
-    bids = tuple(
-        (D(row[0]), D(row[1]))
-        for row in (raw.get("bids") or ())
-        if isinstance(row, (list, tuple)) and len(row) >= 2
-    )
-    asks = tuple(
-        (D(row[0]), D(row[1]))
-        for row in (raw.get("asks") or ())
-        if isinstance(row, (list, tuple)) and len(row) >= 2
-    )
+    bids_list: list[tuple[Decimal, Decimal]] = []
+    for row in raw.get("bids") or ():
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            bpx = _safe_pos_dec(row[0])
+            bsz = _safe_pos_dec(row[1])
+            if bpx is not None and bsz is not None:
+                bids_list.append((bpx, bsz))
+    asks_list: list[tuple[Decimal, Decimal]] = []
+    for row in raw.get("asks") or ():
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            apx = _safe_pos_dec(row[0])
+            asz = _safe_pos_dec(row[1])
+            if apx is not None and asz is not None:
+                asks_list.append((apx, asz))
+    bids = tuple(bids_list)
+    asks = tuple(asks_list)
+    raw_bp = _safe_pos_dec(raw.get("bid_price"))
+    raw_bs = _safe_pos_dec(raw.get("bid_amount")) or ZERO
+    raw_ap = _safe_pos_dec(raw.get("ask_price"))
+    raw_as = _safe_pos_dec(raw.get("ask_amount")) or ZERO
+    bid_px = bids[0][0] if bids else (raw_bp if raw_bs > ZERO else None)
+    bid_sz = bids[0][1] if bids else raw_bs
+    ask_px = asks[0][0] if asks else (raw_ap if raw_as > ZERO else None)
+    ask_sz = asks[0][1] if asks else raw_as
     return BookQuote(
         instrument_name=str(raw.get("instrument_name") or fallback_name),
-        bid_price=opt_dec(raw.get("bid_price")),
-        bid_amount=D(raw.get("bid_amount") or "0"),
-        ask_price=opt_dec(raw.get("ask_price")),
-        ask_amount=D(raw.get("ask_amount") or "0"),
-        mark_price=opt_dec(raw.get("mark_price")),
-        min_price=opt_dec(raw.get("min_price")),
-        max_price=opt_dec(raw.get("max_price")),
+        bid_price=bid_px,
+        bid_amount=bid_sz,
+        ask_price=ask_px,
+        ask_amount=ask_sz,
+        mark_price=_safe_pos_dec(raw.get("mark_price")),
+        min_price=_safe_pos_dec(raw.get("min_price")),
+        max_price=_safe_pos_dec(raw.get("max_price")),
         timestamp_ms=int(raw.get("timestamp_ms") or fallback_ts),
         status=st,
         fetched_at_ms=int(raw.get("fetched_at_ms") or raw.get("timestamp_ms") or fallback_ts),
         bids=bids,
         asks=asks,
     )
+
+
+_ENTRY_DIAG_CACHE: dict[tuple[Any, ...], dict[str, Any] | None] = {}
+_ENTRY_DIAG_CACHE_MAX = 256
 
 
 def load_entry_diag_from_evidence(
@@ -1974,7 +2005,40 @@ def load_entry_diag_from_evidence(
     if not months:
         return None
 
+    file_sigs: list[tuple[str, int, int]] = []
+    for ym in months:
+        fpath = evidence_dir / f"exec_evidence-{ym}.jsonl"
+        try:
+            st = fpath.stat()
+            if fpath.is_file():
+                file_sigs.append((ym, int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            continue
+    cache_key = (
+        str(evidence_dir),
+        episode_id,
+        created_at_ms,
+        closed_at_ms,
+        dec_str(min_net_credit_per_btc),
+        dec_str(max_zero_rec_ep_outlay_btc),
+        entry_closure_reason,
+        terminal_outcome,
+        int(entry_attempts),
+        int(orders_submitted),
+        tuple(file_sigs),
+    )
+    if cache_key in _ENTRY_DIAG_CACHE:
+        hit = _ENTRY_DIAG_CACHE[cache_key]
+        return dict(hit) if hit is not None else None
+
+    def _cache_return(val: dict[str, Any] | None) -> dict[str, Any] | None:
+        if len(_ENTRY_DIAG_CACHE) >= _ENTRY_DIAG_CACHE_MAX:
+            _ENTRY_DIAG_CACHE.clear()
+        _ENTRY_DIAG_CACHE[cache_key] = dict(val) if val is not None else None
+        return dict(val) if val is not None else None
+
     wait_counts: dict[str, int] = {}
+    last_ev_by_reason: dict[str, Mapping[str, Any]] = {}
     last_wait_ev: Mapping[str, Any] | None = None
     first_wait_ms: int | None = None
     last_wait_ms: int | None = None
@@ -1986,53 +2050,60 @@ def load_entry_diag_from_evidence(
         if not fpath.is_file():
             continue
         try:
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, Mapping) or rec.get("episode_id") != episode_id:
+                        continue
+                    if rec.get("event_type") != "EPISODE_MILESTONE":
+                        continue
+                    det = rec.get("detail")
+                    if not isinstance(det, Mapping):
+                        continue
+                    stored = det.get("entry_diag")
+                    if isinstance(stored, Mapping):
+                        out_st = dict(stored)
+                        out_st.setdefault("entry_attempts", int(entry_attempts))
+                        out_st.setdefault("orders_submitted", int(orders_submitted))
+                        out_st.setdefault("has_real_order", bool(int(orders_submitted) > 0 or int(entry_attempts) > 0))
+                        out_st.setdefault(
+                            "terminal_reason",
+                            det.get("entry_closure_reason") or det.get("terminal_outcome") or terminal_reason,
+                        )
+                        latest_stored = out_st
+                        continue
+                    notes = det.get("step_notes")
+                    raw_ts = rec.get("recorded_at_ms")
+                    rec_ts = int(raw_ts) if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) else 0
+                    if isinstance(notes, list):
+                        for note in notes:
+                            s = str(note or "")
+                            if s.startswith(("EP_WAIT_", "ES_WAIT_")):
+                                wait_counts[s] = wait_counts.get(s, 0) + 1
+                                last_ev_by_reason[s] = rec
+                                last_wait_ev = rec
+                                if first_wait_ms is None and rec_ts > 0:
+                                    first_wait_ms = rec_ts
+                                if rec_ts > 0:
+                                    last_wait_ms = rec_ts
+                    if det.get("entry_closure_reason"):
+                        terminal_reason = str(det["entry_closure_reason"])
         except OSError:
             continue
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(rec, Mapping) or rec.get("episode_id") != episode_id:
-                continue
-            if rec.get("event_type") != "EPISODE_MILESTONE":
-                continue
-            det = rec.get("detail")
-            if not isinstance(det, Mapping):
-                continue
-            stored = det.get("entry_diag")
-            if isinstance(stored, Mapping):
-                out_st = dict(stored)
-                out_st.setdefault("entry_attempts", int(entry_attempts))
-                out_st.setdefault("orders_submitted", int(orders_submitted))
-                out_st.setdefault("has_real_order", bool(int(orders_submitted) > 0 or int(entry_attempts) > 0))
-                out_st.setdefault("terminal_reason", det.get("entry_closure_reason") or det.get("terminal_outcome") or terminal_reason)
-                latest_stored = out_st
-                continue
-            notes = det.get("step_notes")
-            rec_ts = int(rec.get("recorded_at_ms") or 0)
-            if isinstance(notes, list):
-                for note in notes:
-                    s = str(note or "")
-                    if s.startswith(("EP_WAIT_", "ES_WAIT_")):
-                        wait_counts[s] = wait_counts.get(s, 0) + 1
-                        last_wait_ev = rec
-                        if first_wait_ms is None:
-                            first_wait_ms = rec_ts or None
-                        last_wait_ms = rec_ts or last_wait_ms
-            if det.get("entry_closure_reason"):
-                terminal_reason = str(det["entry_closure_reason"])
 
     if latest_stored is not None:
-        return latest_stored
+        return _cache_return(latest_stored)
 
-    if not wait_counts and last_wait_ev is None:
-        return None
+    if not wait_counts:
+        return _cache_return(None)
     dom_reason = max(wait_counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    dom_ev = last_ev_by_reason.get(dom_reason) or last_wait_ev
     out: dict[str, Any] = {
         "dominant_reason": dom_reason,
         "wait_counts": dict(wait_counts),
@@ -2044,15 +2115,19 @@ def load_entry_diag_from_evidence(
         "has_real_order": bool(int(orders_submitted) > 0 or int(entry_attempts) > 0),
         "source": "evidence_jsonl_reconstructed",
     }
-    snap = last_wait_ev.get("venue_snapshot") if isinstance(last_wait_ev, Mapping) else None
+    snap = dom_ev.get("venue_snapshot") if isinstance(dom_ev, Mapping) else None
     books = snap.get("books") if isinstance(snap, Mapping) else None
     if isinstance(books, Mapping) and target_qty_btc > ZERO:
-        rec_ts = int((last_wait_ev or {}).get("recorded_at_ms") or created_at_ms)
+        rec_ts = int((dom_ev or {}).get("recorded_at_ms") or created_at_ms)
         lb = _book_from_evidence_dict(books.get("long"), long_instrument, rec_ts)
         sb = _book_from_evidence_dict(books.get("short"), short_instrument, rec_ts)
         short_spec = InstrumentSpec.btc_option(short_instrument, strike_usd=short_strike_usd, option_type=side, expiry_ms=expiry_ms)
         long_spec = InstrumentSpec.btc_option(long_instrument, strike_usd=long_strike_usd, option_type=side, expiry_ms=expiry_ms)
-        ep_unit = ceil_1e8(max_zero_rec_ep_outlay_btc / target_qty_btc) if max_zero_rec_ep_outlay_btc > ZERO else ExecConfig().max_zero_rec_ep_unit_btc
+        ep_unit = (
+            (max_zero_rec_ep_outlay_btc / target_qty_btc).quantize(SAT, rounding=ROUND_DOWN)
+            if max_zero_rec_ep_outlay_btc > ZERO
+            else ExecConfig().max_zero_rec_ep_unit_btc
+        )
         if dom_reason == "EP_WAIT_PRICE_WITHIN_CAP" and lb is not None and sb is not None:
             p_ask = sweep_ask_price(lb, target_qty_btc)
             p_s_bid = sweep_bid_price(sb, target_qty_btc)
@@ -2071,7 +2146,8 @@ def load_entry_diag_from_evidence(
                     long_spec=long_spec,
                     short_spec=short_spec,
                 )
-                ask_tick = round_tick_down(lb.ask_price or p_ask, long_spec)
+                ask_ref = lb.ask_price if (lb.ask_price is not None and lb.ask_price > ZERO and lb.ask_amount > ZERO) else p_ask
+                ask_tick = round_tick_down(ask_ref, long_spec)
                 out.update({
                     "binding_constraint": exp["binding_constraint"],
                     "market_metric": "long_ask_btc",
@@ -2086,7 +2162,7 @@ def load_entry_diag_from_evidence(
                     "max_zero_rec_ep_unit_btc": dec_str(ep_unit),
                     "min_net_credit_per_btc": dec_str(min_net_credit_per_btc),
                 })
-    return out
+    return _cache_return(out)
 
 
 def resolve_runtime_exec_mode(

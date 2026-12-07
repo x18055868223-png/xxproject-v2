@@ -7,6 +7,7 @@ scale centred on Pin, not the original Flip score or evidence of attraction.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
 import math
@@ -36,9 +37,14 @@ def frozen_band(snapshot, start):
     The existing FMZ stale age is 40 minutes. No reverse inference from a score,
     normalized deviation or today's price; no fallback band for a missing value.
     """
-    if not isinstance(snapshot, dict):
+    if not isinstance(snapshot, Mapping):
         return None
-    a = (snapshot.get('factor_snapshot') or {}).get('anchor') or {}
+    fs = snapshot.get('factor_snapshot')
+    if not isinstance(fs, Mapping):
+        return None
+    a = fs.get('anchor')
+    if not isinstance(a, Mapping):
+        return None
     available = snapshot.get('source_available_at_ms')
     observed = snapshot.get('snapshot_exported_ms')
     gex_at = a.get('gex_source_ts_ms')
@@ -71,7 +77,7 @@ def resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=None, *, errors
             if errors is not None:
                 errors.append(f'band_direct:{type(exc).__name__}:{exc}')
     band_days = []
-    for ts in (start, cutoff_ms):
+    for ts in (start, start - 40 * MINUTE):
         day_str = datetime.fromtimestamp(ts / 1000.0, timezone.utc).date().isoformat()
         if day_str not in band_days:
             band_days.append(day_str)
@@ -87,6 +93,8 @@ def resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=None, *, errors
             if errors is not None:
                 errors.append(f'band_read:{candidate_path.name}:{type(exc).__name__}:{exc}')
             continue
+        best_row = None
+        best_key = None
         for line in reversed(lines):
             if not line.strip():
                 continue
@@ -97,7 +105,12 @@ def resolve_band_snapshot(archive_root, cutoff_ms, band_snapshot=None, *, errors
                     errors.append(f'band_json:{candidate_path.name}:{exc}')
                 continue
             if frozen_band(row, start) is not None:
-                return row
+                key = (int(row['source_available_at_ms']), int(row['snapshot_exported_ms']))
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_row = row
+        if best_row is not None:
+            return best_row
     return None
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -652,36 +652,101 @@ class ExecutionStore:
             self.conn.execute("ROLLBACK;")
             raise
 
-    def load_m1_bar_cache(self, episode_id: str) -> dict[int, Decimal]:
-        """Read cached authoritative Deribit 1m index bars persisted for an open episode."""
+    @staticmethod
+    def _safe_m1_dec(value: Any) -> Decimal | None:
+        try:
+            px = opt_dec(value)
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+        if px is None or not px.is_finite() or px <= ZERO:
+            return None
+        return px
+
+    def load_m1_bar_state(self, episode_id: str) -> tuple[dict[int, Decimal], list[tuple[int, Decimal]]]:
+        """Read cached authoritative 1m index bars AND any persisted conflicting duplicate samples."""
         raw = self.get_meta(f"m1_bar_cache:{episode_id}")
         if not raw:
-            return {}
+            return {}, []
         try:
             doc = json.loads(raw)
         except (ValueError, TypeError):
-            return {}
-        if not isinstance(doc, list):
-            return {}
+            return {}, []
+        if isinstance(doc, list):
+            raw_bars = doc
+            raw_conflicts: list[Any] = []
+        elif isinstance(doc, Mapping):
+            raw_bars = doc.get("bars") if isinstance(doc.get("bars"), list) else []
+            raw_conflicts = doc.get("conflicts") if isinstance(doc.get("conflicts"), list) else []
+        else:
+            return {}, []
+
         out: dict[int, Decimal] = {}
-        for item in doc:
+        for item in raw_bars:
             if isinstance(item, (list, tuple)) and len(item) >= 2:
                 ts = item[0]
                 if type(ts) is int and ts % 60_000 == 0:
-                    px = opt_dec(item[1])
-                    if px is not None and px > ZERO:
+                    px = self._safe_m1_dec(item[1])
+                    if px is not None:
                         out[int(ts)] = px
-        return out
 
-    def save_m1_bar_cache(self, episode_id: str, bars: Mapping[int, Decimal], *, max_entries: int = 4_000) -> None:
-        """Persist conflict-free authoritative 1m index bars in SQLite `meta` (zero schema changes)."""
-        items = sorted(
-            ((int(ts), px) for ts, px in bars.items() if type(ts) is int and ts % 60_000 == 0 and px > ZERO),
-            key=lambda kv: kv[0],
-        )
+        conflicts: list[tuple[int, Decimal]] = []
+        seen_c: set[tuple[int, float]] = set()
+        for item in raw_conflicts:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                ts = item[0]
+                if type(ts) is int and ts % 60_000 == 0:
+                    px = self._safe_m1_dec(item[1])
+                    if px is not None:
+                        k = (int(ts), float(px))
+                        if k not in seen_c:
+                            seen_c.add(k)
+                            conflicts.append((int(ts), px))
+        return out, conflicts
+
+    def load_m1_bar_cache(self, episode_id: str) -> dict[int, Decimal]:
+        """Read cached authoritative Deribit 1m index bars persisted for an open episode."""
+        bars, _ = self.load_m1_bar_state(episode_id)
+        return bars
+
+    def save_m1_bar_state(
+        self,
+        episode_id: str,
+        bars: Mapping[int, Decimal],
+        conflicts: Sequence[tuple[int, Decimal]] = (),
+        *,
+        max_entries: int = 10_000,
+    ) -> None:
+        """Persist authoritative 1m index bars & conflicts atomically in SQLite `meta` (zero schema changes)."""
+        items: list[tuple[int, Decimal]] = []
+        for ts, px_raw in bars.items():
+            if type(ts) is int and ts % 60_000 == 0:
+                px = self._safe_m1_dec(px_raw)
+                if px is not None:
+                    items.append((int(ts), px))
+        items.sort(key=lambda kv: kv[0])
         if len(items) > max_entries:
             items = items[-max_entries:]
-        payload = json.dumps([[ts, dec_str(px)] for ts, px in items], separators=(",", ":"), ensure_ascii=False)
+
+        conf_items: list[tuple[int, Decimal]] = []
+        seen_c: set[tuple[int, float]] = set()
+        for ts, px_raw in conflicts:
+            if type(ts) is int and ts % 60_000 == 0:
+                px = self._safe_m1_dec(px_raw)
+                if px is not None:
+                    k = (int(ts), float(px))
+                    if k not in seen_c:
+                        seen_c.add(k)
+                        conf_items.append((int(ts), px))
+        conf_items.sort(key=lambda kv: (kv[0], float(kv[1])))
+
+        payload = json.dumps(
+            {
+                "bars": [[ts, dec_str(px)] for ts, px in items],
+                "conflicts": [[ts, dec_str(px)] for ts, px in conf_items],
+            },
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         self._begin_write()
         try:
             self.conn.execute(
@@ -694,13 +759,54 @@ class ExecutionStore:
             self.conn.execute("ROLLBACK;")
             raise
 
-    def clear_m1_bar_cache(self, episode_id: str) -> None:
-        key = f"m1_bar_cache:{episode_id}"
+    def save_m1_bar_cache(self, episode_id: str, bars: Mapping[int, Decimal], *, max_entries: int = 4_000) -> None:
+        """Persist conflict-free authoritative 1m index bars in SQLite `meta` (zero schema changes)."""
+        self.save_m1_bar_state(episode_id, bars, (), max_entries=max_entries)
+
+    def load_m1_uncheckable_state(self, episode_id: str) -> dict[str, Any] | None:
+        raw = self.get_meta(f"m1_uncheckable:{episode_id}")
+        if not raw:
+            return None
+        try:
+            doc = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        return dict(doc) if isinstance(doc, Mapping) else None
+
+    def save_m1_uncheckable_state(self, episode_id: str, state: Mapping[str, Any]) -> None:
+        payload = json.dumps(dict(state), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self._begin_write()
+        try:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (f"m1_uncheckable:{episode_id}", payload),
+            )
+            self.conn.execute("COMMIT;")
+            self._after_store_commit()
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+
+    def clear_m1_uncheckable_state(self, episode_id: str) -> None:
+        key = f"m1_uncheckable:{episode_id}"
         if self.get_meta(key) is None:
             return
         self._begin_write()
         try:
             self.conn.execute("DELETE FROM meta WHERE key=?", (key,))
+            self.conn.execute("COMMIT;")
+            self._after_store_commit()
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+
+    def clear_m1_bar_cache(self, episode_id: str) -> None:
+        keys = (f"m1_bar_cache:{episode_id}", f"m1_uncheckable:{episode_id}")
+        if all(self.get_meta(k) is None for k in keys):
+            return
+        self._begin_write()
+        try:
+            self.conn.execute("DELETE FROM meta WHERE key IN (?, ?)", keys)
             self.conn.execute("COMMIT;")
             self._after_store_commit()
         except Exception:
@@ -1476,8 +1582,8 @@ class ExecutionStore:
         min_age_ms: int = 1_500_000,
         venue_proof: Mapping[str, Any] | None = None,
     ) -> ExecCommand:
-        """Manually resolve an orphan UNKNOWN command past hot-cache + valid_until ONLY with verified venue proof."""
-        if target_status not in {CommandStatus.EXPIRED_UNFILLED, CommandStatus.CANCELLED, CommandStatus.REJECTED}:
+        """Manually resolve an orphan unsubmitted UNKNOWN command past hot-cache ONLY with tightly bound venue absence proof."""
+        if target_status != CommandStatus.EXPIRED_UNFILLED:
             raise ValueError(f"invalid_admin_resolution_status:{target_status.value}")
         op = str(operator or "").strip()
         note = str(evidence_note or "").strip()
@@ -1497,34 +1603,70 @@ class ExecutionStore:
             if cur_status not in {
                 CommandStatus.PREPARED_UNKNOWN,
                 CommandStatus.SUBMIT_UNKNOWN,
-                CommandStatus.CANCEL_UNKNOWN,
             }:
-                raise ValueError(f"command_not_unknown:{cur_status.value}")
+                raise ValueError(f"command_not_eligible_for_admin_absence_resolution:{cur_status.value}")
             created_ms = int(row["created_at_ms"])
             valid_until_ms = int(row["valid_until_ms"])
-            age_ms = max(0, int(now_ms) - created_ms)
-            if age_ms < int(min_age_ms) or int(now_ms) <= (valid_until_ms + 5_000):
-                raise ValueError(
-                    f"unknown_command_not_stale_enough:age_ms={age_ms}:min_age_ms={int(min_age_ms)}:now_ms={int(now_ms)}:valid_until_ms={valid_until_ms}"
-                )
 
-            ep_row = self.conn.execute("SELECT expiry_ms FROM episodes WHERE episode_id=?", (row["episode_id"],)).fetchone()
+            ep_row = self.conn.execute(
+                "SELECT env, subaccount_id, expiry_ms FROM episodes WHERE episode_id=?",
+                (row["episode_id"],),
+            ).fetchone()
             if ep_row is None:
                 raise KeyError(f"missing_episode:{row['episode_id']}")
+            ep_env = str(ep_row["env"] or "").strip().lower()
+            if ep_env not in {"live", "tn"}:
+                raise ValueError(f"unsupported_episode_env_for_admin_resolution:{ep_env!r}")
+            expected_host = "www.deribit.com" if ep_env == "live" else "test.deribit.com"
+            ep_sub = str(ep_row["subaccount_id"] or "").strip()
+            if not ep_sub or ep_sub == "0":
+                raise ValueError(f"episode_subaccount_required:{ep_sub!r}")
             expiry_ms = int(ep_row["expiry_ms"])
+
             filled_amt = D(row["filled_amount"] or "0")
             venue_oid = str(row["venue_order_id"] or "").strip() or None
             lbl = str(row["label"] or "")
+            cmd_inst = str(row["instrument_name"] or "")
+            cmd_dir = str(row["direction"] or "").strip().lower()
+            cmd_amt = D(row["amount"] or "0")
+            if venue_oid is not None or filled_amt != ZERO:
+                raise ValueError("negative_absence_refused_command_has_order_id_or_fills")
+
+            other_blocking = self.conn.execute(
+                """
+                SELECT COUNT(*) FROM commands
+                WHERE episode_id=? AND cmd_id!=? AND instrument_name=?
+                  AND status IN ('OPEN', 'PREPARED_UNKNOWN', 'SUBMIT_UNKNOWN', 'CANCEL_UNKNOWN')
+                """,
+                (row["episode_id"], cmd_id, cmd_inst),
+            ).fetchone()
+            if other_blocking is not None and int(other_blocking[0]) > 0:
+                raise ValueError("other_open_or_unknown_on_instrument")
+
             local_trades = 0
             ev_rows = self.conn.execute(
-                "SELECT order_id, label FROM venue_events WHERE episode_id=? AND event_type='USER_TRADE'",
+                "SELECT event_type, order_id, label, raw_json FROM venue_events WHERE episode_id=? AND event_type IN ('USER_TRADE', 'TX_LOG')",
                 (row["episode_id"],),
             ).fetchall()
             for evr in ev_rows:
-                if (venue_oid and evr["order_id"] == venue_oid) or (lbl and evr["label"] == lbl):
+                ev_type = str(evr["event_type"] or "")
+                ev_oid = str(evr["order_id"] or "").strip() or None
+                ev_lbl = str(evr["label"] or "")
+                if ev_type == "TX_LOG":
+                    try:
+                        raw_doc = json.loads(str(evr["raw_json"] or "{}"))
+                    except ValueError:
+                        raw_doc = {}
+                    if not isinstance(raw_doc, Mapping) or str(raw_doc.get("type") or "").strip().lower() != "trade":
+                        continue
+                    if not ev_oid and raw_doc.get("order_id"):
+                        ev_oid = str(raw_doc.get("order_id") or "").strip() or None
+                if (venue_oid and ev_oid == venue_oid) or (lbl and ev_lbl == lbl):
                     local_trades += 1
+            if local_trades > 0:
+                raise ValueError("negative_absence_refused_local_trade_present")
 
-            # Fail-closed validation of structured exchange proof
+            # Fail-closed validation of structured exchange proof using server time & full identity binding
             source = str(venue_proof.get("source") or "").strip()
             verified_at_ms = venue_proof.get("verified_at_ms")
             srv_ms = venue_proof.get("server_time_ms")
@@ -1532,11 +1674,18 @@ class ExecutionStore:
                 raise ValueError("venue_proof_missing_source")
             if type(verified_at_ms) is not int or not (0 <= (int(now_ms) - verified_at_ms) <= 60_000):
                 raise ValueError("venue_proof_stale_or_invalid_timestamp")
-            if type(srv_ms) is not int or srv_ms <= (valid_until_ms + 5_000):
-                raise ValueError("venue_proof_server_time_not_past_valid_until")
-            if venue_proof.get("endpoint_contradiction") is True:
+            if venue_proof.get("clock_rtt_ok") is not True:
+                raise ValueError("venue_proof_clock_rtt_unreliable")
+            if type(srv_ms) is not int:
+                raise ValueError("venue_proof_missing_server_time")
+            srv_age_ms = srv_ms - created_ms
+            if srv_age_ms < int(min_age_ms) or srv_ms <= (valid_until_ms + 5_000):
+                raise ValueError(
+                    f"unknown_command_not_stale_enough:srv_age_ms={srv_age_ms}:min_age_ms={int(min_age_ms)}:srv_ms={srv_ms}:valid_until_ms={valid_until_ms}"
+                )
+            if venue_proof.get("endpoint_contradiction") is not False:
                 raise ValueError("venue_proof_endpoint_contradiction")
-            if venue_proof.get("duplicate_label_conflict") is True:
+            if venue_proof.get("duplicate_label_conflict") is not False:
                 raise ValueError("venue_proof_duplicate_label_conflict")
             if venue_proof.get("open_orders_complete") is not True:
                 raise ValueError("venue_proof_open_orders_incomplete")
@@ -1544,51 +1693,52 @@ class ExecutionStore:
                 raise ValueError("venue_proof_trades_incomplete")
 
             proof_mode = str(venue_proof.get("proof_mode") or "").strip()
-            if proof_mode == "POSITIVE_TERMINAL_ORDER":
-                proof_oid = str(venue_proof.get("venue_order_id") or "").strip()
-                if not proof_oid:
-                    raise ValueError("venue_proof_missing_venue_order_id")
-                if venue_oid is not None and proof_oid != venue_oid:
-                    raise ValueError(f"venue_order_id_mismatch:{proof_oid}!={venue_oid}")
-                if venue_proof.get("order_absent_from_open") is not True:
-                    raise ValueError("venue_order_still_open_or_unverified")
-                ord_state = str(venue_proof.get("order_state") or "").strip().lower()
-                if ord_state not in {"cancelled", "rejected", "untriggered", "expired"}:
-                    raise ValueError(f"venue_proof_non_terminal_order_state:{ord_state}")
-                if (ord_state == "rejected") != (target_status == CommandStatus.REJECTED):
-                    raise ValueError(f"target_status_state_mismatch:{target_status.value}:{ord_state}")
-                proof_filled = opt_dec(venue_proof.get("filled_amount"))
-                if proof_filled is None or proof_filled != filled_amt:
-                    raise ValueError(f"venue_filled_amount_mismatch:{proof_filled}!={filled_amt}")
-                if target_status in {CommandStatus.EXPIRED_UNFILLED, CommandStatus.REJECTED} and (
-                    proof_filled != ZERO or local_trades > 0
-                ):
-                    raise ValueError("unfilled_resolution_refused_with_fills")
-                resolved_oid = venue_oid or proof_oid
-            elif proof_mode == "NEGATIVE_ABSENCE_PAST_HOT_CACHE":
-                if cur_status not in {CommandStatus.PREPARED_UNKNOWN, CommandStatus.SUBMIT_UNKNOWN}:
-                    raise ValueError(f"cancel_unknown_requires_positive_order_proof:{cur_status.value}")
-                if venue_oid is not None or filled_amt != ZERO or local_trades > 0:
-                    raise ValueError("negative_absence_refused_command_has_order_id_or_fills")
-                if int(venue_proof.get("open_match_count", -1)) != 0:
-                    raise ValueError("venue_open_order_match_present")
-                if venue_proof.get("inst_history_recent_complete") is not True:
-                    raise ValueError("inst_history_recent_incomplete")
-                if venue_proof.get("inst_history_archive_complete") is not True:
-                    raise ValueError("inst_history_archive_incomplete")
-                if int(venue_proof.get("matched_order_count", -1)) != 0:
-                    raise ValueError("venue_history_order_match_present")
-                if int(venue_proof.get("matched_trade_count", -1)) != 0:
-                    raise ValueError("venue_trade_match_present")
-                if venue_proof.get("positions_complete") is not True:
-                    raise ValueError("venue_proof_positions_incomplete")
-                if venue_proof.get("position_reconciled") is not True:
-                    raise ValueError("venue_position_mismatch")
-                if srv_ms >= expiry_ms and venue_proof.get("tx_logs_complete") is not True:
-                    raise ValueError("venue_proof_post_expiry_tx_logs_incomplete")
-                resolved_oid = venue_oid
-            else:
+            if proof_mode != "NEGATIVE_ABSENCE_PAST_HOT_CACHE":
                 raise ValueError(f"invalid_venue_proof_mode:{proof_mode}")
+
+            # 10-field identity binding (env, host, subaccount, authenticated account, episode, cmd, label, instrument, direction, amount)
+            if str(venue_proof.get("env") or "").strip().lower() != ep_env:
+                raise ValueError(f"venue_proof_env_mismatch:{venue_proof.get('env')!r}!={ep_env!r}")
+            if str(venue_proof.get("venue_host") or "").strip().lower() != expected_host:
+                raise ValueError(f"venue_proof_host_mismatch:{venue_proof.get('venue_host')!r}!={expected_host!r}")
+            if str(venue_proof.get("subaccount_id") or "").strip() != ep_sub:
+                raise ValueError(f"venue_proof_subaccount_mismatch:{venue_proof.get('subaccount_id')!r}!={ep_sub!r}")
+            auth_id = str(venue_proof.get("authenticated_account_id") or "").strip()
+            auth_user = str(venue_proof.get("authenticated_account_username") or "").strip()
+            if not auth_id or auth_id == "0" or ep_sub not in ({auth_id, auth_user} - {""}):
+                raise ValueError(f"venue_proof_authenticated_account_mismatch:{auth_id!r}/{auth_user!r}!={ep_sub!r}")
+            if str(venue_proof.get("episode_id") or "") != str(row["episode_id"]):
+                raise ValueError("venue_proof_episode_id_mismatch")
+            if str(venue_proof.get("cmd_id") or "") != cmd_id:
+                raise ValueError("venue_proof_cmd_id_mismatch")
+            if str(venue_proof.get("label") or "") != lbl:
+                raise ValueError("venue_proof_label_mismatch")
+            if str(venue_proof.get("instrument_name") or "") != cmd_inst:
+                raise ValueError("venue_proof_instrument_mismatch")
+            if str(venue_proof.get("direction") or "").strip().lower() != cmd_dir:
+                raise ValueError("venue_proof_direction_mismatch")
+            if self._safe_m1_dec(venue_proof.get("amount")) != cmd_amt:
+                raise ValueError("venue_proof_amount_mismatch")
+
+            for count_k, err_name in (
+                ("open_match_count", "venue_open_order_match_present"),
+                ("matched_order_count", "venue_history_order_match_present"),
+                ("matched_trade_count", "venue_trade_match_present"),
+            ):
+                cnt_val = venue_proof.get(count_k)
+                if type(cnt_val) is not int or cnt_val != 0:
+                    raise ValueError(err_name)
+            if venue_proof.get("inst_history_recent_complete") is not True:
+                raise ValueError("inst_history_recent_incomplete")
+            if venue_proof.get("inst_history_archive_complete") is not True:
+                raise ValueError("inst_history_archive_incomplete")
+            if venue_proof.get("positions_complete") is not True:
+                raise ValueError("venue_proof_positions_incomplete")
+            if venue_proof.get("position_reconciled") is not True:
+                raise ValueError("venue_position_mismatch")
+            if srv_ms >= expiry_ms and venue_proof.get("tx_logs_complete") is not True:
+                raise ValueError("venue_proof_post_expiry_tx_logs_incomplete")
+            resolved_oid = venue_oid
 
             proof_canon = json.dumps(dict(venue_proof), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             proof_sha = hashlib.sha256(proof_canon.encode("utf-8")).hexdigest()

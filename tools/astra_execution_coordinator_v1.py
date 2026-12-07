@@ -455,19 +455,39 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any], *, mode: int = 0o
     os.replace(tmp, path)
 
 
+def _safe_coord_pos_dec(value: Any) -> Decimal | None:
+    try:
+        px = opt_dec(value)
+    except (DecimalException, ValueError, TypeError):
+        return None
+    if px is None or not px.is_finite() or px <= ZERO:
+        return None
+    return px
+
+
 def _book_from_deribit(raw: Mapping[str, Any], instrument_name: str, fetched_at_ms: int) -> BookQuote:
     raw_bids = raw.get("bids") or []
     raw_asks = raw.get("asks") or []
-    bids = tuple(
-        (D(lv[0]), D(lv[1]))
-        for lv in raw_bids[:5]
-        if isinstance(lv, (list, tuple)) and len(lv) >= 2 and lv[0] is not None and lv[1] is not None
-    )
-    asks = tuple(
-        (D(lv[0]), D(lv[1]))
-        for lv in raw_asks[:5]
-        if isinstance(lv, (list, tuple)) and len(lv) >= 2 and lv[0] is not None and lv[1] is not None
-    )
+    bids_list: list[tuple[Decimal, Decimal]] = []
+    for lv in raw_bids[:10]:
+        if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+            bpx = _safe_coord_pos_dec(lv[0])
+            bsz = _safe_coord_pos_dec(lv[1])
+            if bpx is not None and bsz is not None:
+                bids_list.append((bpx, bsz))
+            if len(bids_list) >= 5:
+                break
+    asks_list: list[tuple[Decimal, Decimal]] = []
+    for lv in raw_asks[:10]:
+        if isinstance(lv, (list, tuple)) and len(lv) >= 2:
+            apx = _safe_coord_pos_dec(lv[0])
+            asz = _safe_coord_pos_dec(lv[1])
+            if apx is not None and asz is not None:
+                asks_list.append((apx, asz))
+            if len(asks_list) >= 5:
+                break
+    bids = tuple(bids_list)
+    asks = tuple(asks_list)
     bid_px = bids[0][0] if bids else None
     bid_sz = bids[0][1] if bids else ZERO
     ask_px = asks[0][0] if asks else None
@@ -1085,26 +1105,34 @@ class DeribitRestAdapter:
         def _fetch_books() -> None:
             nonlocal short_book, long_book, spot_usd
             if short_instrument:
-                sb_raw = self._raw_call(
-                    "public/get_order_book",
-                    {"instrument_name": short_instrument, "depth": 5},
-                    private=False,
-                    is_write=False,
-                )
-                sb_fetched = int(time.time() * 1000)
-                short_book = _book_from_deribit(sb_raw, short_instrument, sb_fetched)
-                spot_usd = opt_dec(sb_raw.get("index_price")) or spot_usd
+                try:
+                    sb_raw = self._raw_call(
+                        "public/get_order_book",
+                        {"instrument_name": short_instrument, "depth": 5},
+                        private=False,
+                        is_write=False,
+                    )
+                    sb_fetched = int(time.time() * 1000)
+                    short_book = _book_from_deribit(sb_raw, short_instrument, sb_fetched)
+                    spot_usd = opt_dec(sb_raw.get("index_price")) or spot_usd
+                except VenueTransportError as exc:
+                    if exc.code not in {"10020", "instrument_not_found"}:
+                        raise
             if long_instrument:
-                lb_raw = self._raw_call(
-                    "public/get_order_book",
-                    {"instrument_name": long_instrument, "depth": 5},
-                    private=False,
-                    is_write=False,
-                )
-                lb_fetched = int(time.time() * 1000)
-                long_book = _book_from_deribit(lb_raw, long_instrument, lb_fetched)
-                if spot_usd <= ZERO:
-                    spot_usd = opt_dec(lb_raw.get("index_price")) or spot_usd
+                try:
+                    lb_raw = self._raw_call(
+                        "public/get_order_book",
+                        {"instrument_name": long_instrument, "depth": 5},
+                        private=False,
+                        is_write=False,
+                    )
+                    lb_fetched = int(time.time() * 1000)
+                    long_book = _book_from_deribit(lb_raw, long_instrument, lb_fetched)
+                    if spot_usd <= ZERO:
+                        spot_usd = opt_dec(lb_raw.get("index_price")) or spot_usd
+                except VenueTransportError as exc:
+                    if exc.code not in {"10020", "instrument_not_found"}:
+                        raise
 
         if not self._has_private_auth():
             _fetch_books()
@@ -1125,7 +1153,7 @@ class DeribitRestAdapter:
                 recent_orders_by_label={},
                 recent_trades=(),
                 tx_logs=(),
-                tx_logs_complete=self.mode == "SHADOW_ONLY",
+                tx_logs_complete=False,
                 short_book=short_book,
                 long_book=long_book,
                 short_spec=short_spec,
@@ -1138,6 +1166,7 @@ class DeribitRestAdapter:
                 trades_complete=self.mode == "SHADOW_ONLY",
                 positions_complete=self.mode == "SHADOW_ONLY",
                 clock_rtt_ok=self._last_clock_rtt_ok,
+                venue_host=self._host,
             )
 
         sub_norm = str(self.subaccount_id or "").strip()
@@ -1184,6 +1213,7 @@ class DeribitRestAdapter:
 
         acct_type = str(acct.get("type") or "").strip().lower()
         acct_id_str = str(acct.get("id") or "").strip()
+        acct_user_str = str(acct.get("username") or "").strip()
         if self.mode != "SHADOW_ONLY" and (acct_id_str == "0" or (acct_type == "main" and not self.allow_main_account)):
             asof_now, srv_now = _co_sampled_times()
             return ExchangeFacts(
@@ -1215,11 +1245,14 @@ class DeribitRestAdapter:
                 trades_complete=False,
                 positions_complete=False,
                 clock_rtt_ok=self._last_clock_rtt_ok,
+                authenticated_account_id=acct_id_str,
+                authenticated_account_username=acct_user_str,
+                venue_host=self._host,
             )
 
         if self.subaccount_id:
-            acct_ids = {str(acct.get("id") or ""), str(acct.get("username") or "")}
-            if str(self.subaccount_id) not in acct_ids:
+            acct_ids = {x for x in (acct_id_str, acct_user_str) if x}
+            if str(self.subaccount_id).strip() not in acct_ids:
                 asof_now, srv_now = _co_sampled_times()
                 return ExchangeFacts(
                     asof_ms=asof_now,
@@ -1250,6 +1283,9 @@ class DeribitRestAdapter:
                     trades_complete=False,
                     positions_complete=False,
                     clock_rtt_ok=self._last_clock_rtt_ok,
+                    authenticated_account_id=acct_id_str,
+                    authenticated_account_username=acct_user_str,
+                    venue_host=self._host,
                 )
 
         # Fetch open_orders before positions (reduces spurious RX on concurrent TP fill), and books last for max freshness.
@@ -1326,35 +1362,35 @@ class DeribitRestAdapter:
             recent_trades = tuple(sorted(trades_by_id.values(), key=lambda x: (x.timestamp_ms, x.trade_id)))
 
         tx_logs: list[TxLogEntry] = []
-        tx_complete = True
-        if need_tx_logs and (short_instrument or long_instrument or episode_start_ms is not None):
-            end_ms = server_ms + 60_000
-            start_ms = (
-                max(0, int(episode_start_ms) - 120_000)
-                if episode_start_ms is not None and episode_start_ms > 0
-                else (server_ms - 48 * 3_600_000)
-            )
-            cont = None
-            for _ in range(15):
-                tx_res = self._raw_call(
-                    "private/get_transaction_log",
-                    {
-                        "currency": "BTC",
-                        "start_timestamp": start_ms,
-                        "end_timestamp": end_ms,
-                        "count": 200,
-                        "continuation": cont,
-                    },
-                    private=True,
-                    is_write=False,
+        tx_complete = False
+        if need_tx_logs:
+            if short_instrument or long_instrument or episode_start_ms is not None:
+                end_ms = server_ms + 60_000
+                start_ms = (
+                    max(0, int(episode_start_ms) - 120_000)
+                    if episode_start_ms is not None and episode_start_ms > 0
+                    else (server_ms - 48 * 3_600_000)
                 )
-                rows = tx_res.get("logs") if isinstance(tx_res, Mapping) else []
-                tx_logs.extend(_tx_from_deribit(x) for x in rows)
-                cont = tx_res.get("continuation") if isinstance(tx_res, Mapping) else None
-                if not cont:
-                    break
-            else:
-                tx_complete = False
+                cont = None
+                for _ in range(15):
+                    tx_res = self._raw_call(
+                        "private/get_transaction_log",
+                        {
+                            "currency": "BTC",
+                            "start_timestamp": start_ms,
+                            "end_timestamp": end_ms,
+                            "count": 200,
+                            "continuation": cont,
+                        },
+                        private=True,
+                        is_write=False,
+                    )
+                    rows = tx_res.get("logs") if isinstance(tx_res, Mapping) else []
+                    tx_logs.extend(_tx_from_deribit(x) for x in rows)
+                    cont = tx_res.get("continuation") if isinstance(tx_res, Mapping) else None
+                    if not cont:
+                        tx_complete = True
+                        break
 
         _fetch_books()
         asof_done, srv_done = _co_sampled_times()
@@ -1386,6 +1422,9 @@ class DeribitRestAdapter:
             trades_complete=trades_complete,
             positions_complete=True,
             clock_rtt_ok=self._last_clock_rtt_ok,
+            authenticated_account_id=acct_id_str,
+            authenticated_account_username=acct_user_str,
+            venue_host=self._host,
         )
 
 
@@ -3127,7 +3166,7 @@ class ExecutionCoordinator:
         self._last_step_notes: list[str] = []
         self._last_entry_wait_diag: dict[str, Any] | None = None
         self._entry_diag_by_ep: dict[str, dict[str, Any]] = {}
-        self._settled_entry_diag_cache: dict[str, dict[str, Any]] = {}
+        self._settled_entry_diag_cache: dict[str, dict[str, Any] | None] = {}
         self._settled_ledger_sig: tuple[int, str] | None = None
         self._cached_history_sig: tuple[int, str] | None = None
         self._cached_history_episodes: list[dict[str, Any]] = []
@@ -3153,8 +3192,8 @@ class ExecutionCoordinator:
         for row in res:
             if isinstance(row, (list, tuple)) and len(row) >= 2:
                 ts = _opt_int_ms(row[0])
-                px = opt_dec(row[1])
-                if ts is not None and px is not None and px > ZERO:
+                px = _safe_coord_pos_dec(row[1])
+                if ts is not None and px is not None:
                     pts.append((ts, px))
         return tuple(pts)
 
@@ -3163,12 +3202,13 @@ class ExecutionCoordinator:
         episode_id: str,
         t_now: int,
         *,
+        obs_server_ms: int,
         range_name: str = "1d",
-    ) -> tuple[str, tuple[tuple[int, Decimal], ...] | None]:
+    ) -> tuple[str, tuple[tuple[int, Decimal], ...] | None, int | None]:
         """Launch or harvest an async background index-chart fetch without blocking the main loop."""
         fn = getattr(self.adapter, "get_index_chart_data", None)
         if not callable(fn):
-            return "failed", None
+            return "failed", None, None
         hard_timeout_s = max(0.05, float(self._m1_fetch_timeout_s))
         rec = self._m1_inflight_fetch.get(episode_id)
         if rec is not None:
@@ -3176,18 +3216,19 @@ class ExecutionCoordinator:
             if done_evt.is_set():
                 self._m1_inflight_fetch.pop(episode_id, None)
                 pts = self._parse_m1_points(rec["box"].get("res"))
+                rec_obs_srv = int(rec.get("obs_server_ms") or t_now)
                 stale_timed_out = bool(
                     rec.get("timed_out")
                     and (pts is None or (t_now - int(rec.get("started_ms") or 0)) > 60_000)
                 )
                 if not stale_timed_out:
-                    return ("ready", pts) if pts is not None else ("failed", None)
+                    return ("ready", pts, rec_obs_srv) if pts is not None else ("failed", None, None)
             elif (time.monotonic() - rec["started_mono"]) >= hard_timeout_s:
                 # Keep rec in _m1_inflight_fetch while thread is still alive so <=1 M1 fetch exists per episode.
                 rec["timed_out"] = True
-                return "failed", None
+                return "failed", None, None
             else:
-                return "pending", None
+                return "pending", None, None
 
         box: dict[str, Any] = {}
         done_evt = threading.Event()
@@ -3213,6 +3254,7 @@ class ExecutionCoordinator:
             "done": done_evt,
             "started_mono": time.monotonic(),
             "started_ms": t_now,
+            "obs_server_ms": int(obs_server_ms),
             "timed_out": False,
             "logged_pending": False,
         }
@@ -3221,8 +3263,16 @@ class ExecutionCoordinator:
         if done_evt.is_set():
             self._m1_inflight_fetch.pop(episode_id, None)
             pts = self._parse_m1_points(box.get("res"))
-            return ("ready", pts) if pts is not None else ("failed", None)
-        return "pending", None
+            return ("ready", pts, int(obs_server_ms)) if pts is not None else ("failed", None, None)
+        return "pending", None, None
+
+    def _get_m1_uncheckable_state(self, episode_id: str) -> dict[str, Any] | None:
+        if episode_id in self._m1_uncheckable_state:
+            return self._m1_uncheckable_state[episode_id]
+        persisted = self.store.load_m1_uncheckable_state(episode_id)
+        if persisted is not None:
+            self._m1_uncheckable_state[episode_id] = persisted
+        return persisted
 
     def _clear_ep_m1_runtime(self, episode_id: str, *, clear_persisted: bool = False) -> None:
         self._m1_inflight_fetch.pop(episode_id, None)
@@ -3243,8 +3293,8 @@ class ExecutionCoordinator:
         gap_kind: str | None = None,
         detail_extra: Mapping[str, Any] | None = None,
     ) -> None:
-        prev = self._m1_uncheckable_state.get(ep.episode_id)
-        first_at = int(prev["first_at_ms"]) if prev else t_now
+        prev = self._get_m1_uncheckable_state(ep.episode_id)
+        first_at = int(prev["first_at_ms"]) if (prev and isinstance(prev.get("first_at_ms"), int)) else t_now
         count = (int(prev["consecutive_failures"]) + 1) if prev else 1
         due_age = (t_now - int(due[0])) if due else 0
         persistent = bool(
@@ -3264,6 +3314,7 @@ class ExecutionCoordinator:
         if detail_extra:
             state.update(dict(detail_extra))
         self._m1_uncheckable_state[ep.episode_id] = state
+        self.store.save_m1_uncheckable_state(ep.episode_id, state)
         self._emit_critical_evidence(
             "M1_CHECK",
             now_ms=t_now,
@@ -3286,37 +3337,77 @@ class ExecutionCoordinator:
         self,
         ep: EpisodeState,
         raw_points: tuple[tuple[int, Decimal], ...],
+        *,
+        obs_server_ms: int,
     ) -> list[tuple[int, float]]:
         ep_id = ep.episode_id
-        cache = self._m1_point_cache.get(ep_id)
-        if cache is None:
-            cache = self.store.load_m1_bar_cache(ep_id)
-            self._m1_point_cache[ep_id] = cache
+        if ep_id not in self._m1_point_cache:
+            persisted_bars, persisted_conflicts = self.store.load_m1_bar_state(ep_id)
+            self._m1_point_cache[ep_id] = persisted_bars
+            self._m1_point_conflicts[ep_id] = persisted_conflicts
+        cache = self._m1_point_cache[ep_id]
         conflicts = self._m1_point_conflicts.setdefault(ep_id, [])
-        off_grid: list[tuple[int, Decimal]] = []
-        cache_dirty = False
+
         assert ep.m1_entry_at_ms is not None
+        # Stage copies so partial batch mutations never diverge memory from disk, and strictly bound by maturity + causality.
+        staged_bars: dict[int, Decimal] = {}
+        disk_pruned = False
+        for ts, px in cache.items():
+            if ts % 60_000 == 0 and ep.m1_entry_at_ms < ts < ep.expiry_ms and ts <= obs_server_ms and px.is_finite() and px > ZERO:
+                staged_bars[ts] = px
+            else:
+                disk_pruned = True
+        staged_conflicts: list[tuple[int, Decimal]] = []
+        conflict_keys: set[tuple[int, float]] = set()
+        for ts, px in conflicts:
+            if ts % 60_000 == 0 and ep.m1_entry_at_ms < ts < ep.expiry_ms and ts <= obs_server_ms and px.is_finite() and px > ZERO:
+                k = (ts, float(px))
+                if k not in conflict_keys:
+                    conflict_keys.add(k)
+                    staged_conflicts.append((ts, px))
+            else:
+                disk_pruned = True
+
+        off_grid: list[tuple[int, Decimal]] = []
+        dirty = disk_pruned
         for ts, px in raw_points:
+            if not px.is_finite() or px <= ZERO:
+                continue
             if ts % 60_000 != 0:
-                off_grid.append((ts, px))
+                if ep.m1_entry_at_ms < ts < ep.expiry_ms and ts <= obs_server_ms:
+                    off_grid.append((ts, px))
                 continue
-            if ts <= ep.m1_entry_at_ms or ts >= ep.expiry_ms:
+            if ts <= ep.m1_entry_at_ms or ts >= ep.expiry_ms or (ts + 5_000) > obs_server_ms:
                 continue
-            prev_px = cache.get(ts)
+            prev_px = staged_bars.get(ts)
             if prev_px is None:
-                cache[ts] = px
-                cache_dirty = True
-            elif prev_px != px and (ts, px) not in conflicts:
-                conflicts.append((ts, px))
-        if cache_dirty and not conflicts:
-            self.store.save_m1_bar_cache(ep_id, cache)
-        merged = [(ts, float(px)) for ts, px in sorted(cache.items())]
-        merged.extend((ts, float(px)) for ts, px in conflicts)
+                staged_bars[ts] = px
+                dirty = True
+            elif float(prev_px) != float(px):
+                k = (ts, float(px))
+                if k not in conflict_keys:
+                    conflict_keys.add(k)
+                    staged_conflicts.append((ts, px))
+                    dirty = True
+
+        if dirty:
+            self.store.save_m1_bar_state(ep_id, staged_bars, staged_conflicts)
+        self._m1_point_cache[ep_id] = staged_bars
+        self._m1_point_conflicts[ep_id] = staged_conflicts
+
+        merged = [(ts, float(px)) for ts, px in sorted(staged_bars.items()) if (ts + 5_000) <= obs_server_ms]
+        merged.extend((ts, float(px)) for ts, px in staged_conflicts if (ts + 5_000) <= obs_server_ms)
         merged.extend((ts, float(px)) for ts, px in off_grid)
         merged.sort(key=lambda pair: pair[0])
         return merged
 
-    def _run_in_process_m1_check(self, ep: EpisodeState, t_now: int) -> EpisodeState:
+    def _run_in_process_m1_check(
+        self,
+        ep: EpisodeState,
+        t_now: int,
+        *,
+        obs_server_ms: int | None = None,
+    ) -> EpisodeState:
         """Evaluate due 5m UTC-minute M1 boundary checks in-process without blocking TP/emergency exits."""
         if (
             ep.cashflow_settled
@@ -3330,12 +3421,17 @@ class ExecutionCoordinator:
             self._clear_ep_m1_runtime(ep.episode_id, clear_persisted=bool(ep.cashflow_settled))
             return ep
 
+        eff_srv_ms = (
+            int(obs_server_ms)
+            if obs_server_ms is not None
+            else (self._estimated_server_ms(self._last_facts, t_now) if self._last_facts is not None else t_now)
+        )
         interval_ms = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
         first_at_ms = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000
         last_checked = ep.m1_last_checked_at_ms
         due: list[int] = []
         cp = first_at_ms
-        while cp < ep.expiry_ms and (cp + 5_000) <= t_now:
+        while cp < ep.expiry_ms and (cp + 5_000) <= eff_srv_ms:
             if last_checked is None or cp > last_checked:
                 due.append(cp)
             cp += interval_ms
@@ -3348,8 +3444,13 @@ class ExecutionCoordinator:
                 return ep
             self._m1_last_failed_fetch.pop(ep.episode_id, None)
 
-        chart_range = "2d" if (t_now - ep.m1_entry_at_ms) > 22 * 3_600_000 else "1d"
-        fetch_state, raw_points = self._poll_m1_index_points_nonblocking(ep.episode_id, t_now, range_name=chart_range)
+        chart_range = "2d" if (eff_srv_ms - ep.m1_entry_at_ms) > 22 * 3_600_000 else "1d"
+        fetch_state, raw_points, fetch_obs_srv = self._poll_m1_index_points_nonblocking(
+            ep.episode_id,
+            t_now,
+            obs_server_ms=eff_srv_ms,
+            range_name=chart_range,
+        )
         if fetch_state == "pending":
             rec = self._m1_inflight_fetch.get(ep.episode_id)
             if rec is not None and not rec.get("logged_pending"):
@@ -3394,10 +3495,11 @@ class ExecutionCoordinator:
             "check_clock": {"first_at_ms": first_at_ms, "interval_ms": interval_ms},
             "sampling": player_condition.SAMPLING,
         }
+        merge_obs_srv = min(eff_srv_ms, fetch_obs_srv) if fetch_obs_srv is not None else eff_srv_ms
         index_path = {
             "index_name": "btc_usd",
             "expiry_ms": ep.expiry_ms,
-            "points": self._merge_m1_authoritative_points(ep, raw_points),
+            "points": self._merge_m1_authoritative_points(ep, raw_points, obs_server_ms=merge_obs_srv),
         }
 
         last_ok_cp: int | None = None
@@ -3408,6 +3510,7 @@ class ExecutionCoordinator:
             if st == "triggered":
                 self._m1_last_failed_fetch.pop(ep.episode_id, None)
                 self._m1_uncheckable_state.pop(ep.episode_id, None)
+                self.store.clear_m1_uncheckable_state(ep.episode_id)
                 self.store.update_episode_m1_state(
                     ep.episode_id,
                     m1_last_checked_at_ms=check_at_ms,
@@ -3434,10 +3537,11 @@ class ExecutionCoordinator:
                         m1_last_checked_at_ms=last_ok_cp,
                         now_ms=t_now,
                     )
+                remaining_due = [c for c in due if c >= check_at_ms]
                 self._mark_m1_uncheckable(
                     ep,
                     t_now,
-                    due=due,
+                    due=remaining_due or [check_at_ms],
                     reason=str(res.get("reason") or "uncheckable"),
                     gap_kind=str(res.get("gap_kind") or "uncheckable"),
                     detail_extra={"invalidation": ep.m1_invalidation, **res},
@@ -3447,6 +3551,7 @@ class ExecutionCoordinator:
         if last_ok_cp is not None and last_ok_res is not None:
             self._m1_last_failed_fetch.pop(ep.episode_id, None)
             self._m1_uncheckable_state.pop(ep.episode_id, None)
+            self.store.clear_m1_uncheckable_state(ep.episode_id)
             self.store.update_episode_m1_state(
                 ep.episode_id,
                 m1_last_checked_at_ms=last_ok_cp,
@@ -3780,7 +3885,8 @@ class ExecutionCoordinator:
         for cmd in missing:
             if self._control_interrupt.is_set():
                 break
-            cmd_age_ms = max(0, now_ms - cmd.created_at_ms)
+            cmd_srv_ref = fresh_srv_ms if fresh_srv_ms is not None else now_ms
+            cmd_age_ms = max(0, cmd_srv_ref - cmd.created_at_ms)
             matched_by_oid: dict[str, ExchangeOrder] = {}
             order_state_status = "NOT_QUERIED"
             label_query_status = "NOT_QUERIED"
@@ -4951,15 +5057,16 @@ class ExecutionCoordinator:
             foreign_uids, foreign_oids = self.store.get_foreign_attribution_ids(ep.episode_id)
             auth_cur = self.store.get_capital_auth()
             b_eff = None
-            prev_unck = self._m1_uncheckable_state.get(ep.episode_id) or {}
+            prev_unck = self._get_m1_uncheckable_state(ep.episode_id) or {}
             prev_m1_sig = (
                 ep.m1_last_checked_at_ms,
                 ep.m1_triggered_at_ms,
                 bool(prev_unck.get("persistent")),
                 prev_unck.get("gap_kind") or prev_unck.get("reason"),
             )
-            ep = self._run_in_process_m1_check(ep, t_now)
-            cur_unck = self._m1_uncheckable_state.get(ep.episode_id) or {}
+            m1_obs_srv = self._estimated_server_ms(facts, t_now) if facts.api_error is None else t_now
+            ep = self._run_in_process_m1_check(ep, t_now, obs_server_ms=m1_obs_srv)
+            cur_unck = self._get_m1_uncheckable_state(ep.episode_id) or {}
             cur_m1_sig = (
                 ep.m1_last_checked_at_ms,
                 ep.m1_triggered_at_ms,
@@ -5016,11 +5123,12 @@ class ExecutionCoordinator:
             if ep.phase == LifecyclePhase.ENTRY and res.entry_wait_diag:
                 d_ep = self._entry_diag_by_ep.setdefault(
                     ep.episode_id,
-                    {"wait_counts": {}, "first_wait_at_ms": t_now, "last_wait_at_ms": t_now, "last_wait": None},
+                    {"wait_counts": {}, "first_wait_at_ms": t_now, "last_wait_at_ms": t_now, "last_wait": None, "last_wait_by_reason": {}},
                 )
                 r_code = str(res.entry_wait_diag.get("reason") or "")
                 if r_code:
                     d_ep["wait_counts"][r_code] = d_ep["wait_counts"].get(r_code, 0) + 1
+                    d_ep.setdefault("last_wait_by_reason", {})[r_code] = dict(res.entry_wait_diag)
                 d_ep["last_wait_at_ms"] = t_now
                 d_ep["last_wait"] = dict(res.entry_wait_diag)
             cmds_by_id = {c.cmd_id: c for c in cmds}
@@ -5090,7 +5198,8 @@ class ExecutionCoordinator:
                     if d_mem:
                         wc = d_mem["wait_counts"]
                         dom = max(wc.items(), key=lambda kv: (kv[1], kv[0]))[0] if wc else None
-                        lw = d_mem.get("last_wait") or {}
+                        lw_by_r = d_mem.get("last_wait_by_reason") or {}
+                        lw = (lw_by_r.get(dom) if dom else None) or d_mem.get("last_wait") or {}
                         ep_after_diag = self.store.get_episode(ep.episode_id) or ep
                         cmds_after_diag = self.store.get_commands(ep.episode_id)
                         entry_diag_final = {
@@ -5138,7 +5247,18 @@ class ExecutionCoordinator:
                 synthetic_clock=synthetic_clock,
             )
             if not did_op:
-                break
+                ep_after_op = self.store.get_episode(ep.episode_id)
+                if (
+                    facts.api_error is None
+                    and not effective_need_tx
+                    and not facts.tx_logs_complete
+                    and ep_after_op is not None
+                    and ep_after_op.phase == LifecyclePhase.INVENTORY_CLEARED
+                    and not ep_after_op.cashflow_settled
+                ):
+                    did_op = True
+                else:
+                    break
             if synthetic_clock:
                 t_now += 1
         else:
@@ -5424,8 +5544,8 @@ class ExecutionCoordinator:
                 "actual_exit_reason": derive_actual_exit_reason(ep, ledger),
                 "step_notes": list(self._last_step_notes),
                 "entry_diag": dict(self._last_entry_wait_diag) if (ep.phase == LifecyclePhase.ENTRY and self._last_entry_wait_diag) else None,
-                "alerts": _merge_m1_alerts(ep, self._m1_uncheckable_state.get(ep.episode_id)),
-                "m1_status": _build_m1_status_block(ep, self._m1_uncheckable_state.get(ep.episode_id)),
+                "alerts": _merge_m1_alerts(ep, self._get_m1_uncheckable_state(ep.episode_id)),
+                "m1_status": _build_m1_status_block(ep, self._get_m1_uncheckable_state(ep.episode_id)),
                 "p5_status": p5_status_block,
                 "ledger": ledger,
                 "shadow_counterfactual": shadow_sx,
@@ -5631,29 +5751,33 @@ class ExecutionCoordinator:
         )
         diag: dict[str, Any] | None = None
         if is_zero_fill:
-            cached = self._settled_entry_diag_cache.get(ep_hist.episode_id)
-            if cached is not None:
-                diag = dict(cached)
+            if ep_hist.episode_id in self._settled_entry_diag_cache:
+                cached = self._settled_entry_diag_cache[ep_hist.episode_id]
+                diag = dict(cached) if cached is not None else None
             else:
-                diag = load_entry_diag_from_evidence(
-                    evidence_dir=self._evidence.evidence_dir,
-                    episode_id=ep_hist.episode_id,
-                    created_at_ms=ep_hist.created_at_ms,
-                    closed_at_ms=ep_hist.entry_closed_at_ms or updated_at_ms,
-                    side=ep_hist.side,
-                    short_instrument=ep_hist.short_instrument,
-                    long_instrument=ep_hist.long_instrument,
-                    short_strike_usd=ep_hist.short_strike_usd,
-                    long_strike_usd=ep_hist.long_strike_usd,
-                    expiry_ms=ep_hist.expiry_ms,
-                    target_qty_btc=ep_hist.target_qty_btc,
-                    min_net_credit_per_btc=ep_hist.min_net_credit_per_btc,
-                    max_zero_rec_ep_outlay_btc=ep_hist.max_zero_rec_ep_outlay_btc,
-                    entry_closure_reason=ep_hist.entry_closure_reason,
-                    terminal_outcome=ep_hist.terminal_outcome,
-                    entry_attempts=ep_hist.entry_attempts,
-                    orders_submitted=orders_sub,
-                )
+                try:
+                    diag = load_entry_diag_from_evidence(
+                        evidence_dir=self._evidence.evidence_dir,
+                        episode_id=ep_hist.episode_id,
+                        created_at_ms=ep_hist.created_at_ms,
+                        closed_at_ms=ep_hist.entry_closed_at_ms or updated_at_ms,
+                        side=ep_hist.side,
+                        short_instrument=ep_hist.short_instrument,
+                        long_instrument=ep_hist.long_instrument,
+                        short_strike_usd=ep_hist.short_strike_usd,
+                        long_strike_usd=ep_hist.long_strike_usd,
+                        expiry_ms=ep_hist.expiry_ms,
+                        target_qty_btc=ep_hist.target_qty_btc,
+                        min_net_credit_per_btc=ep_hist.min_net_credit_per_btc,
+                        max_zero_rec_ep_outlay_btc=ep_hist.max_zero_rec_ep_outlay_btc,
+                        entry_closure_reason=ep_hist.entry_closure_reason,
+                        terminal_outcome=ep_hist.terminal_outcome,
+                        entry_attempts=ep_hist.entry_attempts,
+                        orders_submitted=orders_sub,
+                    )
+                except Exception:
+                    diag = None
+                self._settled_entry_diag_cache[ep_hist.episode_id] = dict(diag) if diag is not None else None
         return _build_settled_summary(
             ep_hist,
             hist_ledger,
@@ -6372,6 +6496,15 @@ def _load_credential_secret(name: str, env_var: str) -> str | None:
     return val_env.strip() if isinstance(val_env, str) and val_env.strip() else None
 
 
+def _expected_host_for_env(env: str) -> str:
+    env_norm = str(env or "").strip().lower()
+    if env_norm == "live":
+        return "www.deribit.com"
+    if env_norm == "tn":
+        return "test.deribit.com"
+    raise ValueError(f"unsupported_episode_env_for_admin_resolution:{env!r}")
+
+
 def verify_and_resolve_stale_unknown_command(
     store: ExecutionStore,
     adapter: ExchangeAdapter,
@@ -6380,18 +6513,20 @@ def verify_and_resolve_stale_unknown_command(
     target_status: CommandStatus,
     operator: str,
     evidence_note: str,
-    mode: str = "LIVE",
-    env_tag: str = "live",
-    subaccount_id: str = "",
+    mode: str | None = None,
+    env_tag: str | None = None,
+    subaccount_id: str | None = None,
     allow_main_account: bool | None = None,
     status_path: Path | None = None,
     config: ExecConfig | None = None,
     now_ms: int | None = None,
 ) -> ExecCommand:
-    """Query live/verified venue evidence before resolving an orphan UNKNOWN command past hot-cache."""
-    del mode
-    if isinstance(adapter, DeribitRestAdapter) and not adapter._has_private_auth():
-        raise ValueError("private_venue_auth_required_for_admin_unknown_resolution")
+    """Query live/verified venue evidence before resolving an unsubmitted UNKNOWN command past hot-cache."""
+    if target_status != CommandStatus.EXPIRED_UNFILLED:
+        raise ValueError(f"invalid_admin_resolution_status:{target_status.value}")
+    if not callable(getattr(adapter, "get_order_history_by_instrument", None)):
+        raise ValueError("instrument_history_endpoint_required")
+
     row = store.conn.execute("SELECT * FROM commands WHERE cmd_id=?", (cmd_id,)).fetchone()
     if row is None:
         raise KeyError(f"missing_command:{cmd_id}")
@@ -6402,28 +6537,68 @@ def verify_and_resolve_stale_unknown_command(
     if cmd is None:
         raise KeyError(f"missing_command:{cmd_id}")
 
+    ep_env = str(ep.env or "").strip().lower()
+    expected_host = _expected_host_for_env(ep_env)
+    ep_sub = str(ep.subaccount_id or "").strip()
+    if not ep_sub or ep_sub == "0":
+        raise ValueError(f"episode_subaccount_required:{ep_sub!r}")
+
+    if env_tag is not None and str(env_tag).strip() != "":
+        if str(env_tag).strip().lower() != ep_env:
+            raise ValueError(f"admin_resolve_env_mismatch:caller={env_tag!r}:episode={ep_env!r}")
+    if subaccount_id is not None and str(subaccount_id).strip() != "":
+        if str(subaccount_id).strip() != ep_sub:
+            raise ValueError(f"admin_resolve_subaccount_mismatch:caller={subaccount_id!r}:episode={ep_sub!r}")
+    if mode is not None and str(mode).strip() != "":
+        mode_u = str(mode).strip().upper()
+        if (ep_env == "live" and mode_u == "TESTNET") or (ep_env == "tn" and mode_u == "LIVE"):
+            raise ValueError(f"admin_resolve_mode_mismatch:mode={mode_u!r}:episode_env={ep_env!r}")
+
+    if isinstance(adapter, DeribitRestAdapter):
+        if not adapter._has_private_auth():
+            raise ValueError("private_venue_auth_required_for_admin_unknown_resolution")
+        if str(adapter._host or "").strip().lower() != expected_host:
+            raise ValueError(f"venue_host_mismatch:adapter={adapter._host!r}:expected={expected_host!r}")
+        if str(adapter.subaccount_id or "").strip() != ep_sub:
+            raise ValueError(f"adapter_subaccount_mismatch:adapter={adapter.subaccount_id!r}:episode={ep_sub!r}")
+
+    all_ep_cmds = store.get_commands(ep.episode_id)
+    if any(
+        c.cmd_id != cmd.cmd_id and c.instrument_name == cmd.instrument_name and c.is_open_or_unknown
+        for c in all_ep_cmds
+    ):
+        raise ValueError("other_open_or_unknown_on_instrument")
+
     t_now = int(now_ms if now_ms is not None else time.time() * 1000)
     probe_coord = ExecutionCoordinator(
         mode="SHADOW_ONLY",
-        env_tag=env_tag,
-        subaccount_id=subaccount_id or ep.subaccount_id,
+        env_tag=ep_env,
+        subaccount_id=ep_sub,
         allow_main_account=allow_main_account,
         store=store,
         adapter=adapter,
         status_path=status_path or store.db_path.with_suffix(".admin_probe.json"),
         config=config,
     )
-    need_tx = t_now >= ep.expiry_ms
     facts = probe_coord._fetch_facts_safe(
         ep.short_instrument,
         ep.long_instrument,
         t_now=t_now,
-        need_tx_logs=need_tx,
+        need_tx_logs=True,
         use_cache=False,
         episode_start_ms=ep.created_at_ms,
     )
     if facts is None or facts.api_error is not None:
         raise ValueError(f"venue_facts_unavailable_for_admin_unknown_resolution:{getattr(facts, 'api_error', 'none')}")
+    if str(facts.venue_host or "").strip().lower() != expected_host:
+        raise ValueError(f"venue_proof_host_mismatch:{facts.venue_host!r}!={expected_host!r}")
+    auth_id = str(facts.authenticated_account_id or "").strip()
+    auth_user = str(facts.authenticated_account_username or "").strip()
+    if not auth_id or auth_id == "0" or ep_sub not in ({auth_id, auth_user} - {""}):
+        raise ValueError(f"venue_proof_authenticated_account_mismatch:{auth_id!r}/{auth_user!r}!={ep_sub!r}")
+    if str(facts.account_type or "").strip().lower() == "main" and not bool(allow_main_account):
+        raise ValueError("main_account_forbidden_for_admin_unknown_resolution")
+
     if facts.open_orders_complete:
         open_match = [
             o for o in facts.open_orders
@@ -6431,6 +6606,7 @@ def verify_and_resolve_stale_unknown_command(
         ]
         if open_match:
             raise ValueError(f"venue_order_active_or_filled_refusing_admin_clear:{open_match[0].order_id}")
+
     probed = probe_coord._probe_missing_commands(ep, [cmd], facts, t_now)
     probe = probed.order_probes.get(cmd.cmd_id)
     if probe is None:
@@ -6439,7 +6615,11 @@ def verify_and_resolve_stale_unknown_command(
         raise ValueError("venue_proof_endpoint_contradiction")
     if probe.duplicate_label_conflict:
         raise ValueError("venue_proof_duplicate_label_conflict")
-    srv_ms = probe.fresh_est_server_ms or probed.server_time_ms or t_now
+    if probed.clock_rtt_ok is not True:
+        raise ValueError("venue_proof_clock_rtt_unreliable")
+    if probe.fresh_est_server_ms is None:
+        raise ValueError("venue_proof_missing_fresh_server_time")
+    srv_ms = int(probe.fresh_est_server_ms)
 
     open_orders_list = list(probed.open_orders)
     open_match_count = sum(
@@ -6449,79 +6629,75 @@ def verify_and_resolve_stale_unknown_command(
     if open_match_count > 0:
         raise ValueError("venue_order_active_or_filled_refusing_admin_clear")
 
+    if len(probe.matched_orders) > 1:
+        raise ValueError("venue_proof_duplicate_label_conflict")
     if len(probe.matched_orders) == 1:
         vo = probe.matched_orders[0]
-        if vo.order_state in {"open", "filled"} or vo.filled_amount > ZERO:
-            raise ValueError(f"venue_order_active_or_filled_refusing_admin_clear:{vo.order_state}")
-        proof: dict[str, Any] = {
-            "proof_mode": "POSITIVE_TERMINAL_ORDER",
-            "source": type(adapter).__name__,
-            "verified_at_ms": t_now,
-            "server_time_ms": int(srv_ms),
-            "open_orders_complete": bool(probed.open_orders_complete),
-            "trades_complete": bool(probed.trades_complete),
-            "endpoint_contradiction": False,
-            "duplicate_label_conflict": False,
-            "venue_order_id": vo.order_id,
-            "order_state": vo.order_state,
-            "filled_amount": dec_str(vo.filled_amount) or "0",
-            "order_absent_from_open": True,
-        }
-    elif len(probe.matched_orders) > 1:
-        raise ValueError("venue_proof_duplicate_label_conflict")
+        raise ValueError(f"venue_order_found_use_automatic_reconcile:{vo.order_id}:{vo.order_state}")
+
+    events = store.get_venue_events(ep.episode_id)
+    foreign_uids, foreign_oids = store.get_foreign_attribution_ids(ep.episode_id)
+    ledgers = collect_episode_venue_ledgers(
+        ep,
+        all_ep_cmds,
+        events,
+        facts=probed,
+        foreign_event_uids=foreign_uids,
+        foreign_order_ids=foreign_oids,
+        assume_open_at_expiry=True,
+    )
+    matched_trades = [
+        tr for tr in probed.recent_trades
+        if (cmd.venue_order_id and tr.order_id == cmd.venue_order_id) or (cmd.label and tr.label == cmd.label)
+    ]
+    inst = cmd.instrument_name
+    ep_net = ledgers["ep_net_signed"].get(inst, ZERO)
+    venue_pos = sum((p.size for p in probed.positions if p.instrument_name == inst), ZERO)
+    if srv_ms < ep.expiry_ms:
+        pos_ok = bool(probed.positions_complete and ep_net == venue_pos)
     else:
-        events = store.get_venue_events(ep.episode_id)
-        cmds_all = store.get_commands(ep.episode_id)
-        foreign_uids, foreign_oids = store.get_foreign_attribution_ids(ep.episode_id)
-        ledgers = collect_episode_venue_ledgers(
-            ep,
-            cmds_all,
-            events,
-            facts=probed,
-            foreign_event_uids=foreign_uids,
-            foreign_order_ids=foreign_oids,
-            assume_open_at_expiry=True,
-        )
-        matched_trades = [
-            tr for tr in probed.recent_trades
-            if (cmd.venue_order_id and tr.order_id == cmd.venue_order_id) or (cmd.label and tr.label == cmd.label)
-        ]
-        inst = cmd.instrument_name
-        ep_net = ledgers["ep_net_signed"].get(inst, ZERO)
-        venue_pos = sum((p.size for p in probed.positions if p.instrument_name == inst), ZERO)
-        if srv_ms < ep.expiry_ms:
-            pos_ok = bool(probed.positions_complete and ep_net == venue_pos)
-        else:
-            st1_abs = ledgers["stage1_abs_by_inst"].get(inst, ZERO)
-            pre_exp_abs = abs(ep_net)
-            pos_ok = bool(
-                probed.positions_complete
-                and probed.tx_logs_complete
-                and venue_pos == ZERO
-                and (
-                    (pre_exp_abs > ZERO and st1_abs == pre_exp_abs)
-                    or (pre_exp_abs == ZERO and st1_abs == ZERO and srv_ms >= ep.expiry_ms + 5_000)
-                )
+        st1_abs = ledgers["stage1_abs_by_inst"].get(inst, ZERO)
+        pre_exp_abs = abs(ep_net)
+        pos_ok = bool(
+            probed.positions_complete
+            and probed.tx_logs_complete
+            and venue_pos == ZERO
+            and (
+                (pre_exp_abs > ZERO and st1_abs == pre_exp_abs)
+                or (pre_exp_abs == ZERO and st1_abs == ZERO and srv_ms >= ep.expiry_ms + 5_000)
             )
-        proof = {
-            "proof_mode": "NEGATIVE_ABSENCE_PAST_HOT_CACHE",
-            "source": type(adapter).__name__,
-            "verified_at_ms": t_now,
-            "server_time_ms": int(srv_ms),
-            "open_orders_complete": bool(probed.open_orders_complete),
-            "open_match_count": open_match_count,
-            "label_query_status": probe.label_query_status,
-            "inst_history_recent_complete": bool(probe.inst_history_recent_complete),
-            "inst_history_archive_complete": bool(probe.inst_history_archive_complete),
-            "matched_order_count": 0,
-            "trades_complete": bool(probed.trades_complete),
-            "matched_trade_count": len(matched_trades),
-            "positions_complete": bool(probed.positions_complete),
-            "position_reconciled": pos_ok,
-            "tx_logs_complete": bool(probed.tx_logs_complete),
-            "endpoint_contradiction": False,
-            "duplicate_label_conflict": False,
-        }
+        )
+    proof: dict[str, Any] = {
+        "proof_mode": "NEGATIVE_ABSENCE_PAST_HOT_CACHE",
+        "source": type(adapter).__name__,
+        "env": ep_env,
+        "venue_host": expected_host,
+        "subaccount_id": ep_sub,
+        "authenticated_account_id": auth_id,
+        "authenticated_account_username": auth_user,
+        "episode_id": ep.episode_id,
+        "cmd_id": cmd.cmd_id,
+        "label": cmd.label,
+        "instrument_name": cmd.instrument_name,
+        "direction": cmd.direction,
+        "amount": dec_str(cmd.amount),
+        "verified_at_ms": t_now,
+        "server_time_ms": srv_ms,
+        "clock_rtt_ok": True,
+        "open_orders_complete": bool(probed.open_orders_complete),
+        "open_match_count": open_match_count,
+        "label_query_status": probe.label_query_status,
+        "inst_history_recent_complete": bool(probe.inst_history_recent_complete),
+        "inst_history_archive_complete": bool(probe.inst_history_archive_complete),
+        "matched_order_count": 0,
+        "trades_complete": bool(probed.trades_complete),
+        "matched_trade_count": len(matched_trades),
+        "positions_complete": bool(probed.positions_complete),
+        "position_reconciled": pos_ok,
+        "tx_logs_complete": bool(probed.tx_logs_complete),
+        "endpoint_contradiction": False,
+        "duplicate_label_conflict": False,
+    }
     return store.resolve_stale_unknown_command_admin_only(
         cmd_id,
         target_status=target_status,
@@ -6534,7 +6710,7 @@ def verify_and_resolve_stale_unknown_command(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="xxproject Single-Writer Execution Coordinator (v1.2.0)")
-    parser.add_argument("--mode", choices=ALLOWED_MODES, default="SHADOW_ONLY")
+    parser.add_argument("--mode", choices=ALLOWED_MODES, default=None)
     parser.add_argument("--env-tag", default=None)
     parser.add_argument(
         "--subaccount-id",
@@ -6561,16 +6737,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--reset-grant-baseline", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--admin-resolve-unknown-cmd", default=None)
-    parser.add_argument("--target-status", choices=("EXPIRED_UNFILLED", "CANCELLED", "REJECTED"), default="EXPIRED_UNFILLED")
+    parser.add_argument("--target-status", choices=("EXPIRED_UNFILLED",), default="EXPIRED_UNFILLED")
     parser.add_argument("--operator", default="admin_cli")
     parser.add_argument("--evidence-note", default="")
     args = parser.parse_args(argv)
-    eff_env_tag = args.env_tag or (
-        "live" if args.mode == "LIVE" else (os.environ.get("ASTRA_EXEC_ENV_TAG") or "tn")
-    )
-    eff_base_url = args.base_url or os.environ.get("ASTRA_EXEC_BASE_URL") or (
-        MAINNET_BASE_URL if args.mode == "LIVE" else TESTNET_BASE_URL
-    )
 
     if args.admin_resolve_unknown_cmd:
         cid_adm = _load_credential_secret("deribit_exec_client_id", "DERIBIT_EXEC_CLIENT_ID")
@@ -6581,17 +6751,50 @@ def main(argv: Sequence[str] | None = None) -> int:
             ro_adm_path = Path(cred_adm_dir) / "deribit_exec_readonly_token"
         elif os.environ.get("DERIBIT_EXEC_READONLY_TOKEN_FILE"):
             ro_adm_path = Path(os.environ["DERIBIT_EXEC_READONLY_TOKEN_FILE"])
-        adp_admin = DeribitRestAdapter(
-            mode=args.mode,
-            base_url=eff_base_url,
-            client_id=cid_adm,
-            client_secret=csec_adm,
-            subaccount_id=args.subaccount_id,
-            allow_main_account=args.allow_main_account,
-            read_only_token_file=ro_adm_path,
-        )
+
         st_admin = ExecutionStore(args.db)
         try:
+            row_adm = st_admin.conn.execute(
+                "SELECT episode_id FROM commands WHERE cmd_id=?",
+                (args.admin_resolve_unknown_cmd,),
+            ).fetchone()
+            if row_adm is None:
+                raise KeyError(f"missing_command:{args.admin_resolve_unknown_cmd}")
+            ep_adm = st_admin.get_episode(str(row_adm["episode_id"]))
+            if ep_adm is None:
+                raise KeyError(f"missing_episode:{row_adm['episode_id']}")
+            ep_env = str(ep_adm.env or "").strip().lower()
+            expected_host = _expected_host_for_env(ep_env)
+            expected_url = MAINNET_BASE_URL if ep_env == "live" else TESTNET_BASE_URL
+            ep_sub = str(ep_adm.subaccount_id or "").strip()
+            if not ep_sub or ep_sub == "0":
+                raise ValueError(f"episode_subaccount_required:{ep_sub!r}")
+
+            env_tag_given = args.env_tag or os.environ.get("ASTRA_EXEC_ENV_TAG")
+            if env_tag_given and str(env_tag_given).strip().lower() != ep_env:
+                raise ValueError(f"admin_resolve_env_mismatch:caller={env_tag_given!r}:episode={ep_env!r}")
+            base_url_given = args.base_url or os.environ.get("ASTRA_EXEC_BASE_URL")
+            if base_url_given:
+                given_host = (urlparse(str(base_url_given).strip()).hostname or "").lower()
+                if given_host != expected_host:
+                    raise EnvironmentGuardError(f"admin_resolve_host_mismatch:url={base_url_given!r}:expected={expected_host!r}")
+            if args.subaccount_id and str(args.subaccount_id).strip() != ep_sub:
+                raise ValueError(f"admin_resolve_subaccount_mismatch:caller={args.subaccount_id!r}:episode={ep_sub!r}")
+            if args.mode is not None:
+                m_u = str(args.mode).strip().upper()
+                if (ep_env == "live" and m_u == "TESTNET") or (ep_env == "tn" and m_u == "LIVE"):
+                    raise EnvironmentGuardError(f"admin_resolve_mode_mismatch:mode={m_u!r}:episode_env={ep_env!r}")
+
+            adp_mode = "SHADOW_ONLY" if ro_adm_path is not None else ("LIVE" if ep_env == "live" else "TESTNET")
+            adp_admin = DeribitRestAdapter(
+                mode=adp_mode,
+                base_url=expected_url,
+                client_id=cid_adm,
+                client_secret=csec_adm,
+                subaccount_id=ep_sub,
+                allow_main_account=args.allow_main_account,
+                read_only_token_file=ro_adm_path,
+            )
             resolved_cmd = verify_and_resolve_stale_unknown_command(
                 st_admin,
                 adp_admin,
@@ -6600,8 +6803,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 operator=args.operator,
                 evidence_note=args.evidence_note,
                 mode=args.mode,
-                env_tag=eff_env_tag,
-                subaccount_id=args.subaccount_id,
+                env_tag=ep_env,
+                subaccount_id=ep_sub,
                 allow_main_account=args.allow_main_account,
                 status_path=args.status_path,
             )
@@ -6621,7 +6824,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             st_admin.close()
 
-    if _is_posix_runtime() and args.mode != "SHADOW_ONLY" and not args.once and args.control_socket is None:
+    eff_mode = args.mode or "SHADOW_ONLY"
+    eff_env_tag = args.env_tag or (
+        "live" if eff_mode == "LIVE" else (os.environ.get("ASTRA_EXEC_ENV_TAG") or "tn")
+    )
+    eff_base_url = args.base_url or os.environ.get("ASTRA_EXEC_BASE_URL") or (
+        MAINNET_BASE_URL if eff_mode == "LIVE" else TESTNET_BASE_URL
+    )
+
+    if _is_posix_runtime() and eff_mode != "SHADOW_ONLY" and not args.once and args.control_socket is None:
         raise EnvironmentGuardError("CONTROL_SOCKET_REQUIRED_ON_POSIX_NON_SHADOW")
 
     cid = _load_credential_secret("deribit_exec_client_id", "DERIBIT_EXEC_CLIENT_ID")
@@ -6633,7 +6844,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif os.environ.get("DERIBIT_EXEC_READONLY_TOKEN_FILE"):
         ro_tok_path = Path(os.environ["DERIBIT_EXEC_READONLY_TOKEN_FILE"])
     adapter = DeribitRestAdapter(
-        mode=args.mode,
+        mode=eff_mode,
         base_url=eff_base_url,
         client_id=cid,
         client_secret=csec,
@@ -6644,7 +6855,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     store = ExecutionStore(args.db)
     try:
         coord = ExecutionCoordinator(
-            mode=args.mode,
+            mode=eff_mode,
             env_tag=eff_env_tag,
             subaccount_id=args.subaccount_id,
             allow_main_account=args.allow_main_account,
@@ -6662,7 +6873,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.once:
             res = coord.run_tick()
-            print(json.dumps({"ok": True, "mode": args.mode, "health": res["health"]}, ensure_ascii=False))
+            print(json.dumps({"ok": True, "mode": eff_mode, "health": res["health"]}, ensure_ascii=False))
             return 0
 
         tok = load_control_token(token_file=args.control_token_file) or ""

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Any, Collection, Mapping, Sequence
 
 if __package__:
@@ -1428,30 +1428,34 @@ def evaluate_step(
 
                             if p_cap is not None:
                                 cap_tick = round_tick_down(p_cap, short_spec)
-                                ask_tick = round_tick_down(sb.ask_price, short_spec)
-                                if ask_tick <= cap_tick and cap_tick >= short_spec.tick_size:
-                                    ask_sweep = sweep_ask_price(sb, buy_qty) or sb.ask_price
-                                    limit_cand = round_tick_down(min(max(ask_sweep, sb.ask_price), p_cap), short_spec)
-                                    if sb.min_price is not None and limit_cand < sb.min_price:
-                                        alerts.append("EXIT_PRICE_BELOW_EXCHANGE_MIN_BAND")
-                                    elif limit_cand >= short_spec.tick_size:
-                                        actions.append(
-                                            PolicyAction(
-                                                action_type=ActionType.SUBMIT,
-                                                purpose="RX",
-                                                instrument_name=episode.short_instrument,
-                                                direction="buy",
-                                                amount=buy_qty,
-                                                limit_price=limit_cand,
-                                                time_in_force="IOC",
-                                                reduce_only=True,
-                                                post_only=False,
-                                                reject_post_only=False,
-                                                reason=exit_latch_reason or "AI_REVOKE",
-                                            )
-                                        )
+                                ask_sweep = sweep_ask_price(sb, buy_qty)
+                                if ask_sweep is None:
+                                    alerts.append("QUOTE_UNAVAILABLE_AT_REVOKE")
                                 else:
-                                    notes.append("RX_STAGE1_GUARD_WAIT")
+                                    ask_ref = sb.ask_price if (sb.ask_price is not None and sb.ask_price > ZERO and sb.ask_amount > ZERO) else ask_sweep
+                                    ask_tick = round_tick_down(ask_ref, short_spec)
+                                    if ask_tick <= cap_tick and cap_tick >= short_spec.tick_size:
+                                        limit_cand = round_tick_down(min(max(ask_sweep, ask_ref), p_cap), short_spec)
+                                        if sb.min_price is not None and limit_cand < sb.min_price:
+                                            alerts.append("EXIT_PRICE_BELOW_EXCHANGE_MIN_BAND")
+                                        elif limit_cand >= short_spec.tick_size:
+                                            actions.append(
+                                                PolicyAction(
+                                                    action_type=ActionType.SUBMIT,
+                                                    purpose="RX",
+                                                    instrument_name=episode.short_instrument,
+                                                    direction="buy",
+                                                    amount=buy_qty,
+                                                    limit_price=limit_cand,
+                                                    time_in_force="IOC",
+                                                    reduce_only=True,
+                                                    post_only=False,
+                                                    reject_post_only=False,
+                                                    reason=exit_latch_reason or "AI_REVOKE",
+                                                )
+                                            )
+                                    else:
+                                        notes.append("RX_STAGE1_GUARD_WAIT")
 
         # Branch 2: Sole Resting 85% GTC TP (kept into 08:00Z expiry; dynamic fee solver + != short_qty resync)
         elif entry_closed and short_qty > ZERO and short_spec is not None:
@@ -1630,7 +1634,7 @@ def evaluate_step(
                             "binding_constraint": "book_freshness",
                             "observed_at_ms": now_ms,
                         }
-                    elif sb.bid_price is None or sb.bid_price <= ZERO:
+                    elif sb.bid_price is None or sb.bid_price <= ZERO or sweep_bid_price(sb, min_s) is None:
                         notes.append("ES_WAIT_SHORT_BID")
                         entry_wait_diag = {
                             "reason": "ES_WAIT_SHORT_BID",
@@ -1758,7 +1762,7 @@ def evaluate_step(
                             }
                         else:
                             ep_zero_rec_unit = (
-                                ceil_1e8(episode.max_zero_rec_ep_outlay_btc / target_qty)
+                                (episode.max_zero_rec_ep_outlay_btc / target_qty).quantize(SAT, rounding=ROUND_DOWN)
                                 if (target_qty > ZERO and episode.max_zero_rec_ep_outlay_btc > ZERO)
                                 else config.max_zero_rec_ep_unit_btc
                             )
@@ -1778,7 +1782,8 @@ def evaluate_step(
                                 short_spec=short_spec,
                             )
                             p_ep_cap = exp["max_buy_price_btc"]
-                            ask_tick = round_tick_down(lb.ask_price or p_ask_sweep, long_spec)
+                            ask_ref = lb.ask_price if (lb.ask_price is not None and lb.ask_price > ZERO and lb.ask_amount > ZERO) else p_ask_sweep
+                            ask_tick = round_tick_down(ask_ref, long_spec)
                             if p_ep_cap >= long_spec.tick_size and ask_tick <= p_ep_cap:
                                 raw_lim = min(p_ask_sweep, p_ep_cap)
                                 if lb.max_price is not None and lb.max_price > ZERO:

@@ -22,27 +22,42 @@ def _is_int(value: Any) -> bool:
 def _validate_index_path(index_path: Any, *, expected_expiry_ms: int, max_read_ms: int) -> Mapping[str, Any]:
     if not isinstance(index_path, Mapping):
         raise ValueError("index_path must be a mapping")
-    if index_path.get("index_name") != "btc_usd" or index_path.get("expiry_ms") != expected_expiry_ms:
+    if index_path.get("schema") != "index_path@0.1":
+        raise ValueError("index_path_identity_or_time_conflict:invalid_schema")
+    exp_val = index_path.get("expiry_ms")
+    if index_path.get("index_name") != "btc_usd" or not _is_int(exp_val) or exp_val != expected_expiry_ms:
         raise ValueError("index_path_identity_or_time_conflict:expiry_or_index_name")
     points = index_path.get("points")
     if not isinstance(points, list):
         raise ValueError("index_path_identity_or_time_conflict:invalid_points")
+    seen_pts: dict[int, float] = {}
     for row in points:
-        if not isinstance(row, (list, tuple)) or len(row) < 2:
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
             raise ValueError("index_path_identity_or_time_conflict:malformed_point")
-        t_val, p_val = row[0], row[1]
-        if (
-            isinstance(t_val, bool)
-            or isinstance(p_val, bool)
-            or not isinstance(t_val, (int, float))
-            or not isinstance(p_val, (int, float))
-            or not math.isfinite(float(t_val))
-            or not math.isfinite(float(p_val))
-            or float(p_val) <= 0
-        ):
+        t_raw, p_raw = row[0], row[1]
+        if isinstance(t_raw, bool) or isinstance(p_raw, bool):
             raise ValueError("index_path_identity_or_time_conflict:invalid_point_value")
-        if float(t_val) > max_read_ms:
+        if isinstance(t_raw, int):
+            t_val = t_raw
+        elif isinstance(t_raw, float) and math.isfinite(t_raw) and t_raw.is_integer():
+            t_val = int(t_raw)
+        else:
+            raise ValueError("index_path_identity_or_time_conflict:invalid_point_timestamp")
+        if not isinstance(p_raw, (int, float)) or not math.isfinite(float(p_raw)):
+            raise ValueError("index_path_identity_or_time_conflict:invalid_point_value")
+        p_val = float(p_raw)
+        if t_val <= 0 or p_val <= 0:
+            raise ValueError("index_path_identity_or_time_conflict:invalid_point_value")
+        if t_val > max_read_ms:
             raise ValueError(f"index_path_identity_or_time_conflict:future_point:{t_val}>{max_read_ms}")
+        prev_p = seen_pts.get(t_val)
+        if prev_p is not None and prev_p != p_val:
+            raise ValueError(f"index_path_identity_or_time_conflict:conflicting_duplicate:{t_val}")
+        seen_pts[t_val] = p_val
+    fetched_ms = index_path.get("fetched_at_ms")
+    if fetched_ms is not None:
+        if not _is_int(fetched_ms) or (seen_pts and fetched_ms < max(seen_pts)):
+            raise ValueError("index_path_identity_or_time_conflict:invalid_fetched_at_ms")
     return index_path
 
 
@@ -55,12 +70,20 @@ def _validate_history(source: Mapping[str, Any], *, expected_expiry_ms: int, max
     for row in history:
         if not isinstance(row, Mapping):
             raise ValueError("history_identity_or_time_conflict:non_mapping_row")
-        if row.get("schema") == "structure_snapshot@0.1":
-            if row.get("expiry_ms") != expected_expiry_ms:
-                raise ValueError("history_identity_or_time_conflict:wrong_expiry")
-            at_val = row.get("at_ms")
-            if type(at_val) is int and at_val > max_read_ms:
-                raise ValueError(f"history_identity_or_time_conflict:future_at_ms:{at_val}>{max_read_ms}")
+        if row.get("schema") != "structure_snapshot@0.1":
+            raise ValueError("history_identity_or_time_conflict:invalid_schema")
+        row_exp = row.get("expiry_ms")
+        if not _is_int(row_exp) or row_exp != expected_expiry_ms:
+            raise ValueError("history_identity_or_time_conflict:wrong_expiry")
+        at_val = row.get("at_ms")
+        if not _is_int(at_val):
+            raise ValueError("history_identity_or_time_conflict:invalid_at_ms")
+        if at_val > max_read_ms:
+            raise ValueError(f"history_identity_or_time_conflict:future_at_ms:{at_val}>{max_read_ms}")
+        avail_val = row.get("available_at_ms")
+        if avail_val is not None:
+            if not _is_int(avail_val) or avail_val < at_val or avail_val > max_read_ms:
+                raise ValueError(f"history_identity_or_time_conflict:invalid_or_future_available_at_ms:{avail_val}")
     return history
 
 
@@ -78,10 +101,12 @@ def _validate_band_snapshot(source: Mapping[str, Any], *, min_read_ms: int) -> M
     for field_name, ts in (
         ("source_available_at_ms", band_snapshot.get("source_available_at_ms")),
         ("snapshot_exported_ms", band_snapshot.get("snapshot_exported_ms")),
+        ("ingested_at_ms", band_snapshot.get("ingested_at_ms")),
         ("gex_source_ts_ms", anchor.get("gex_source_ts_ms") if isinstance(anchor, Mapping) else None),
     ):
-        if type(ts) is int and ts > min_read_ms:
-            raise ValueError(f"band_snapshot_future_time_conflict:{field_name}:{ts}>{min_read_ms}")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            if not math.isfinite(float(ts)) or float(ts) > min_read_ms:
+                raise ValueError(f"band_snapshot_future_time_conflict:{field_name}:{ts}>{min_read_ms}")
     return band_snapshot
 
 
@@ -177,7 +202,13 @@ class DefaultCognitivePlugin:
             if not _is_int(read_at_ms) or not _is_int(expiry_ms):
                 raise ValueError(f"missing positive int read_at_ms/expiry_ms on {side} card")
             lvls = card.get("levels")
-            if not isinstance(lvls, list) or any(not isinstance(r, Mapping) or "k" not in r for r in lvls):
+            if not isinstance(lvls, list) or any(
+                not isinstance(r, Mapping)
+                or isinstance(r.get("k"), bool)
+                or not isinstance(r.get("k"), (int, float))
+                or not math.isfinite(float(r["k"]))
+                for r in lvls
+            ):
                 raise ValueError(f"missing_required_source_evidence:levels on {side} card")
             by_side[side] = (case, card)
             reads.append(read_at_ms)
@@ -187,14 +218,16 @@ class DefaultCognitivePlugin:
             raise ValueError("pair expiry_ms mismatch across cards")
         expected_expiry_ms = next(iter(expiries))
         ctx_exp = context.get("expiry_ms") if isinstance(context, Mapping) else None
-        if _is_int(ctx_exp) and ctx_exp != expected_expiry_ms:
-            raise ValueError(f"context expiry_ms mismatch: {ctx_exp} != {expected_expiry_ms}")
+        if ctx_exp is not None and (not _is_int(ctx_exp) or ctx_exp != expected_expiry_ms):
+            raise ValueError(f"context expiry_ms mismatch: {ctx_exp!r} != {expected_expiry_ms}")
 
         if len(by_side) == 1:
             absent_sides = source.get("absent_sides")
             expected_absent = {"put", "call"} - set(by_side)
             if not isinstance(absent_sides, Mapping) or set(absent_sides.keys()) != expected_absent:
                 raise ValueError("single-side source requires absent_sides matching missing side")
+        elif source.get("absent_sides"):
+            raise ValueError("unexpected_absent_sides_on_two_side_source")
 
         if "index_path" not in source or source.get("index_path") is None:
             raise ValueError("missing_required_source_evidence:index_path")

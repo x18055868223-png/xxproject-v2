@@ -125,8 +125,20 @@ def _adapt_order(oo: sim.OracleExchangeOrder | sim.OracleOrder) -> contracts.Exc
 class SimExchangeAdapter:
     """In-memory adapter wrapping SimulatedDeribitVenue for ExecutionCoordinator."""
 
-    def __init__(self, venue: sim.SimulatedDeribitVenue) -> None:
+    def __init__(
+        self,
+        venue: sim.SimulatedDeribitVenue,
+        *,
+        venue_host: str = "test.deribit.com",
+        account_type: str = "subaccount",
+        authenticated_account_id: str | None = None,
+        authenticated_account_username: str = "",
+    ) -> None:
         self.venue = venue
+        self.venue_host = venue_host
+        self.account_type = account_type
+        self.authenticated_account_id = authenticated_account_id
+        self.authenticated_account_username = authenticated_account_username
         self.disable_cod_calls = 0
         self.book_fetch_calls = 0
 
@@ -200,7 +212,7 @@ class SimExchangeAdapter:
                     recent_orders_by_label={},
                     recent_trades=(),
                     tx_logs=txs,
-                    tx_logs_complete=True,
+                    tx_logs_complete=need_tx_logs,
                     short_book=None,
                     long_book=None,
                     short_spec=None,
@@ -209,9 +221,13 @@ class SimExchangeAdapter:
                     balance_btc=D(acct["balance"]),
                     portfolio_margining_enabled=bool(acct.get("portfolio_margining_enabled")),
                     margin_model=str(acct.get("margin_model") or ("PM" if acct.get("portfolio_margining_enabled") else "SM")),
+                    account_type=self.account_type,
                     trades_complete=True,
                     positions_complete=True,
                     clock_rtt_ok=True,
+                    authenticated_account_id=(self.authenticated_account_id if self.authenticated_account_id is not None else self.venue.subaccount_id),
+                    authenticated_account_username=self.authenticated_account_username,
+                    venue_host=self.venue_host,
                 )
             of = self.venue.build_facts(short_inst, long_inst, page_limit=100, follow_pagination=True)
         except sim.RateLimitError as exc:
@@ -281,7 +297,7 @@ class SimExchangeAdapter:
             )
             if need_tx_logs
             else (),
-            tx_logs_complete=of.tx_logs_complete if need_tx_logs else True,
+            tx_logs_complete=of.tx_logs_complete if need_tx_logs else False,
             short_book=_adapt_book(of.short_book) if short_inst else None,
             long_book=_adapt_book(of.long_book) if long_inst else None,
             short_spec=_adapt_spec(of.short_spec) if short_inst else None,
@@ -292,9 +308,13 @@ class SimExchangeAdapter:
             balance_btc=D(of.balance_btc) if of.balance_btc is not None else D(of.equity_btc),
             portfolio_margining_enabled=bool(of.portfolio_margining_enabled),
             margin_model=of.margin_model,
+            account_type=self.account_type,
             trades_complete=of.history_complete,
             positions_complete=True,
             clock_rtt_ok=True,
+            authenticated_account_id=(self.authenticated_account_id if self.authenticated_account_id is not None else of.subaccount_id),
+            authenticated_account_username=self.authenticated_account_username,
+            venue_host=self.venue_host,
         )
 
     def submit_order(
@@ -2332,6 +2352,8 @@ def test_m1_tp_cancel_unknown_retry_both_itm_grace_and_admin_unknown_cli(tmp_pat
             target_status=contracts.CommandStatus.EXPIRED_UNFILLED,
             operator="ops_test",
             evidence_note="verified_absent_on_deribit_history",
+            env_tag="tn",
+            subaccount_id="sub-tn-1",
             status_path=tmp_path / "adm_st.json",
             now_ms=v_adm.server_time_ms,
         )

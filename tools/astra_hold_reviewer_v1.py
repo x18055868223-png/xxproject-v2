@@ -1155,17 +1155,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--deribit-base-url", default=None)
     parser.add_argument("--workbench-url", default=os.environ.get("ASTRA_WORKBENCH_URL", "http://127.0.0.1:8895"))
     parser.add_argument("--max-status-age-ms", type=int, default=DEFAULT_MAX_STATUS_AGE_MS)
-    raw_cd = os.environ.get("ASTRA_HOLD_REVIEW_COOLDOWN_MS")
-    default_cd = int(raw_cd) if (raw_cd is not None and raw_cd.strip() != "") else DEFAULT_HOLD_REVIEW_COOLDOWN_MS
     parser.add_argument(
         "--cooldown-ms",
         type=int,
-        default=default_cd,
+        default=None,
     )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--allow-pre-es", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.cooldown_ms is None:
+        raw_cd = os.environ.get("ASTRA_HOLD_REVIEW_COOLDOWN_MS")
+        if raw_cd is not None and raw_cd.strip() != "":
+            try:
+                args.cooldown_ms = int(raw_cd.strip())
+            except ValueError as exc:
+                raise ValueError(f"invalid_ASTRA_HOLD_REVIEW_COOLDOWN_MS:{raw_cd!r}") from exc
+        else:
+            args.cooldown_ms = DEFAULT_HOLD_REVIEW_COOLDOWN_MS
+    if int(args.cooldown_ms) < 0:
+        raise ValueError(f"negative_cooldown_ms_forbidden:{args.cooldown_ms}")
 
     recheck_fn: Callable[[], contracts.EpisodeState | None]
     if args.exec_status or not args.exec_db:

@@ -140,11 +140,11 @@ def _make_minute_points(
 
 
 def _make_instruments(expiry_ms: int) -> list[dict[str, Any]]:
-    names = [
-        "BTC-TEST-58000-P",
-        "BTC-TEST-56000-P",
-        "BTC-TEST-66000-C",
-        "BTC-TEST-68000-C",
+    specs = [
+        ("BTC-TEST-58000-P", "put", 58000),
+        ("BTC-TEST-56000-P", "put", 56000),
+        ("BTC-TEST-66000-C", "call", 66000),
+        ("BTC-TEST-68000-C", "call", 68000),
     ]
     return [
         {
@@ -152,8 +152,12 @@ def _make_instruments(expiry_ms: int) -> list[dict[str, Any]]:
             "expiration_timestamp": expiry_ms,
             "settlement_currency": "BTC",
             "is_active": True,
+            "option_type": opt_type,
+            "strike": strike,
+            "kind": "option",
+            "base_currency": "BTC",
         }
-        for name in names
+        for name, opt_type, strike in specs
     ]
 
 
@@ -999,7 +1003,7 @@ def test_baseline_identity_retry_recovery_and_historical_immutability(
             {
                 "input_sha256": seal.sha(old_inp_bytes),
                 "source_sha256": seal.sha(old_src_bytes),
-                "hand_frozen_at_ms": now_ms - 5_000,
+                "hand_frozen_at_ms": max_read + 100,
                 "cognitive_plugin": "default_v1",
                 "cognitive_version": "player_initial_system@1.6-underwriting",
             }
@@ -1267,3 +1271,292 @@ def test_mixed_archive_workbench_skew_recovers_with_full_workbench_pair(
         )
     assert out is not None, diag
     assert [c["case_id"] for c in out["cases"]] == [wb_put["case_id"], wb_call["case_id"]]
+
+
+# =====================================================================
+# (8) Round 3 Adversarial Closure: CCE-R1 F1-F9 + CRLF Homologous Boundaries
+# =====================================================================
+def test_cce_r1_round3_f1_to_f9_and_crlf_closure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import astra_anchor_relative_v1 as anchor_rel
+    from tools import astra_deribit_public_v1 as deribit_pub
+    from tools import astra_expiry_structure_v1 as expiry_struct
+
+    now_sec = int(time.time())
+    now_ms = ((now_sec // 60) - 1) * 60 * 1000 + 15_000
+    slot_ms = now_ms - 120_000
+    expiry_ms = slot_ms + 57_600_000
+    plan_doc = json.loads(OFFICIAL_PLAN_PATH.read_text(encoding="utf-8"))
+
+    put_case = _make_rich_p0_case(
+        side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
+        short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, asof_offset_ms=-4_000,
+    )
+    call_case = _make_rich_p0_case(
+        side="call", short_inst="BTC-TEST-66000-C", long_inst="BTC-TEST-68000-C",
+        short_strike=66_000, long_strike=68_000, expiry_ms=expiry_ms, now_ms=now_ms, asof_offset_ms=-3_000,
+    )
+    min_read = int(put_case["build"]["built_at_ms"])
+    max_read = int(call_case["build"]["built_at_ms"])
+
+    # F1: straddling row (at_ms <= max_read < available_at_ms) excluded by load_structure_history,
+    # non-shadowing covered_at, conflicting Put vs Call live pins both retained, & rejected by default_v1
+    arch_f1 = tmp_path / "arch_f1"
+    exp_day = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc).date().isoformat()
+    (arch_f1 / "structure").mkdir(parents=True, exist_ok=True)
+    straddle_at = max_read - 12_000
+    straddle_row = {
+        "schema": "structure_snapshot@0.1", "expiry_ms": expiry_ms, "at_ms": straddle_at,
+        "available_at_ms": max_read + 5_000, "strikes": [{"k": 60_000, "c_oi": 100, "p_oi": 100}],
+        "profile": {"walls": {"pin": 60_000}},
+    }
+    valid_row = {
+        "schema": "structure_snapshot@0.1", "expiry_ms": expiry_ms, "at_ms": max_read - 180_000,
+        "available_at_ms": max_read - 170_000, "strikes": [{"k": 60_000, "c_oi": 100, "p_oi": 100}],
+        "profile": {"walls": {"pin": 61_500}},
+    }
+    (arch_f1 / "structure" / f"{exp_day}.jsonl").write_text(
+        json.dumps(straddle_row) + "\n" + json.dumps(valid_row) + "\n", encoding="utf-8"
+    )
+    # Use identical at_ms for Put and Call live pins with different pin values -> both retained + non-shadowing covered_at!
+    put_same = json.loads(json.dumps(put_case))
+    call_same = json.loads(json.dumps(call_case))
+    shared_l3_at = max_read - 60_000
+    put_same["layers"]["L3"][0]["asof_ms"] = shared_l3_at
+    put_same["layers"]["L3"][0]["available_at_ms"] = shared_l3_at + 1_000
+    put_same["layers"]["L3"][0]["values"]["walls"]["pin"] = 61_000
+    call_same["layers"]["L3"][0]["asof_ms"] = shared_l3_at
+    call_same["layers"]["L3"][0]["available_at_ms"] = shared_l3_at + 1_000
+    call_same["layers"]["L3"][0]["values"]["walls"]["pin"] = 62_000
+    live_rows = expiry_struct.collect_live_structure_rows([put_same, call_same], expiry_ms, max_read)
+    assert len(live_rows) == 2
+    hist_f1 = expiry_struct.load_structure_history(arch_f1, expiry_ms, max_read, cases=[put_same, call_same])
+    assert all(r["available_at_ms"] <= max_read for r in hist_f1)
+    assert len([r for r in hist_f1 if r["at_ms"] == shared_l3_at]) == 2
+    # F2: unclocked L3.expiry_walls backfilled cleanly with compat_backfill_applied=True
+    unclocked_case = json.loads(json.dumps(put_case))
+    del unclocked_case["layers"]["L3"][0]["available_at_ms"]
+    live_backfilled = expiry_struct.collect_live_structure_rows([unclocked_case], expiry_ms, max_read)
+    assert len(live_backfilled) == 1 and live_backfilled[0].get("compat_backfill_applied") is True
+    assert live_backfilled[0].get("backfill_source") == "L3.expiry_walls.asof_ms"
+
+    # default_v1 rejects straddling row in history
+    bad_hist_src = {
+        "cases": [put_case, call_case],
+        "cards": [{"schema": "level_card@0.1", "case_id": c["case_id"], "side": ("put" if i == 0 else "call"), "expiry_ms": expiry_ms, "contract_key": ("BTC-TEST-58000-P|BTC-TEST-56000-P" if i == 0 else "BTC-TEST-66000-C|BTC-TEST-68000-C"), "read_at_ms": int(c["build"]["built_at_ms"]), "index_usd": 62_000.0, "levels": []} for i, c in enumerate((put_case, call_case))],
+        "index_path": {"schema": "index_path@0.1", "index_name": "btc_usd", "expiry_ms": expiry_ms, "fetched_at_ms": max_read, "timestamp_semantics": "unverified_minute_label", "points": _make_minute_points(max_read - MINUTE, hours=30, base_price=62_000.0)},
+        "history": [straddle_row],
+    }
+    plug = default_v1.DefaultCognitivePlugin()
+    with pytest.raises(ValueError, match="history"):
+        plug.render_evidence(bad_hist_src, {"expiry_ms": expiry_ms})
+
+    # F3: DeribitPublicClient rejects bool/non-int timestamps; default_v1 & deal_runner reject conflicting duplicates & missing schema
+    pub = deribit_pub.DeribitPublicClient()
+    monkeypatch.setattr(pub, "_raw_get", lambda *_a, **_kw: [[True, 62000.0], [1795000000000.5, 62000.0], [1795000020000, -1.0], [1795000020000, 62000.0]])
+    assert pub.get_index_chart_data() == ((1795000020000, 62000.0),)
+
+    bad_ip_src = json.loads(json.dumps(bad_hist_src))
+    bad_ip_src["history"] = []
+    del bad_ip_src["index_path"]["schema"]
+    with pytest.raises(ValueError, match="index_path"):
+        plug.render_evidence(bad_ip_src, {"expiry_ms": expiry_ms})
+    bad_ip_src["index_path"]["schema"] = "index_path@0.1"
+    p_last = bad_ip_src["index_path"]["points"][-1]
+    bad_ip_src["index_path"]["points"].append([p_last[0], p_last[1] + 100.0])
+    with pytest.raises(ValueError, match="conflicting|duplicate|index_path"):
+        plug.render_evidence(bad_ip_src, {"expiry_ms": expiry_ms})
+
+    # F4 & F6 & F3 exact-dup dedup inside _collect_scheduled_market_cases:
+    # Edge 60s maturity check rejects when latest <= tick - 60_000 is missing even if a point within (tick-60s, tick] exists
+    arch_ok = tmp_path / "arch_ok"
+    _write_archive_case(arch_ok, slot_ms, "put", put_case)
+    _write_archive_case(arch_ok, slot_ms, "call", call_case)
+    _seed_full_archive_metadata(arch_ok, expiry_ms=expiry_ms, min_read=min_read, max_read=max_read)
+    base_pts = _make_minute_points(max_read - MINUTE, hours=30, base_price=62_000.0)
+    # Exact duplicate (t, p) deduplication inside _collect_scheduled_market_cases succeeds cleanly
+    _seed_native_level_card(arch_ok, exp_day=exp_day, case_obj=put_case, points=base_pts, structure_rows=[valid_row], flow_rows=[], strikes=[58_000])
+    _seed_native_level_card(arch_ok, exp_day=exp_day, case_obj=call_case, points=base_pts, structure_rows=[valid_row], flow_rows=[], strikes=[66_000])
+    dup_pts = list(base_pts) + [base_pts[-1]]
+    out_dup = deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
+        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=dup_pts),
+    )
+    assert out_dup is not None and len(out_dup["index_path"]["points"]) == len(base_pts)
+
+    # Edge 60s maturity check rejects BOTH Path A native cards AND Path B fallback when latest <= tick - 60_000 is missing
+    gap_pts = [p for p in base_pts if p[0] < min_read - 700_000] + [(min_read - 10_000, 62_000.0), (max_read - 10_000, 62_000.0)]
+    fake_gap = _FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=gap_pts)
+    diag_f4: dict[str, Any] = {}
+    assert deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
+        workbench_url="off", plan_doc=plan_doc, public_client=fake_gap, diagnostics=diag_f4,
+    ) is None
+    assert "no_eligible_point_before_boundary" in str(diag_f4.get("index_path_error"))
+
+    # F6: wrong strike/option_type or conflicting duplicate instrument fails closed
+    bad_insts = _make_instruments(expiry_ms)
+    bad_insts[0]["strike"] = 59_000  # wrong strike!
+    diag_f6: dict[str, Any] = {}
+    assert deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
+        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=bad_insts, index_points=base_pts), diagnostics=diag_f6,
+    ) is None
+    assert "unverified_legs" in str(diag_f6.get("instruments_error"))
+
+    dup_insts = _make_instruments(expiry_ms)
+    dup_insts.append(dict(dup_insts[0], settlement_currency="USDC"))
+    diag_f6_dup: dict[str, Any] = {}
+    assert deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_ok,
+        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=dup_insts, index_points=base_pts), diagnostics=diag_f6_dup,
+    ) is None
+    assert "conflicting_instrument_rows" in str(diag_f6_dup.get("instruments_error"))
+
+    # F7: frozen_band handles malformed non-dict inputs safely; 04:15 UTC resolves <D-1>.jsonl
+    assert anchor_rel.frozen_band("not_a_dict", now_ms) is None
+    assert anchor_rel.frozen_band({"factor_snapshot": "bad"}, now_ms) is None
+    assert anchor_rel.frozen_band({"factor_snapshot": {"anchor": []}}, now_ms) is None
+    # Cutoff 2026-12-07T08:00:00Z -> start = 04:00:00Z; band exported at 03:50:00Z lives in 2026-12-06 or 2026-12-07; cutoff 04:15Z -> start = 00:15Z -> prior day 23:55Z!
+    arch_band = tmp_path / "arch_band_day"
+    (arch_band / "band_snapshots").mkdir(parents=True, exist_ok=True)
+    cutoff_0415 = int(dt.datetime(2026, 12, 7, 4, 15, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
+    prev_day_ts = int(dt.datetime(2026, 12, 6, 23, 55, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
+    (arch_band / "band_snapshots" / "2026-12-06.jsonl").write_text(
+        json.dumps({
+            "snapshot_exported_ms": prev_day_ts, "source_available_at_ms": prev_day_ts + 1_000,
+            "factor_snapshot": {"anchor": {"gex_source_ts_ms": prev_day_ts - 5_000, "band_half": 420.0, "band_clamped": False, "ready": True, "freshness": "FRESH"}},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    resolved_b = anchor_rel.resolve_band_snapshot(arch_band, cutoff_0415)
+    assert resolved_b is not None and resolved_b["factor_snapshot"]["anchor"]["band_half"] == 420.0
+
+    # F8: unsorted structure snapshots + corrupt structure/flow rows inside _collect_scheduled_market_cases pick max (at_ms, available_at_ms) strikes & drop corrupt rows
+    arch_f8 = tmp_path / "arch_f8"
+    _write_archive_case(arch_f8, slot_ms, "put", put_case)
+    _write_archive_case(arch_f8, slot_ms, "call", call_case)
+    _seed_full_archive_metadata(arch_f8, expiry_ms=expiry_ms, min_read=min_read, max_read=max_read)
+    s_old = dict(valid_row, at_ms=max_read - 300_000, available_at_ms=max_read - 290_000, strikes=[{"k": 50_000, "c_oi": 1, "p_oi": 1}])
+    s_new = dict(valid_row, at_ms=max_read - 120_000, available_at_ms=max_read - 110_000, strikes=[{"k": 58_000, "c_oi": 1, "p_oi": 1}, {"k": 66_000, "c_oi": 1, "p_oi": 1}])
+    s_corrupt = dict(valid_row, at_ms=max_read - 60_000, available_at_ms=max_read - 90_000)  # available_at_ms < at_ms
+    (arch_f8 / "structure" / f"{exp_day}.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in (s_new, s_corrupt, s_old)) + "\n", encoding="utf-8"
+    )
+    f_corrupt = {"schema": "strike_flow@0.1", "to_ms": max_read - 10_000, "expiry_ms": expiry_ms, "rows": []}  # missing from_ms
+    with (arch_f8 / "flow" / f"{exp_day}.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(f_corrupt) + "\n")
+    out_f8 = deal_runner._collect_scheduled_market_cases(
+        slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_f8,
+        workbench_url="off", plan_doc=plan_doc, public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
+    )
+    assert out_f8 is not None and len(out_f8["cards"]) == 2
+    card_strikes = {lv.get("k") for c in out_f8["cards"] for lv in (c.get("levels") or []) if isinstance(lv, dict)}
+    assert 50_000 not in card_strikes and (58_000 in card_strikes or 66_000 in card_strikes)
+
+    # F5 + CRLF: saved-reply tampered request_body_sha256 & None request_body_sha256 fenced as DELIVERY_UNKNOWN + CRLF input.md digest
+    dos = tmp_path / "dos_r3_f5"
+    with monkeypatch.context() as mp:
+        mp.setattr(instruction, "post_response", lambda *_a, **_kw: {"model": "gpt-test", "received_at_ms": now_ms, "text": "{}"})
+        res_none_sha = deal_runner.freeze_and_advance_hand(
+            dos, dossier_id="Deribit_BTC_F5", hand_id="hand_f5_none", expiry_ms=expiry_ms,
+            source={**bad_hist_src, "index_path": {**bad_hist_src["index_path"], "points": base_pts}, "history": []},
+            plugin=plug, llm_config={"endpoint": "http://127.0.0.1:9/v1", "api_key": "k", "model": "gpt-test"},
+            clock=lambda: now_ms + 1_000, slot_ms=slot_ms,
+        )
+    assert res_none_sha["status"] == "DELIVERY_UNKNOWN"
+    h_f5 = dos / "dossiers" / "Deribit_BTC_F5" / "hands" / "hand_f5_none"
+    # Second advance_hand stays DELIVERY_UNKNOWN_FENCED
+    pspec = {"prompt_version": plug.version, "system_prompt": plug.system_prompt({})}
+    res_fenced = deal_runner.advance_hand(h_f5, llm_config={"endpoint": "http://127.0.0.1:9/v1", "model": "gpt-test"}, prompt_spec=pspec, clock=lambda: now_ms + 2_000)
+    assert res_fenced["status"] == "DELIVERY_UNKNOWN_FENCED"
+
+    # Tampered saved-reply digest gets fenced (not blindly recovered!)
+    cat_f5 = instruction.candidates(
+        {"put": seal.extract_source_contract({**bad_hist_src}, "put")[0], "call": seal.extract_source_contract({**bad_hist_src}, "call")[0]},
+        json.loads((h_f5 / "evidence" / "identity.json").read_text(encoding="utf-8"))["input_sha256"],
+        "hand_f5_none",
+    )
+    put_cid_f5 = next(cid for cid in cat_f5 if cid.startswith("put-"))
+    call_dir_f5 = next((h_f5 / "api_calls").iterdir())
+    (call_dir_f5 / "reply.json").write_bytes(seal.encode({
+        "model": "gpt-test", "received_at_ms": now_ms + 500, "request_body_sha256": "f" * 64,
+        "text": json.dumps({"id": "r1", "object": "response", "status": "completed", "output": [{"type": "function_call", "name": "deliver_verdict", "status": "completed", "arguments": json.dumps({"verdict": {"action": "Accept", "candidate": put_cid_f5, "m1": "new_entry", "ard": {"depends": False}, "conditions": "c", "strongest_counter": "s", "rationale": "r", "cognitive_notes": "n"}})}]}),
+    }))
+    res_tampered_rep = deal_runner.advance_hand(h_f5, llm_config={"endpoint": "http://127.0.0.1:9/v1", "model": "gpt-test"}, prompt_spec=pspec, clock=lambda: now_ms + 3_000)
+    assert res_tampered_rep["status"] == "DELIVERY_UNKNOWN_FENCED" and "mismatch" in str(res_tampered_rep.get("reason"))
+
+    # CRLF: input.md with \r\n must check raw bytes cleanly, AND LF vs CRLF mismatch raises BEFORE creating api_calls/*
+    h_crlf = tmp_path / "dos_crlf" / "dossiers" / "D" / "hands" / "h_crlf"
+    (h_crlf / "evidence").mkdir(parents=True, exist_ok=True)
+    crlf_bytes = b"line1\r\nline2\r\n"
+    src_crlf_bytes = seal.encode({"cases": [put_case, call_case], "cards": bad_hist_src["cards"]})
+    (h_crlf / "evidence" / "input.md").write_bytes(crlf_bytes)
+    (h_crlf / "evidence" / "source.json").write_bytes(src_crlf_bytes)
+    (h_crlf / "evidence" / "identity.json").write_bytes(seal.encode({
+        "input_sha256": seal.sha(crlf_bytes), "source_sha256": seal.sha(src_crlf_bytes),
+        "hand_frozen_at_ms": max_read + 100, "cognitive_plugin": "default_v1", "cognitive_version": plug.version,
+    }))
+    (h_crlf / "expected.json").write_bytes(seal.encode({
+        "dossier_id": "D", "hand_id": "h_crlf", "expiry_ms": expiry_ms, "verdict_seal": seal.VERDICT_SEAL,
+        "evidence_input_sha256": seal.sha(crlf_bytes), "evidence_source_sha256": seal.sha(src_crlf_bytes),
+        "plan": {"plan_id": "daily_r16@8", "verdict_interface": instruction.INTERFACE},
+    }))
+    with _responses_server(lambda body: _script(body, side="put", rule="new_entry")) as (ep_url, _posted):
+        res_crlf = deal_runner.advance_hand(
+            h_crlf, llm_config={"endpoint": ep_url, "api_key": "k", "model": "deepseek-v4-pro"},
+            prompt_spec={"prompt_version": plug.version, "system_prompt": plug.system_prompt({})}, clock=lambda: now_ms + 1_000,
+        )
+    assert res_crlf["status"] == "DECIDED"
+
+    h_lf_bad = tmp_path / "dos_lf_bad" / "dossiers" / "D" / "hands" / "h_lf_bad"
+    (h_lf_bad / "evidence").mkdir(parents=True, exist_ok=True)
+    (h_lf_bad / "evidence" / "input.md").write_bytes(b"line1\nline2\n")  # LF instead of CRLF!
+    (h_lf_bad / "evidence" / "source.json").write_bytes(src_crlf_bytes)
+    (h_lf_bad / "evidence" / "identity.json").write_bytes(seal.encode({
+        "input_sha256": seal.sha(crlf_bytes), "source_sha256": seal.sha(src_crlf_bytes),
+        "hand_frozen_at_ms": max_read + 100, "cognitive_plugin": "default_v1", "cognitive_version": plug.version,
+    }))
+    (h_lf_bad / "expected.json").write_bytes(seal.encode({
+        "dossier_id": "D", "hand_id": "h_lf_bad", "expiry_ms": expiry_ms, "verdict_seal": seal.VERDICT_SEAL,
+        "evidence_input_sha256": seal.sha(crlf_bytes), "evidence_source_sha256": seal.sha(src_crlf_bytes),
+        "plan": {"plan_id": "daily_r16@8", "verdict_interface": instruction.INTERFACE},
+    }))
+    res_lf_bad = deal_runner.advance_hand(
+        h_lf_bad, llm_config={"endpoint": "http://127.0.0.1:9/v1", "api_key": "k", "model": "deepseek-v4-pro"},
+        prompt_spec={"prompt_version": plug.version, "system_prompt": plug.system_prompt({})}, clock=lambda: now_ms + 1_000,
+    )
+    assert res_lf_bad["status"] == "FROZEN_EVIDENCE_CORRUPT"
+    assert not (h_lf_bad / "api_calls").exists()
+
+    # F9: stale absent_sides invalidated when Workbench retry finds BOTH sides
+    wb_put_only_view = {
+        "updated_at_ms": now_ms,
+        "discovery_status": {"capture_state": "COMPLETE"},
+        "candidates": [
+            {"side": "put", "status": "candidate", "formal_evidence_eligible": True, "snapshot": {"snapshot_id": put_case["case_id"], "contract": {"expiry_ms": expiry_ms}, "market": {"quote": {"credit_btc": 0.0055, "valuation_ts_ms": put_case["asof_ms"]}}}},
+            {"side": "call", "status": "absent", "absent_reason": "no_credit"},
+        ],
+    }
+    # Force fallback via corrupted archive call + live Workbench retry returning BOTH sides (call recovered via snapshots)
+    arch_f9 = tmp_path / "arch_f9"
+    _write_archive_case(arch_f9, slot_ms, "put", put_case)
+    _seed_full_archive_metadata(arch_f9, expiry_ms=expiry_ms, min_read=min_read, max_read=max_read)
+    wb_both_view = {
+        "updated_at_ms": now_ms,
+        "discovery_status": {"capture_state": "COMPLETE"},
+        "candidates": [
+            {"side": "put", "status": "candidate", "formal_evidence_eligible": True, "snapshot": {"snapshot_id": put_case["case_id"], "contract": {"expiry_ms": expiry_ms}, "market": {"quote": {"credit_btc": 0.0055, "valuation_ts_ms": put_case["asof_ms"]}}}},
+            {"side": "call", "status": "candidate", "formal_evidence_eligible": True, "snapshot": {"snapshot_id": call_case["case_id"], "contract": {"expiry_ms": expiry_ms}, "market": {"quote": {"credit_btc": 0.0055, "valuation_ts_ms": call_case["asof_ms"]}}}},
+        ],
+    }
+    del wb_put_only_view
+    # Stale skew archive forces Workbench fallback where retry finds both put and call cleanly -> absent_sides MUST be empty!
+    stale_arch_put = _make_rich_p0_case(side="put", short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P", short_strike=58_000, long_strike=56_000, expiry_ms=expiry_ms, now_ms=now_ms, asof_offset_ms=-95_000)
+    _write_archive_case(arch_f9, slot_ms, "put", stale_arch_put)
+    with _readonly_workbench_server(wb_both_view, {put_case["case_id"]: put_case, call_case["case_id"]: call_case}) as wb_url:
+        out_f9 = deal_runner._collect_scheduled_market_cases(
+            slot_ms=slot_ms, expiry_ms=expiry_ms, now_ms=now_ms, archive_root=arch_f9,
+            workbench_url=wb_url, plan_doc=plan_doc,
+            public_client=_FakeDeribitPublicClient(instruments=_make_instruments(expiry_ms), index_points=base_pts),
+        )
+    assert out_f9 is not None and not out_f9.get("absent_sides") and len(out_f9["cases"]) == 2

@@ -292,7 +292,9 @@ def normalize_legacy_structure_row(r: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("schema") == SNAPSHOT_SCHEMA and ("available_at_ms" not in row or row.get("available_at_ms") is None):
         at = row.get("at_ms")
         if type(at) is int and at > 0:
-            pin = _num(((row.get("profile") or {}).get("walls") or {}).get("pin"))
+            prof = row.get("profile")
+            walls = prof.get("walls") if isinstance(prof, Mapping) else None
+            pin = _num(walls.get("pin")) if isinstance(walls, Mapping) else None
             row.update(
                 available_at_ms=at,
                 pin_source=row.get("pin_source") or PIN_SOURCE,
@@ -318,25 +320,34 @@ def _case_l3_walls_entry(case: Mapping[str, Any]) -> Mapping[str, Any]:
 def collect_live_structure_rows(
     candidates: Iterable[Mapping[str, Any]] | None, expiry_ms: int, max_read_ms: int
 ) -> list[dict[str, Any]]:
-    """Build native structure_snapshot@0.1 rows from usable L3.expiry_walls without backfilling gaps."""
+    """Build structure_snapshot@0.1 rows from usable L3.expiry_walls with explicit backfill marker when unclocked."""
     out: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     for case in candidates or ():
         row = _case_l3_walls_entry(case)
+        build_meta = case.get("build") if isinstance(case, Mapping) else None
+        case_built = build_meta.get("built_at_ms") if isinstance(build_meta, Mapping) else None
+        eff_cap = min(max_read_ms, case_built) if (type(case_built) is int and case_built > 0) else max_read_ms
         asof = row.get("asof_ms")
         if type(asof) is not int or asof <= 0 or row.get("quality") != "ok" or not (0 <= max_read_ms - asof <= GAP_MS):
             continue
+        if asof > eff_cap:
+            continue
         raw_avail = row.get("available_at_ms")
-        if raw_avail is not None:
-            if type(raw_avail) is not int or raw_avail < asof or raw_avail > max_read_ms:
+        missing_avail = raw_avail is None
+        if not missing_avail:
+            if type(raw_avail) is not int or raw_avail < asof or raw_avail > eff_cap:
                 continue
             avail = raw_avail
         else:
             avail = asof
-        wall = row.get("values") or {}
-        if wall.get("expiry_ms") != expiry_ms or wall.get("stale") is True:
+        wall = row.get("values")
+        if not isinstance(wall, Mapping) or wall.get("expiry_ms") != expiry_ms or wall.get("stale") is True:
             continue
-        pin = _num((wall.get("walls") or {}).get("pin"))
+        walls_map = wall.get("walls")
+        if not isinstance(walls_map, Mapping):
+            continue
+        pin = _num(walls_map.get("pin"))
         if pin is None or pin <= 0:
             continue
         pin_method = row.get("pin_method") or wall.get("pin_method") or PIN_METHOD
@@ -346,7 +357,7 @@ def collect_live_structure_rows(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        profile: dict[str, Any] = {"walls": dict(wall.get("walls") or {"pin": pin})}
+        profile: dict[str, Any] = {"walls": dict(walls_map)}
         for k in ("top", "totals"):
             if isinstance(wall.get(k), dict):
                 profile[k] = wall[k]
@@ -361,6 +372,9 @@ def collect_live_structure_rows(
             "source_layer": "L3.expiry_walls",
             "profile": profile,
         }
+        if missing_avail:
+            snap["compat_backfill_applied"] = True
+            snap["backfill_source"] = "L3.expiry_walls.asof_ms"
         for k in ("atm_iv_pct", "expected_move_usd", "forward_usd"):
             val = _num(wall.get(k))
             if val is not None:
@@ -399,17 +413,26 @@ def load_structure_history(
                     if errors is not None:
                         errors.append(f"structure_json:{idx}:{exc}")
                     continue
-                if not isinstance(raw, Mapping) or raw.get("expiry_ms") != expiry_ms:
+                if not isinstance(raw, Mapping) or raw.get("schema") != SNAPSHOT_SCHEMA or raw.get("expiry_ms") != expiry_ms:
                     continue
                 at_val = raw.get("at_ms")
-                if type(at_val) is not int or at_val > max_read_ms:
+                if type(at_val) is not int or at_val <= 0 or at_val > max_read_ms:
+                    continue
+                raw_avail = raw.get("available_at_ms")
+                if raw_avail is not None and (type(raw_avail) is not int or raw_avail < at_val or raw_avail > max_read_ms):
                     continue
                 history.append(normalize_legacy_structure_row(raw))
-    covered_at = {r.get("at_ms") for r in history if type(r.get("at_ms")) is int}
+    covered_at = {
+        r["at_ms"]
+        for r in history
+        if type(r.get("at_ms")) is int
+        and r.get("compat_backfill_applied") is not True
+        and type(r.get("available_at_ms")) is int
+        and r["at_ms"] <= r["available_at_ms"] <= max_read_ms
+    }
     for live_row in collect_live_structure_rows(cases, expiry_ms, max_read_ms):
         if live_row["at_ms"] not in covered_at:
             history.append(live_row)
-            covered_at.add(live_row["at_ms"])
     history.sort(
         key=lambda r: (
             r["available_at_ms"] if type(r.get("available_at_ms")) is int else (r.get("at_ms") or 0),
