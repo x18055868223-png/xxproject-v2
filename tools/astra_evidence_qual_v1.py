@@ -489,9 +489,13 @@ def qualify_live_pin(
         }
 
     age_ms = (cutoff_ms - raw_computed) if cutoff_ms is not None else levels.get("age_ms")
-    is_stale = levels.get("stale") is True or (is_clock(age_ms) and age_ms > max_age_ms) or (
-        type(age_ms) is int and age_ms > max_age_ms
+    valid_age = (
+        isinstance(age_ms, (int, float))
+        and not isinstance(age_ms, bool)
+        and math.isfinite(float(age_ms))
     )
+    safe_age_ms = age_ms if valid_age else None
+    is_stale = levels.get("stale") is True or (valid_age and age_ms > max_age_ms)
     if is_stale:
         return {
             "schema": SCHEMA,
@@ -500,11 +504,11 @@ def qualify_live_pin(
             "capability": CAP_BLIND_STALE,
             "future_excluded": False,
             "reason_codes": ["pin_stale"],
-            "reason": f"Pin观测已过期（age_ms={age_ms} > {max_age_ms}）",
+            "reason": f"Pin观测已过期（age_ms={safe_age_ms} > {max_age_ms}）",
             "pin": pin,
             "computed_at_ms": raw_computed,
             "available_at_ms": raw_avail or raw_computed,
-            "age_ms": age_ms,
+            "age_ms": safe_age_ms,
         }
 
     return {
@@ -522,7 +526,7 @@ def qualify_live_pin(
         "pin_source": source,
         "computed_at_ms": raw_computed,
         "available_at_ms": raw_avail or raw_computed,
-        "age_ms": age_ms,
+        "age_ms": safe_age_ms,
     }
 
 

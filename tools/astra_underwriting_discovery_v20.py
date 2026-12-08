@@ -63,8 +63,11 @@ def _named_expiry_ms(name: str) -> tuple[int, float, str] | None:
     match = _NAME_RE.fullmatch(name)
     if match is None or match.group(2) not in _MONTHS:
         return None
-    expiry = datetime(2000 + int(match.group(3)), _MONTHS[match.group(2)],
-                      int(match.group(1)), 8, tzinfo=timezone.utc)
+    try:
+        expiry = datetime(2000 + int(match.group(3)), _MONTHS[match.group(2)],
+                          int(match.group(1)), 8, tzinfo=timezone.utc)
+    except ValueError:
+        return None
     side = "put" if match.group(5) == "P" else "call"
     return int(expiry.timestamp() * 1000), float(match.group(4)), side
 

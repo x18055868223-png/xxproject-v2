@@ -81,7 +81,7 @@ def assess(snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     anchor = _m(space.get("anchor"))
     base = {"schema": SCHEMA, "side": side, "validated": False,
             "validation_cn": "未经交割数据验证，只描述地形，不参与任何门槛", "llm_call_count": 0}
-    if side not in {"put", "call"} or spot is None or short_k is None:
+    if side not in {"put", "call"} or spot is None or spot <= 0 or short_k is None or short_k <= 0:
         return {**base, "state": "unknown", "state_cn": STATE_CN["unknown"],
                 "reason_cn": "合同或现价缺失，无法定位短腿。", "gamma": None, "kpf": None}
 

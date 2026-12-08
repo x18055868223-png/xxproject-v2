@@ -38,7 +38,7 @@ def _net_gamma_quality(gamma: Mapping[str, Any], gate_codes: Any) -> tuple[str, 
     if gamma.get("valid"):
         return "OK", readings
     value = gamma.get("value")
-    numeric = isinstance(value, (int, float)) and not isinstance(value, bool)
+    numeric = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
     data_codes = sorted(codes & NET_GAMMA_DATA_CODES)
     if numeric and value <= 0 and not data_codes:
         return "OK", sorted(set(readings) | {"SPACE_GATE_NET_GAMMA_NOT_POSITIVE"})
@@ -140,9 +140,11 @@ def candidate_manifest(engine, payload: Mapping[str, Any], fact: Mapping[str, An
                   data_state="OK" if not quote["gap_reasons"] else "INVALID", reason_codes=quote["gap_reasons"])
     book = engine.read(BOOK, now_ms=now, usage="candidate_quote", scope=scope)
     records.append(book)
+    meta_ts_vals = [v for v in (payload.get("metadata_received_ts_ms") or {}).values() if isinstance(v, int) and not isinstance(v, bool)]
+    meta_obs_ms = max(meta_ts_vals, default=now)
     records.append(engine.ingest("deribit.btc.option.instrument.v1", payload["metadata"],
-                                observation_end_ms=max((payload.get("metadata_received_ts_ms") or {}).values(), default=now),
-                                retrieved_at_ms=max((payload.get("metadata_received_ts_ms") or {}).values(), default=now),
+                                observation_end_ms=meta_obs_ms,
+                                retrieved_at_ms=meta_obs_ms,
                                 ingested_at_ms=now, scope=scope))
     records.append(engine.ingest("deribit.btc.index.v1", {"index_price": market["reference_price_usd"],
                                   "reference_source": market["reference_source"],
@@ -168,13 +170,15 @@ def candidate_manifest(engine, payload: Mapping[str, Any], fact: Mapping[str, An
         d_width = discovered.get("width_usd")
         d_qty = discovered.get("quantity_btc")
         d_hours = discovered.get("target_hours")
+        def _fin_num(val: Any) -> bool:
+            return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
         d_scope = {
             "asset": "BTC",
-            "target_hours": int(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) and float(d_hours).is_integer() else (float(d_hours) if isinstance(d_hours, (int, float)) and not isinstance(d_hours, bool) else 24),
-            "width_usd": int(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) and float(d_width).is_integer() else (float(d_width) if isinstance(d_width, (int, float)) and not isinstance(d_width, bool) else 2000),
-            "quantity_btc": int(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) and float(d_qty).is_integer() else (float(d_qty) if isinstance(d_qty, (int, float)) and not isinstance(d_qty, bool) else 1),
-            "delta_target": round(float(d_target), 6) if isinstance(d_target, (int, float)) and not isinstance(d_target, bool) and math.isfinite(float(d_target)) else None,
-            "delta_max": round(float(d_max), 6) if isinstance(d_max, (int, float)) and not isinstance(d_max, bool) else discovery.DEFAULT_SHORT_DELTA_MAX_ABS,
+            "target_hours": int(d_hours) if _fin_num(d_hours) and float(d_hours).is_integer() else (float(d_hours) if _fin_num(d_hours) else 24),
+            "width_usd": int(d_width) if _fin_num(d_width) and float(d_width).is_integer() else (float(d_width) if _fin_num(d_width) else 2000),
+            "quantity_btc": int(d_qty) if _fin_num(d_qty) and float(d_qty).is_integer() else (float(d_qty) if _fin_num(d_qty) else 1),
+            "delta_target": round(float(d_target), 6) if _fin_num(d_target) else None,
+            "delta_max": round(float(d_max), 6) if _fin_num(d_max) else discovery.DEFAULT_SHORT_DELTA_MAX_ABS,
         }
         records.append(engine.ingest(DISCOVERY, discovered, observation_end_ms=discovery_ts,
                                     retrieved_at_ms=None, ingested_at_ms=now,

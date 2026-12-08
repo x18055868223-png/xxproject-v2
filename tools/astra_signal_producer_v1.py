@@ -35,7 +35,7 @@ IDENTITY_SCHEMA = "xxproject_signal_producer_identity@1.0.0"
 CHECKPOINT_SCHEMA = "astra_signal_runtime_checkpoint@1.0.0"
 HEALTH_SCHEMA = "astra_signal_producer_health@1.0.0"
 
-DEFAULT_DERIBIT_TICKER_INTERVAL_MS = 1200
+DEFAULT_DERIBIT_TICKER_INTERVAL_MS = 1500
 DEFAULT_DERIBIT_429_COOLDOWN_SEC = 60
 DEFAULT_DERIBIT_WALL_TIME_MS = 48_000
 DEFAULT_CHECKPOINT_MAX_AGE_MS = 86_400_000  # 24h
@@ -669,10 +669,12 @@ class NativeSignalRuntime:
             if method_norm.startswith("public/"):
                 effective_retries = 0
                 if is_live_http and self._deribit_ticker_interval_ms > 0:
+                    req_bucket = deribit_cooldown.bucket_for_method(method_norm)
                     if self.cooldown_file:
                         deribit_cooldown.reserve_slot(
                             self.cooldown_file,
-                            min_interval_s=self._deribit_ticker_interval_ms / 1000.0,
+                            min_interval_s=0.05 if req_bucket == "general" else (self._deribit_ticker_interval_ms / 1000.0),
+                            bucket=req_bucket,
                             sleep=lambda sec: self._sleep_interruptible(sec * 1000.0),
                         )
                         if self.stop_event.is_set():

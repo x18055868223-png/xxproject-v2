@@ -207,16 +207,17 @@ def _geometry(frame: Mapping[str, Any]) -> dict[str, Any]:
     adverse = -1 if side == "put" else 1
     short = contract["short_strike_usd"]
     # positive: the short leg is outside the money by this many percent of spot
-    dist = None if spot is None or short is None else (short - spot) / spot * 100 * adverse
+    dist = None if (spot is None or spot <= 0 or short is None) else (short - spot) / spot * 100 * adverse
     expiry = contract["expiry_ms"]
     at = frame.get("at_ms")
     hours = (expiry - at) / 3_600_000 if isinstance(expiry, int) and isinstance(at, int) else None
     iv, code = resolve_iv(_usable_walls(frame), _get(frame, "market_facts.space_context.gex_info") or {}, contract, hours)
     iv_basis = IV_BASIS_CN.get(code)
     move = iv * math.sqrt(hours / 8760) if iv is not None and hours is not None and hours > 0 else None
+    ratio = dist / move if (dist is not None and move is not None and move > 0) else None
     return {"contract": contract, "side": side, "spot": spot, "adverse": adverse, "short": short,
             "long": contract["long_strike_usd"], "dist_pct": dist, "hours": hours, "iv": iv, "iv_basis": iv_basis,
-            "move_pct": move, "ratio": dist / move if dist is not None and move else None}
+            "move_pct": move, "ratio": ratio}
 
 
 def _usable_walls(frame: Mapping[str, Any]) -> dict[str, Any]:
@@ -445,7 +446,7 @@ def _d2(frame: Mapping[str, Any], g: Mapping[str, Any]) -> dict[str, Any]:
     lines = [_line("缓冲", text, buffer["tone"], unsuitable.B_BUFFER)]
     spot, short = g["spot"], g["short"]
     on_way, beyond = [], []
-    if spot is not None and short is not None:
+    if spot is not None and spot > 0 and short is not None:
         for level in _levels(frame, g):
             offset = (level["price"] - spot) * g["adverse"]
             reach = (short - spot) * g["adverse"]

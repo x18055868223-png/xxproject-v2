@@ -124,11 +124,22 @@ def collect(config: dict, *, now_ms: int | None = None, transport=None) -> dict:
     captured = sources.collect_sources(engine, began, transport=transport, config=source_cfg) if config.get("sources_enabled", True) else []
     price_record = None
     if config.get("sources_enabled", True) and config.get("index_enabled", True):
-        bg_cd = (deribit_cooldown.remaining_ms(now_ms=began, lane="background") > 0) if transport is None else False
-        fg_busy = deribit_cooldown.foreground_active(now_ms=began) if transport is None else False
+        idx_now = max(began, int(time.time() * 1000)) if now_ms is None else began
+        bg_cd = (deribit_cooldown.remaining_ms(now_ms=idx_now, lane="background") > 0) if transport is None else False
+        fg_busy = (
+            deribit_cooldown.foreground_active(now_ms=idx_now)
+            or deribit_cooldown.bucket_available(now_ms=idx_now) < 3.0
+        ) if transport is None else False
         if not bg_cd and not fg_busy:
             try:
                 def load_index():
+                    if transport is None:
+                        deribit_cooldown.reserve_slot(
+                            bucket="book_ticker",
+                            min_interval_s=1.25,
+                            priority="background",
+                            now_ms=max(began, int(time.time() * 1000)) if now_ms is None else began,
+                        )
                     body = sources._get_json("https://www.deribit.com/api/v2/public/ticker", {"instrument_name": "BTC-PERPETUAL"}, transport=transport)
                     result = body.get("result") or {}
                     price = projection._number(result.get("index_price"))
@@ -206,7 +217,7 @@ def main(argv=None):
             view = collect(config)
         print(json.dumps({key: view[key] for key in ("schema", "generated_at_ms", "fmz", "kpf", "completeness", "elapsed_ms", "llm_http_calls", "trading_calls")}, ensure_ascii=False))
         return 0
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         # Keep the last completed snapshot and its source clock. Emit a bounded
         # failure receipt; never re-clock a stale successful MAP after failure.
         write_atomic(Path(config["state_dir"]) / "last_failure.json", {

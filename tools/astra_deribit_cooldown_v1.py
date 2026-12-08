@@ -337,15 +337,44 @@ def record_cooldown(
     return {**payload, "remaining_ms": effective_until - now}
 
 
-def _parse_pacer_state(raw: str) -> tuple[int, int, int]:
+BOOK_TICKER_ENDPOINTS = frozenset({
+    "public/ticker",
+    "public/get_order_book",
+    "public/get_order_book_by_instrument_id",
+})
+BOOK_TICKER_CAP_MILLI = 4_000
+BOOK_TICKER_FG_RESERVE_MILLI = 2_000
+BOOK_TICKER_REFILL_MILLI_PER_SEC = 800
+_GENERAL_LAST_MONO: float = 0.0
+_GENERAL_LOCK = threading.Lock()
+
+
+def bucket_for_method(method: str | None) -> str:
+    """Classify a Deribit public RPC method into strict book_ticker (A1) vs general (B)."""
+    norm = str(method or "").strip().split("?", 1)[0].lstrip("/").lower()
+    if norm.startswith("api/v2/"):
+        norm = norm[len("api/v2/"):]
+    return "book_ticker" if norm in BOOK_TICKER_ENDPOINTS else "general"
+
+
+def _parse_pacer_state(raw: str) -> tuple[int, int, int, int, int]:
     parts = [p for p in raw.strip().split() if p.isdigit()]
-    if len(parts) >= 3:
-        return int(parts[0]), int(parts[1]), int(parts[2])
-    if len(parts) == 2:
-        return int(parts[0]), int(parts[1]), 0
-    if len(parts) == 1:
-        return int(parts[0]), 0, 0
-    return 0, 0, 0
+    bg_next = int(parts[0]) if len(parts) >= 1 else 0
+    fg_until = int(parts[1]) if len(parts) >= 2 else 0
+    fg_next = int(parts[2]) if len(parts) >= 3 else 0
+    a1_milli = min(BOOK_TICKER_CAP_MILLI, int(parts[3])) if len(parts) >= 4 else BOOK_TICKER_CAP_MILLI
+    a1_ts = int(parts[4]) if len(parts) >= 5 else 0
+    return bg_next, fg_until, fg_next, a1_milli, a1_ts
+
+
+def _refill_a1_milli(a1_milli: int, a1_ts: int, target_ms: int) -> tuple[int, int]:
+    if a1_ts <= 0:
+        return min(BOOK_TICKER_CAP_MILLI, max(0, a1_milli)), target_ms
+    if target_ms <= a1_ts:
+        return min(BOOK_TICKER_CAP_MILLI, max(0, a1_milli)), a1_ts
+    delta_ms = target_ms - a1_ts
+    gained = (delta_ms * BOOK_TICKER_REFILL_MILLI_PER_SEC) // 1000
+    return min(BOOK_TICKER_CAP_MILLI, max(0, a1_milli) + gained), target_ms
 
 
 def foreground_active(path: str | Path | None = None, *, now_ms: int | None = None) -> bool:
@@ -356,14 +385,38 @@ def foreground_active(path: str | Path | None = None, *, now_ms: int | None = No
     slot_path = _pacer_lock_path(target)
     now = _now_ms(now_ms)
     if _fcntl is None:
-        _bg, fg_until, _fg = _LOCAL_SLOT_STATE.get(str(slot_path), (0, 0, 0))
+        st = _LOCAL_SLOT_STATE.get(str(slot_path))
+        fg_until = st[1] if st else 0
         return fg_until > now
     try:
-        raw = slot_path.read_bytes()[:128].decode("utf-8", errors="ignore")
+        raw = slot_path.read_bytes()[:160].decode("utf-8", errors="ignore")
     except OSError:
         return False
-    _bg, fg_until, _fg = _parse_pacer_state(raw)
+    _bg, fg_until, _fg, _a1, _a1ts = _parse_pacer_state(raw)
     return now < fg_until <= now + 30_000
+
+
+def bucket_available(path: str | Path | None = None, *, now_ms: int | None = None) -> float:
+    """Best-effort read-only view of available shared book_ticker tokens in [0.0, 4.0]."""
+    target = resolve_path(path)
+    if target is None:
+        return BOOK_TICKER_CAP_MILLI / 1000.0
+    slot_path = _pacer_lock_path(target)
+    now = _now_ms(now_ms)
+    if _fcntl is None:
+        st = _LOCAL_SLOT_STATE.get(str(slot_path))
+        if not st:
+            return BOOK_TICKER_CAP_MILLI / 1000.0
+        a1_milli = st[3] if len(st) >= 4 else BOOK_TICKER_CAP_MILLI
+        a1_ts = st[4] if len(st) >= 5 else 0
+    else:
+        try:
+            raw = slot_path.read_bytes()[:160].decode("utf-8", errors="ignore")
+        except OSError:
+            return BOOK_TICKER_CAP_MILLI / 1000.0
+        _, _, _, a1_milli, a1_ts = _parse_pacer_state(raw)
+    cur_milli, _ = _refill_a1_milli(a1_milli, a1_ts, now)
+    return round(cur_milli / 1000.0, 3)
 
 
 def reserve_slot(
@@ -373,24 +426,46 @@ def reserve_slot(
     max_wait_s: float = 15.0,
     priority: str = "background",
     yield_bg_ms: int = 2_000,
+    bucket: str | None = None,
+    method: str | None = None,
     now_ms: int | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> float:
     """Reserve a cross-process Deribit public-API pacing slot next to the cooldown file.
 
-    Two lanes prevent background loops (signal_producer 32-ticker sweep, research_archive,
-    background discovery/expiry_gamma) from queueing formal deal/quote/lock requests:
-    - ``priority="foreground"``: NEVER waits behind ``bg_next_ms``; enforces only a tiny
-      foreground spacing (``min_interval_s``) and advances ``fg_until_ms`` so background
-      callers yield cleanly for ``yield_bg_ms``.
-    - ``priority="background"``: paces background requests across processes by
-      ``min_interval_s`` and yields whenever ``fg_until_ms > now``.
-
-    Returns seconds waited (0.0 when disabled or uncontended). Fails open on OSError
-    so isolated tests and restricted sandboxes are never blocked.
+    Endpoints in ``bucket="book_ticker"`` share Deribit's strict IP limit (1 req/s, burst 5),
+    bounded to cap=4.0 tokens at 0.80 req/s refill with a 2.0-token foreground reserve.
+    Non-matching endpoints (``bucket="general"``; 20 req/s pool) never drain ``book_ticker``
+    tokens or trigger background yield against ``book_ticker``.
     """
+    eff_bucket = (
+        bucket_for_method(method)
+        if (bucket is None and method is not None)
+        else ("general" if str(bucket or "book_ticker").strip().lower() == "general" else "book_ticker")
+    )
     is_fg = _normalize_lane(priority) == "foreground"
     interval_ms = int(round(max(0.0, float(min_interval_s)) * 1000.0))
+    if eff_bucket == "general":
+        gap_s = min(0.05, max(0.0, float(min_interval_s))) if interval_ms > 0 else 0.0
+        if gap_s <= 0.0:
+            return 0.0
+        global _GENERAL_LAST_MONO
+        wait_g = 0.0
+        with _GENERAL_LOCK:
+            now_m = time.monotonic()
+            if _GENERAL_LAST_MONO > 0.0:
+                rem_g = (_GENERAL_LAST_MONO + gap_s) - now_m
+                if rem_g > 0.0:
+                    wait_g = rem_g
+                    _GENERAL_LAST_MONO = now_m + rem_g
+                else:
+                    _GENERAL_LAST_MONO = now_m
+            else:
+                _GENERAL_LAST_MONO = now_m
+        if wait_g > 0.0:
+            sleep(wait_g)
+        return wait_g
+
     yield_ms = max(0, int(yield_bg_ms))
     target = resolve_path(path)
     if target is None or (not is_fg and interval_ms <= 0):
@@ -399,7 +474,9 @@ def reserve_slot(
     cap_ms = int(round(max(1.0, float(max_wait_s)) * 1000.0))
     wait_ms = 0
 
-    def _compute(bg_next: int, fg_until: int, fg_next: int, now: int) -> tuple[int, int, int, int]:
+    def _compute(
+        bg_next: int, fg_until: int, fg_next: int, a1_milli: int, a1_ts: int, now: int
+    ) -> tuple[int, int, int, int, int, int]:
         # Guard against stale future timestamps from clock jumps or runaway queues.
         if bg_next > now + cap_ms + interval_ms:
             bg_next = now
@@ -407,17 +484,39 @@ def reserve_slot(
             fg_until = now
         if fg_next > now + cap_ms + interval_ms:
             fg_next = now
+        cur_milli, cur_ts = _refill_a1_milli(a1_milli, a1_ts, now)
         if is_fg:
+            # Foreground deals must meet tight <2s skew and <5s book-age SLAs; never stall on background's token bucket.
+            # Drain tokens down to 0 and advance fg_until so background absorbs all post-burst refill wait.
             granted = max(now, fg_next) if interval_ms > 0 else now
             w = max(0, granted - now)
-            new_fg_next = granted + interval_ms if interval_ms > 0 else fg_next
-            new_fg_until = max(fg_until, granted + yield_ms)
+            w_eff = min(w, cap_ms)
+            granted_eff = now + w_eff
+            toks_at_grant, _ = _refill_a1_milli(cur_milli, cur_ts, granted_eff)
+            new_a1 = max(0, toks_at_grant - 1_000)
+            new_a1_ts = max(cur_ts, granted_eff)
+            new_fg_next = granted_eff + interval_ms if interval_ms > 0 else fg_next
+            new_fg_until = max(fg_until, granted_eff + yield_ms)
             new_bg_next = max(bg_next, new_fg_until)
-            return w, new_bg_next, new_fg_until, new_fg_next
-        granted = max(now, bg_next, fg_until)
+            return w_eff, new_bg_next, new_fg_until, new_fg_next, new_a1, new_a1_ts
+
+        req_floor = 1_000 + BOOK_TICKER_FG_RESERVE_MILLI
+        refill_wait = (
+            ((req_floor - cur_milli) * 1000 + BOOK_TICKER_REFILL_MILLI_PER_SEC - 1) // BOOK_TICKER_REFILL_MILLI_PER_SEC
+            if cur_milli < req_floor
+            else 0
+        )
+        token_ready_at = max(now, cur_ts) + refill_wait
+        lane_at = max(now, bg_next, fg_until)
+        granted = max(lane_at, token_ready_at)
         w = max(0, granted - now)
-        new_bg_next = min(granted + interval_ms, now + cap_ms + interval_ms)
-        return w, new_bg_next, fg_until, fg_next
+        w_eff = min(w, cap_ms)
+        granted_eff = now + w_eff
+        toks_at_grant, grant_ts = _refill_a1_milli(cur_milli, cur_ts, granted_eff)
+        new_a1 = max(0, toks_at_grant - 1_000)
+        new_a1_ts = max(grant_ts, granted_eff)
+        new_bg_next = min(granted_eff + interval_ms, now + cap_ms + interval_ms)
+        return w_eff, new_bg_next, fg_until, fg_next, new_a1, new_a1_ts
 
     if _fcntl is not None:
         try:
@@ -431,12 +530,18 @@ def reserve_slot(
                 if not _try_flock_ex(lock_fd_inner := fd, timeout_s=0.5):
                     return 0.0
                 try:
-                    raw = os.pread(lock_fd_inner, 128, 0).decode("utf-8", errors="ignore")
-                    bg_next, fg_until, fg_next = _parse_pacer_state(raw)
+                    raw = os.pread(lock_fd_inner, 160, 0).decode("utf-8", errors="ignore")
+                    bg_next, fg_until, fg_next, a1_milli, a1_ts = _parse_pacer_state(raw)
                     now = _now_ms(now_ms)
-                    wait_ms, new_bg, new_fg_until, new_fg_next = _compute(bg_next, fg_until, fg_next, now)
+                    wait_ms, new_bg, new_fg_until, new_fg_next, new_a1, new_a1_ts = _compute(
+                        bg_next, fg_until, fg_next, a1_milli, a1_ts, now
+                    )
                     os.ftruncate(lock_fd_inner, 0)
-                    os.pwrite(lock_fd_inner, f"{new_bg} {new_fg_until} {new_fg_next}\n".encode("ascii"), 0)
+                    os.pwrite(
+                        lock_fd_inner,
+                        f"{new_bg} {new_fg_until} {new_fg_next} {new_a1} {new_a1_ts}\n".encode("ascii"),
+                        0,
+                    )
                 finally:
                     _fcntl.flock(lock_fd_inner, _fcntl.LOCK_UN)
             finally:
@@ -447,9 +552,17 @@ def reserve_slot(
         key = str(slot_path)
         with _LOCAL_SLOT_LOCK:
             now = _now_ms(now_ms)
-            bg_next, fg_until, fg_next = _LOCAL_SLOT_STATE.get(key, (0, 0, 0))
-            wait_ms, new_bg, new_fg_until, new_fg_next = _compute(bg_next, fg_until, fg_next, now)
-            _LOCAL_SLOT_STATE[key] = (new_bg, new_fg_until, new_fg_next)
+            st = _LOCAL_SLOT_STATE.get(key)
+            if st and len(st) >= 5:
+                bg_next, fg_until, fg_next, a1_milli, a1_ts = st[0], st[1], st[2], st[3], st[4]
+            elif st:
+                bg_next, fg_until, fg_next, a1_milli, a1_ts = st[0], st[1], st[2], BOOK_TICKER_CAP_MILLI, 0
+            else:
+                bg_next, fg_until, fg_next, a1_milli, a1_ts = 0, 0, 0, BOOK_TICKER_CAP_MILLI, 0
+            wait_ms, new_bg, new_fg_until, new_fg_next, new_a1, new_a1_ts = _compute(
+                bg_next, fg_until, fg_next, a1_milli, a1_ts, now
+            )
+            _LOCAL_SLOT_STATE[key] = (new_bg, new_fg_until, new_fg_next, new_a1, new_a1_ts)
     if wait_ms > 0:
         wait_s = min(wait_ms / 1000.0, max(0.0, float(max_wait_s)))
         if wait_s > 0:

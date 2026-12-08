@@ -468,6 +468,46 @@ def _resolve_active_player_plan(
     return active_name, active_plan
 
 
+def _parse_env_vars_simple(path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
+            v = v[1:-1]
+        if k:
+            parsed[k] = v
+    return parsed
+
+
+def _check_player_model_env_migration(prefix: Path) -> dict[str, Any]:
+    llm_env_path = prefix / "etc" / "signal-audit" / "llm.env"
+    if not llm_env_path.is_file():
+        return {"checked": True, "present": False, "status": "no_llm_env"}
+    llm_env = _parse_env_vars_simple(llm_env_path)
+    wb_env_path = prefix / "etc" / "signal-audit" / "workbench-v20.env"
+    wb_env = _parse_env_vars_simple(wb_env_path) if wb_env_path.is_file() else {}
+    player_model = llm_env.get("ASTRA_PLAYER_MODEL", "").strip()
+    llm_model = llm_env.get("LLM_MODEL", "").strip()
+    wb_player_model = wb_env.get("ASTRA_PLAYER_MODEL", "").strip()
+    if not player_model and (wb_player_model or (llm_model and "pro" not in llm_model.lower())):
+        raise RuntimeError(
+            f"PLAYER_MODEL_MIGRATION_REQUIRED: {llm_env_path} missing ASTRA_PLAYER_MODEL "
+            f"(llm_model={llm_model or '-'}, workbench_player_model={wb_player_model or '-'})"
+        )
+    return {
+        "checked": True,
+        "present": True,
+        "status": "ok",
+        "player_model": player_model or None,
+        "llm_model": llm_model or None,
+    }
+
+
 def _check_plan_compatibility_against_prefix(
     active_plan: dict[str, Any],
     prefix: Path,
@@ -748,6 +788,7 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
                     )
             else:
                 plan_compat = _check_plan_compatibility_against_prefix(active_plan, prefix)
+    player_model_env = _check_player_model_env_migration(prefix)
     gex_venv_python = prefix / "opt" / "xxproject-runtime" / "venv" / "bin" / "python"
     return {
         "ok": True,
@@ -759,6 +800,7 @@ def cmd_preflight(pkg: Path, prefix: Path, *, min_free_bytes: int = 512 * 1024 *
         "free_bytes": free_bytes,
         "gex_runtime_venv_present": gex_venv_python.is_file(),
         "player_plan_compatibility": plan_compat,
+        "player_model_env": player_model_env,
     }
 
 

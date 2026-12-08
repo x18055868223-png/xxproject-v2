@@ -232,7 +232,7 @@ _REAL_DISCOVERY_PUBLIC_GET = discovery._public_get
 _REAL_QUOTE_PUBLIC_TRANSPORT = public_quote.public_transport
 _DELTA_CACHE_PRODUCT = "deribit.btc.option.greeks_oi.v1"
 _DELTA_CACHE_USAGE = "discovery_delta"
-_DELTA_CACHE_TTL_MS = 120_000
+_DELTA_CACHE_TTL_MS = 330_000
 
 
 def _build_last_valid_summary(item: Mapping[str, Any], *, discovered_at_ms: int | None) -> dict[str, Any] | None:
@@ -2151,6 +2151,7 @@ class AstraWorkbench:
                     deribit_cooldown.reserve_slot(
                         min_interval_s=1.05,
                         priority="background",
+                        bucket="book_ticker",
                     )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
@@ -2196,8 +2197,9 @@ class AstraWorkbench:
                         last_transport_error["exc"] = exc_cd
                         raise exc_cd
                     deribit_cooldown.reserve_slot(
-                        min_interval_s=1.05,
+                        min_interval_s=0.10,
                         priority="background",
+                        bucket="general",
                     )
                 try:
                     body = discovery._public_get(base, path, params, timeout)
@@ -2512,6 +2514,7 @@ class AstraWorkbench:
                         deribit_cooldown.reserve_slot(
                             min_interval_s=0.15,
                             priority="background",
+                            bucket="book_ticker",
                         )
                     mono_now = self._deribit_pacer._monotonic()
                     if pair_credits[0] <= 0:
@@ -2568,8 +2571,9 @@ class AstraWorkbench:
             def loader():
                 if quote_pacing:
                     deribit_cooldown.reserve_slot(
-                        min_interval_s=0.15,
+                        min_interval_s=0.10,
                         priority="background",
+                        bucket="general",
                     )
                 try:
                     values = public_quote.public_transport(path, params)
@@ -3353,7 +3357,23 @@ class AstraWorkbench:
             discovery_exc: Exception | None = None
             candidates: list[dict[str, Any]] = []
             try:
-                discovered = self.discovery_capture(now_ms=now)
+                ep_st = self._read_public_exec_status()
+                ep_active = ep_st.get("active_episode") if isinstance(ep_st, Mapping) else None
+                active_ep_open = isinstance(ep_active, Mapping) and not bool(ep_active.get("cashflow_settled"))
+                ep_disc_cache = getattr(self, "_active_ep_disc_cache", None)
+                if (
+                    active_ep_open
+                    and getattr(self.discovery_capture, "__func__", None) is AstraWorkbench._default_discovery_capture
+                    and ep_disc_cache is not None
+                    and 0 <= (now - int(ep_disc_cache[0])) < 120_000
+                ):
+                    discovered = ep_disc_cache[1]
+                else:
+                    discovered = self.discovery_capture(now_ms=now)
+                    if active_ep_open and isinstance(discovered, Mapping) and discovered.get("capture_state") == "COMPLETE":
+                        self._active_ep_disc_cache = (now, discovered)
+                    elif not active_ep_open:
+                        self._active_ep_disc_cache = None
                 mark("discovery")
             except Exception as exc:
                 discovery_exc = exc
@@ -7320,8 +7340,9 @@ class AstraWorkbench:
                 if deribit_cooldown.remaining_ms(now_ms=self.clock_ms(), lane="background") > 0:
                     raise discovery.DeribitPublicError("DERIBIT_HTTP_429", "deribit shared cooldown active", status=429)
                 deribit_cooldown.reserve_slot(
-                    min_interval_s=1.05,
+                    min_interval_s=0.10,
                     priority="background",
+                    bucket="general",
                 )
             try:
                 return self.expiry_gamma_get_json(url, params)

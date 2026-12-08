@@ -662,23 +662,27 @@ class ExecutionStore:
             return None
         return px
 
-    def load_m1_bar_state(self, episode_id: str) -> tuple[dict[int, Decimal], list[tuple[int, Decimal]]]:
-        """Read cached authoritative 1m index bars AND any persisted conflicting duplicate samples."""
+    def _load_m1_bar_state_doc(
+        self, episode_id: str
+    ) -> tuple[dict[int, Decimal], list[tuple[int, Decimal]], set[int]]:
+        """Read cached authoritative 1m index bars, persisted conflicts, and provisional timestamps."""
         raw = self.get_meta(f"m1_bar_cache:{episode_id}")
         if not raw:
-            return {}, []
+            return {}, [], set()
         try:
             doc = json.loads(raw)
         except (ValueError, TypeError):
-            return {}, []
+            return {}, [], set()
         if isinstance(doc, list):
             raw_bars = doc
             raw_conflicts: list[Any] = []
+            raw_prov: list[Any] = []
         elif isinstance(doc, Mapping):
             raw_bars = doc.get("bars") if isinstance(doc.get("bars"), list) else []
             raw_conflicts = doc.get("conflicts") if isinstance(doc.get("conflicts"), list) else []
+            raw_prov = doc.get("provisional_ts") if isinstance(doc.get("provisional_ts"), list) else []
         else:
-            return {}, []
+            return {}, [], set()
 
         out: dict[int, Decimal] = {}
         for item in raw_bars:
@@ -701,7 +705,22 @@ class ExecutionStore:
                         if k not in seen_c:
                             seen_c.add(k)
                             conflicts.append((int(ts), px))
+
+        prov_ts: set[int] = {
+            int(ts) for ts in raw_prov if type(ts) is int and ts % 60_000 == 0 and int(ts) in out
+        }
+        return out, conflicts, prov_ts
+
+    def load_m1_bar_state(self, episode_id: str) -> tuple[dict[int, Decimal], list[tuple[int, Decimal]]]:
+        """Read cached authoritative 1m index bars AND any persisted conflicting duplicate samples."""
+        out, conflicts, _ = self._load_m1_bar_state_doc(episode_id)
         return out, conflicts
+
+    def load_m1_bar_state_with_provisional(
+        self, episode_id: str
+    ) -> tuple[dict[int, Decimal], list[tuple[int, Decimal]], set[int]]:
+        """Read cached 1m index bars, persisted conflicts, and unfinalized provisional timestamps."""
+        return self._load_m1_bar_state_doc(episode_id)
 
     def load_m1_bar_cache(self, episode_id: str) -> dict[int, Decimal]:
         """Read cached authoritative Deribit 1m index bars persisted for an open episode."""
@@ -714,6 +733,7 @@ class ExecutionStore:
         bars: Mapping[int, Decimal],
         conflicts: Sequence[tuple[int, Decimal]] = (),
         *,
+        provisional_ts: Sequence[int] | set[int] = (),
         max_entries: int = 10_000,
     ) -> None:
         """Persist authoritative 1m index bars & conflicts atomically in SQLite `meta` (zero schema changes)."""
@@ -726,6 +746,7 @@ class ExecutionStore:
         items.sort(key=lambda kv: kv[0])
         if len(items) > max_entries:
             items = items[-max_entries:]
+        kept_ts = {ts for ts, _ in items}
 
         conf_items: list[tuple[int, Decimal]] = []
         seen_c: set[tuple[int, float]] = set()
@@ -739,11 +760,18 @@ class ExecutionStore:
                         conf_items.append((int(ts), px))
         conf_items.sort(key=lambda kv: (kv[0], float(kv[1])))
 
+        prov_items = sorted(
+            {int(ts) for ts in provisional_ts if type(ts) is int and ts % 60_000 == 0 and int(ts) in kept_ts}
+        )
+        doc: dict[str, Any] = {
+            "bars": [[ts, dec_str(px)] for ts, px in items],
+            "conflicts": [[ts, dec_str(px)] for ts, px in conf_items],
+        }
+        if prov_items:
+            doc["provisional_ts"] = prov_items
+
         payload = json.dumps(
-            {
-                "bars": [[ts, dec_str(px)] for ts, px in items],
-                "conflicts": [[ts, dec_str(px)] for ts, px in conf_items],
-            },
+            doc,
             separators=(",", ":"),
             ensure_ascii=False,
         )

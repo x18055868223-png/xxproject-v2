@@ -77,6 +77,7 @@
 4. **Deribit 前后台冷却隔离**：后台采集一律使用 `lane="background"`，正式发牌/复核/报价使用 `lane="foreground"`。
 5. **认知自由与市场准入边界**：FHS 先验、贝叶斯更新、EV 模型与 Prompt 变更仅在 `tools/cognitive/` 与 `deploy/cognitive/` 内实现 `CognitivePlugin`，不得侵入传输/封签/执行层；`p0_strict@1` 与 `MARKET_SINGLE_SIDE_ONLY` 证据封装于 `tools/astra_market_snapshot_v1.py`。
 6. **运行时故障域隔离（V2.3.1）**：正式发牌、P5 持仓复核与官方结算路径严禁通过 HTTP、环境变量或隐式顶层导入依赖 Workbench（`/api/workbench`、`ASTRA_WORKBENCH_*`）、KPF、GEX 或研究归档 sidecar；核心业务通过直采通道、`astra_deribit_public_v1`、`astra_deribit_cooldown_v1` 前台独占通道、`astra-map-data` 冷却避让、避开 `16:00–16:30 UTC` 的错峰 `astra-research-archive.timer` 以及分级 systemd/deploy/health 机制与展示层并行隔离。
+7. **M1 行情容错、Deribit 统一配额预算与前置迁移门禁（V2.3.1）**：`astra_exec_store_v1` 与 `ExecutionCoordinator` 区分 `5s..65s` 临时分钟条（`provisional_ts` 可随 `65s+` 终结样本平滑升级）与 `>=65s` 终结样本及同批冲突，`1d` 缺分钟自动切换 `2d`，重试采用 `15s/15s/30s/60s` 分级退避、5 分钟 `M1_CHECK` 证据去重，并在 `ep.short_liability_cleared` 后立即停止 M1 与 `hold_reviewer` 轮询；跨进程限流区分为 Bucket A1（未鉴权 `/public/{ticker,get_order_book*}`，共享池上限 `4.0`、`0.80 req/s` 恢复、永久保留 `2.0` 前台额度且前台不等待后台令牌债）、Bucket A2（Coordinator 鉴权子账户 `public/get_order_book` + `15s` 稳态复用）与 Bucket B（通用公网端点 `general`）；`deploy_release.py preflight` 强制校验 `/etc/signal-audit/llm.env` 的 `ASTRA_PLAYER_MODEL` 迁移（阻断 `PLAYER_MODEL_MIGRATION_REQUIRED`）。
 
 **V2.3.1 架构隔离六项必答审查问题**：
 1. 正式业务路径是否仍存在任何到 Workbench/KPF/GEX/研究归档的 HTTP、环境或模块依赖？

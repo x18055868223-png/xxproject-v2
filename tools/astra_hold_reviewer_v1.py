@@ -6,9 +6,10 @@ and `hands/<hand_id>/events/`. Zero dependency on Workbench, ResearchArchive, or
 """
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -105,18 +106,47 @@ def evaluate_post_es_touch(
     index_points: Sequence[tuple[int, float | Decimal]],
 ) -> dict[str, Any]:
     """Verify whether BTC_USD reached or breached the short strike strictly at/after ES fill."""
-    if es_fill_at_ms is None or es_fill_at_ms <= 0:
+    if es_fill_at_ms is None or isinstance(es_fill_at_ms, bool) or not isinstance(es_fill_at_ms, int) or es_fill_at_ms <= 0:
         return {"status": "UNKNOWN", "qualified": False, "reason": "es_fill_timestamp_unavailable"}
-    post_pts = sorted(
-        ((int(ts), Decimal(str(px))) for ts, px in index_points if int(ts) >= int(es_fill_at_ms) and Decimal(str(px)) > 0),
-        key=lambda row: row[0],
-    )
+    if side not in {"put", "call"}:
+        return {"status": "UNKNOWN", "qualified": False, "reason": "invalid_contract_side"}
+    try:
+        strike_dec = short_strike_usd if isinstance(short_strike_usd, Decimal) else Decimal(str(short_strike_usd))
+    except (InvalidOperation, ValueError, TypeError):
+        return {"status": "UNKNOWN", "qualified": False, "reason": "invalid_short_strike"}
+    if not strike_dec.is_finite() or strike_dec <= 0:
+        return {"status": "UNKNOWN", "qualified": False, "reason": "invalid_short_strike"}
+
+    parsed_pts: list[tuple[int, Decimal]] = []
+    for row in index_points or ():
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            continue
+        ts_raw, px_raw = row[0], row[1]
+        if isinstance(ts_raw, bool) or isinstance(px_raw, bool):
+            continue
+        if isinstance(ts_raw, int):
+            ts_val = ts_raw
+        elif isinstance(ts_raw, float) and math.isfinite(ts_raw) and ts_raw.is_integer():
+            ts_val = int(ts_raw)
+        else:
+            continue
+        if ts_val < int(es_fill_at_ms):
+            continue
+        try:
+            px_dec = px_raw if isinstance(px_raw, Decimal) else Decimal(str(px_raw))
+        except (InvalidOperation, ValueError, TypeError):
+            continue
+        if not px_dec.is_finite() or px_dec <= 0:
+            continue
+        parsed_pts.append((ts_val, px_dec))
+
+    post_pts = sorted(parsed_pts, key=lambda item: item[0])
     if not post_pts:
         return {"status": "UNKNOWN", "qualified": False, "reason": "no_post_es_index_samples"}
     touch_pts = [
         (ts, px)
         for ts, px in post_pts
-        if (px <= short_strike_usd if side == "put" else px >= short_strike_usd)
+        if (px <= strike_dec if side == "put" else px >= strike_dec)
     ]
     if touch_pts:
         wt, wp = touch_pts[0]
@@ -586,7 +616,7 @@ def review_active_episode(
     cooldown_ms: int = DEFAULT_HOLD_REVIEW_COOLDOWN_MS,
 ) -> dict[str, Any]:
     """Run one typed P5 hold review for an active episode and write its P5 hand event."""
-    if episode.cashflow_settled or episode.exit_latched:
+    if episode.cashflow_settled or episode.exit_latched or getattr(episode, "short_liability_cleared", False):
         return {"status": "SKIPPED_TERMINAL", "episode_id": episode.episode_id}
     lock_cm = seal.hand_exclusive_lock(hand_dir / "reviews", timeout_s=0.0)
     try:
@@ -702,6 +732,7 @@ def _review_active_episode_locked(
             latest_ep is None
             or latest_ep.cashflow_settled
             or latest_ep.exit_latched
+            or getattr(latest_ep, "short_liability_cleared", False)
             or latest_ep.episode_id != episode.episode_id
             or latest_ep.hand_id != episode.hand_id
             or latest_ep.dossier_id != episode.dossier_id
@@ -709,7 +740,7 @@ def _review_active_episode_locked(
         ):
             reason = (
                 "episode_cleared_or_settled"
-                if latest_ep is None or latest_ep.cashflow_settled
+                if latest_ep is None or latest_ep.cashflow_settled or getattr(latest_ep, "short_liability_cleared", False)
                 else (
                     f"episode_exit_latched:{latest_ep.exit_latch_reason}"
                     if latest_ep.exit_latched
@@ -1310,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         from astra_deribit_public_v1 import DeribitPublicClient, MAINNET_BASE_URL
 
-    if ep is None or ep.cashflow_settled or ep.exit_latched:
+    if ep is None or ep.cashflow_settled or ep.exit_latched or getattr(ep, "short_liability_cleared", False):
         print(json.dumps({"status": "IDLE"}, ensure_ascii=False))
         return 0
 

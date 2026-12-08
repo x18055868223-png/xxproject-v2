@@ -207,13 +207,15 @@ def split_quote_gaps(quote_reasons: Sequence[Any], capture_gaps: Sequence[Any] =
     """(transient, genuine) quote gap codes. A leg whose book read failed (capture gap
     "<leg>_book_unavailable:...") has an empty book; its derived "<leg>_book_*" codes and the
     missing index are consequences of that failure, so they go with it."""
-    unavailable = {str(g).split("_book_unavailable", 1)[0] for g in capture_gaps or []
+    raw_gaps = () if isinstance(capture_gaps, (str, bytes)) else (capture_gaps or ())
+    raw_reasons = [quote_reasons] if isinstance(quote_reasons, (str, bytes)) else (quote_reasons or ())
+    unavailable = {str(g).split("_book_unavailable", 1)[0] for g in raw_gaps
                    if "_book_unavailable" in str(g)}
     transient, genuine = [], []
-    for code in [str(c) for c in quote_reasons or [] if c]:
+    for code in [str(c) for c in raw_reasons if c]:
         derived = any(code.startswith(leg + "_book_") for leg in unavailable) or (unavailable and code == "leg_index_missing")
         (transient if code in TRANSIENT_QUOTE_CODES or derived else genuine).append(code)
-    transient += [str(g) for g in capture_gaps or [] if "_book_unavailable" in str(g)]
+    transient += [str(g) for g in raw_gaps if "_book_unavailable" in str(g)]
     return transient, genuine
 
 
@@ -287,7 +289,8 @@ def reservation(mark_spread_btc: Any, fee_btc: Any, visible_credit_btc: Any, sho
     mid = ((sb[0] + sb[1]) / 2 - (lb[0] + lb[1]) / 2) * qty if sb and lb else None
     mid_gap = res - mid if res is not None and mid is not None else None
     long_bid_zero = bool(lb and lb[0] == 0)
-    long_ratio = (lb[1] - lb[0]) / ((lb[1] + lb[0]) / 2) if lb else None
+    lb_mid = ((lb[1] + lb[0]) / 2) if lb else 0.0
+    long_ratio = ((lb[1] - lb[0]) / lb_mid) if (lb and lb_mid > 0) else None
     long_wide = long_ratio is not None and long_ratio >= WIDE_BOOK
     return {"reservation_btc": res, "reservation_usd": usd(res), "mark_spread_btc": mark, "fee_btc": fee,
             "visible_credit_btc": visible, "visible_credit_usd": usd(visible),
@@ -306,9 +309,13 @@ def mid_item(res: Mapping[str, Any] | None) -> dict[str, Any] | None:
     gap = _num((res or {}).get("mid_gap_btc"))
     if gap is None or gap <= 0:
         return None
+    res_btc = _num((res or {}).get("reservation_btc"))
+    mid_btc = _num((res or {}).get("mid_credit_btc"))
+    res_txt = f"{res_btc:.4f} BTC" if res_btc is not None else "—"
+    mid_txt = f"{mid_btc:.4f} BTC" if mid_btc is not None else "—"
     return item("mid_short", "caution", "中间价也不够市场估价",
-                f"即使按两腿中间价成交，净收仍比市场估价少{_amount(gap, _num(res.get('mid_gap_usd')))}"
-                f"（保留价 {res['reservation_btc']:.4f} BTC，中间价信用 {res['mid_credit_btc']:.4f} BTC）",
+                f"即使按两腿中间价成交，净收仍比市场估价少{_amount(gap, _num((res or {}).get('mid_gap_usd')))}"
+                f"（保留价 {res_txt}，中间价信用 {mid_txt}）",
                 "只有比中间价更好的挂单才达到市场估价，在那里能否成交不确定",
                 "盘口或标记价变化、中间价不低于保留价后，这一项才解除", B_MID)
 

@@ -602,10 +602,12 @@ class Deribit:
                     raise ValueError("DERIBIT_HTTP_429 cooldown active")
             if self.min_book_interval_s > 0:
                 if self._live_transport:
-                    slot_interval = 0.15 if is_fg else self.min_book_interval_s
+                    req_bucket = deribit_cooldown.bucket_for_method(path)
+                    slot_interval = 0.05 if req_bucket == "general" else (0.15 if is_fg else self.min_book_interval_s)
                     deribit_cooldown.reserve_slot(
                         min_interval_s=slot_interval,
                         priority="foreground" if is_fg else "background",
+                        bucket=req_bucket,
                         sleep=self._sleep,
                     )
                     if deribit_cooldown.remaining_ms(lane=req_lane) > 0:
@@ -1545,11 +1547,22 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
         if isinstance(next_retry, int) and now_ms < next_retry <= now_ms + 12_000:
             deribit._sleep(min(12.0, (next_retry - now_ms) / 1000.0 + 0.5))
     tick_books: dict[str, dict[str, Any]] = {}
+    max_book_calls_per_tick = 16
+    book_calls_used = [0]
+
+    class _ArchiveBookBudgetExceeded(RuntimeError):
+        pass
 
     def _cached_book(name: str) -> dict[str, Any]:
         cached = tick_books.get(name)
         if cached is not None:
             return cached
+        if deribit._live_transport:
+            if deribit_cooldown.foreground_active() or deribit_cooldown.bucket_available() < 2.2:
+                raise _ArchiveBookBudgetExceeded("foreground_priority_yield")
+            if book_calls_used[0] >= max_book_calls_per_tick:
+                raise _ArchiveBookBudgetExceeded("archive_tick_book_budget_exhausted")
+        book_calls_used[0] += 1
         fresh = deribit.book(name)
         tick_books[name] = fresh
         return fresh
@@ -1561,6 +1574,8 @@ def tick(archive: Archive, *, now_ms: int, view: Mapping[str, Any] | None,
             row = ledger_row(record, _cached_book(record["short_instrument"]), _cached_book(record["long_instrument"]),
                              states, now_ms=now_ms, displayed=(key in displayed) if view is not None else None,
                              locked=(key in locked_keys) if locked_keys is not None else None)
+        except _ArchiveBookBudgetExceeded:
+            break
         except Exception as exc:
             report["errors"].append({"step": "ledger", "contract": key, "error": type(exc).__name__})
             continue

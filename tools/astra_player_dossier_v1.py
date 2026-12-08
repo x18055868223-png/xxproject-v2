@@ -1850,8 +1850,9 @@ class Dossiers:
         source = dict(endpoint='public/get_delivery_prices', params=params)
         try:
             source['response'] = public('get_delivery_prices', **params)
-            matches = [r['delivery_price'] for r in source['response']['data'] if r.get('date') == day]
-        except (OSError, KeyError, ValueError) as error:
+            resp_data = (source['response'] or {}).get('data') if isinstance(source['response'], Mapping) else None
+            matches = [r['delivery_price'] for r in (resp_data or ()) if isinstance(r, Mapping) and r.get('date') == day]
+        except (OSError, KeyError, ValueError, TypeError) as error:
             source['error'] = type(error).__name__
             matches = []
         price = matches[0] if len(matches) == 1 else None

@@ -70,17 +70,27 @@ def parse_name(name: Any) -> dict[str, Any] | None:
 
 
 def expiry_code(expiry_ms: int) -> str:
+    if isinstance(expiry_ms, bool) or not isinstance(expiry_ms, int):
+        raise ValueError("invalid_expiry_ms")
     d = datetime.fromtimestamp(expiry_ms / 1000, tz=timezone.utc)
     return f"{d.day}{list(_MONTHS)[d.month - 1]}{d.year % 100:02d}"
 
 
 def bs_gamma(forward: float, strike: float, years: float, vol: float) -> float:
     """Black-Scholes gamma per unit of underlying (no rates; vol as a fraction)."""
-    if forward <= 0 or strike <= 0 or years <= 0 or vol <= 0:
+    if (
+        not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in (forward, strike, years, vol))
+        or forward <= 0
+        or strike <= 0
+        or years <= 0
+        or vol <= 0
+    ):
         return 0.0
-    sd = vol * math.sqrt(years)
-    d1 = (math.log(forward / strike) + 0.5 * sd * sd) / sd
-    return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (forward * sd)
+    sd = float(vol) * math.sqrt(float(years))
+    if sd <= 0.0 or float(forward) * sd <= 0.0:
+        return 0.0
+    d1 = (math.log(float(forward) / float(strike)) + 0.5 * sd * sd) / sd
+    return math.exp(-0.5 * d1 * d1) / math.sqrt(2 * math.pi) / (float(forward) * sd)
 
 
 def profile(rows: Sequence[Mapping[str, Any]], *, expiry_ms: int, now_ms: int) -> dict[str, Any] | None:
@@ -260,7 +270,7 @@ def due(previous: Mapping[str, Any] | None, now_ms: int) -> bool:
 
 def for_expiry(result: Mapping[str, Any] | None, expiry_ms: Any, *, now_ms: int) -> dict[str, Any] | None:
     """The profile of one contract expiry with its age; None when it was not collected."""
-    if not isinstance(result, Mapping) or not isinstance(expiry_ms, int):
+    if not isinstance(result, Mapping) or isinstance(expiry_ms, bool) or not isinstance(expiry_ms, int) or expiry_ms <= 0:
         return None
     expiries = result.get("expiries")
     item = expiries.get(expiry_code(expiry_ms)) if isinstance(expiries, Mapping) else None
