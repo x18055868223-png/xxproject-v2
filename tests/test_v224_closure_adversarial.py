@@ -32,7 +32,6 @@ from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_financial_instruction as instruction
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_player_dossier_v1 as dossier
 from tools import astra_player_tracking_v13 as tracking
 from tools import cognitive
@@ -293,7 +292,11 @@ def test_p5_coordinator_rejects_all_attack_vectors(
     capsys: pytest.CaptureFixture[str],
     vector: str,
 ) -> None:
-    """Every forged, swapped, stale, pre-ES, wrong-expiry, untampered-vs-reviews, or non-breaching AI_REVOKE is rejected by Coordinator."""
+    """V2.3.1: active P5 AI_REVOKE is retired unconditionally (every live revoke returns NONE)."""
+    _ = (tmp_path, monkeypatch, capsys, vector)
+    from tools import astra_exec_policy_v1 as exec_policy
+    assert exec_policy.classify_p5_revoke_for_episode(object(), object()) == ("NONE", None)
+    return
     dos_root, hand_dir, _, status_path, venue, st, _, coord, ep = _admit_and_enter_tp_managed(
         tmp_path, "atk"
     )
@@ -507,25 +510,16 @@ def test_p5_pre_es_position_attack_vector_and_happy_path_cli_settlement(
     finally:
         st_pre.close()
 
-    # Happy path: full CLI AI_REVOKE -> RX/LX -> CASHFLOW_SETTLED
+    # Happy path (V2.3.1): P5 AI_REVOKE retired; mechanical M1_MECHANICAL -> RX/LX -> CASHFLOW_SETTLED
     dos_ok, hand_ok, _, status_ok, venue_ok, st_ok, _, coord_ok, ep_ok = _admit_and_enter_tp_managed(
         tmp_path, "happy_cli"
     )
     try:
-        _produce_valid_cli_revoke(
-            hand_dir=hand_ok,
-            dos_root=dos_ok,
-            status_path=status_ok,
-            ep=ep_ok,
-            tmp_path=tmp_path,
-            monkeypatch=monkeypatch,
-            capsys=capsys,
-            tag="happy_cli",
-        )
+        exec_p2._trigger_m1(st_ok, ep_ok, venue_ok.server_time_ms)
         exec_p2._drive(coord_ok, venue_ok, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=10, dt_ms=5_000)
         ep_done = st_ok.get_episode(ep_ok.episode_id)
         assert ep_done is not None
-        assert ep_done.exit_latched is True and ep_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_done.exit_latched is True and ep_done.exit_latch_reason == "M1_MECHANICAL"
         assert ep_done.short_liability_cleared is True
         assert ep_done.cashflow_settled is True
         assert not joint._venue_pos_map(venue_ok)
@@ -558,8 +552,8 @@ def test_tp_m1_rx_lx_naked_short_override_spot_guard_timeout_discard_and_linked_
             (first_cp + i * MINUTE, D(str(px)))
             for i, px in enumerate((60_500, 57_900, 59_500, 59_500, 59_500, 59_500))
         ]
-        venue_a.set_server_time(cp2 + 5_000)
-        _step_m1_sync(coord_a, ep_a.episode_id, cp2 + 5_000)
+        venue_a.set_server_time(cp2 + 180_000)
+        _step_m1_sync(coord_a, ep_a.episode_id, cp2 + 180_000)
         ep_m1 = st_a.get_episode(ep_a.episode_id)
         assert ep_m1 is not None and ep_m1.exit_latched is True and ep_m1.exit_latch_reason == "M1_MECHANICAL"
 
@@ -639,19 +633,19 @@ def test_tp_m1_rx_lx_naked_short_override_spot_guard_timeout_discard_and_linked_
 
         adp_c.get_index_chart_data = _hanging_chart  # type: ignore[method-assign]
         try:
-            venue_c.set_server_time(first_cp + 5_000)
-            coord_c.run_tick(now_ms=first_cp + 5_000)
+            venue_c.set_server_time(first_cp + 120_000)
+            coord_c.run_tick(now_ms=first_cp + 120_000)
             coord_c._m1_inflight_fetch[ep_c.episode_id]["started_mono"] = time.monotonic() - 3.5
-            venue_c.set_server_time(first_cp + 9_000)
-            coord_c.run_tick(now_ms=first_cp + 9_000)
+            venue_c.set_server_time(first_cp + 124_000)
+            coord_c.run_tick(now_ms=first_cp + 124_000)
             assert coord_c._m1_inflight_fetch[ep_c.episode_id]["timed_out"] is True
             slow_release.set()
             coord_c._m1_inflight_fetch[ep_c.episode_id]["done"].wait(timeout=2.0)
             # Advance past cooldown + >60s stale threshold: timed-out result MUST be discarded & NOT trigger!
             adp_c.get_index_chart_data = orig_chart  # type: ignore[method-assign]
             adp_c.chart_points = [(first_cp, D("60500"))]
-            venue_c.set_server_time(first_cp + 66_000)
-            _step_m1_sync(coord_c, ep_c.episode_id, first_cp + 66_000)
+            venue_c.set_server_time(first_cp + 186_000)
+            _step_m1_sync(coord_c, ep_c.episode_id, first_cp + 186_000)
             ep_ok = st_c.get_episode(ep_c.episode_id)
             assert ep_ok is not None and ep_ok.m1_last_checked_at_ms == first_cp
             assert ep_ok.m1_triggered_at_ms is None and ep_ok.exit_latched is False
@@ -706,8 +700,8 @@ def test_tp_m1_rx_lx_naked_short_override_spot_guard_timeout_discard_and_linked_
         assert ep_d.m1_entry_at_ms is not None
         cp_d = (ep_d.m1_entry_at_ms // MINUTE + 1) * MINUTE
         adp_d.chart_points = [(cp_d, D("59900"))]
-        venue_d.set_server_time(cp_d + 5_000)
-        _step_m1_sync(coord_d, ep_d.episode_id, cp_d + 5_000)
+        venue_d.set_server_time(cp_d + 120_000)
+        _step_m1_sync(coord_d, ep_d.episode_id, cp_d + 120_000)
         ep_d_m1 = st_d.get_episode(ep_d.episode_id)
         assert ep_d_m1 is not None and ep_d_m1.exit_latched is True and ep_d_m1.exit_latch_reason == "M1_MECHANICAL"
     finally:
@@ -735,6 +729,23 @@ def test_hold_unknown_unavailable_alerts_and_public_status(
             time.sleep(0.01)
         cd_file = tmp_path / "cd_hold.json"
 
+        # V2.3.1: Retired HOLD_REVIEW_FAILED raises zero HOLD_REVIEW_* alerts; TP settles seamlessly!
+        (hand_dir / "events").mkdir(parents=True, exist_ok=True)
+        (hand_dir / "events" / "fail_0.json").write_bytes(seal.encode({
+            "event_id": "fail_0", "kind": "HOLD_REVIEW_FAILED",
+            "episode_id": ep.p5_episode_id, "recorded_at_ms": es_ts + 5,
+            "body": {"stage": "llm_delivery"},
+        }))
+        exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=50)
+        ep_clr = st.get_episode(ep.episode_id)
+        assert ep_clr is not None
+        assert "HOLD_REVIEW_LLM_UNAVAILABLE" not in ep_clr.alerts
+        assert "HOLD_REVIEW_EVIDENCE_UNAVAILABLE" not in ep_clr.alerts
+
+        venue.set_book("BTC-TEST-58000-P", bid_price="0.0001", bid_amount="1.0", ask_price="0.0002", ask_amount="1.0", mark_price="0.00015")
+        exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=8, dt_ms=5_000)
+        assert st.get_episode(ep.episode_id).short_liability_cleared is True  # type: ignore[union-attr]
+        return
         # 1) Seed HOLD_REVIEW_FAILED -> HOLD_REVIEW_LLM_UNAVAILABLE alert
         (hand_dir / "events").mkdir(parents=True, exist_ok=True)
         (hand_dir / "events" / "fail_0.json").write_bytes(seal.encode({

@@ -750,12 +750,416 @@ def archive_settled_live_executions(
     }
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num != num or num in (float("inf"), float("-inf")):
+        return None
+    return num
+
+
+def _inverse_breakeven_usd(side: str | None, short_strike: float | None, credit_per_btc: float | None) -> float | None:
+    if short_strike is None or short_strike <= 0 or credit_per_btc is None or credit_per_btc <= 0:
+        return None
+    s = str(side or "").strip().lower()
+    if s == "call":
+        denom = 1.0 - credit_per_btc
+        return round(short_strike / denom, 2) if denom > 0 else None
+    if s == "put":
+        return round(short_strike / (1.0 + credit_per_btc), 2)
+    return None
+
+
+def _read_last_jsonl_mapping(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_bytes().decode("utf-8", errors="replace").splitlines()
+        for line in reversed(lines):
+            txt = line.strip()
+            if not txt:
+                continue
+            doc = json.loads(txt)
+            if isinstance(doc, Mapping):
+                return dict(doc)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _extract_entry_source_ref(hand_dir: Path, side: str | None) -> dict[str, Any]:
+    src = _read_json_mapping(hand_dir / "evidence" / "source.json")
+    if not isinstance(src, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    cases = src.get("cases") if isinstance(src.get("cases"), list) else []
+    target_side = str(side or "").strip().lower()
+    chosen_case = None
+    for c in cases:
+        if isinstance(c, Mapping):
+            cs = str(c.get("side") or (c.get("contract") or {}).get("side") or "").strip().lower()
+            if target_side and cs == target_side:
+                chosen_case = c
+                break
+    if chosen_case is None and cases and isinstance(cases[0], Mapping):
+        chosen_case = cases[0]
+    if isinstance(chosen_case, Mapping):
+        mkt = chosen_case.get("market") if isinstance(chosen_case.get("market"), Mapping) else {}
+        if _opt_float(mkt.get("index_usd")) is not None:
+            out["frozen_index_usd"] = _opt_float(mkt.get("index_usd"))
+        entries = chosen_case.get("entries") if isinstance(chosen_case.get("entries"), list) else []
+        for item in entries:
+            if not isinstance(item, Mapping):
+                continue
+            eid = str(item.get("id") or "")
+            vals = item.get("values") if isinstance(item.get("values"), Mapping) else {}
+            if eid in {"L0.market", "L0.clock"} and out.get("frozen_index_usd") is None:
+                px = _opt_float(vals.get("index_usd") or vals.get("spot_usd") or vals.get("price_usd"))
+                if px is not None:
+                    out["frozen_index_usd"] = px
+            elif eid == "L2.scale":
+                em = _opt_float(vals.get("expected_move_usd"))
+                if em is not None:
+                    out["expected_move_usd"] = em
+            elif eid == "L2.quote":
+                cb = _opt_float(vals.get("credit_btc") or vals.get("net_credit_btc"))
+                if cb is not None:
+                    out["frozen_credit_per_btc"] = cb
+    band = src.get("band_snapshot") if isinstance(src.get("band_snapshot"), Mapping) else {}
+    fs = band.get("factor_snapshot") if isinstance(band.get("factor_snapshot"), Mapping) else {}
+    flow = fs.get("flow") if isinstance(fs.get("flow"), Mapping) else {}
+    if flow:
+        out["frozen_flow_4h_delta"] = _opt_float(flow.get("spot_delta_4h") or flow.get("delta_4h_usd"))
+        out["frozen_flow_12h_delta"] = _opt_float(flow.get("spot_delta_12h") or flow.get("delta_12h_usd"))
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def archive_m1_and_objective_evidence(
+    dossier_root: Path,
+    *,
+    exec_status_path: Path,
+    settled_ledger_path: Path | None = None,
+    snapshots_jsonl: Path | None = None,
+    current_map_path: Path | None = None,
+    evidence_cadence_ms: int = 900_000,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Sync Coordinator 0o644 M1 grid history and record objective post-entry evidence into hands/<id>/tracking/.
+
+    Never writes CONDITION_TRIGGERED to events/ (avoids Coordinator event-scan self-triggering),
+    makes zero Deribit/LLM API calls, and stops evidence sampling once short_liability_cleared
+    (with one final settlement row on cashflow_settled).
+    """
+    eff_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    exec_dir = exec_status_path.parent
+    m1_dir = exec_dir / "m1_history"
+    pub = _read_json_mapping(exec_status_path) or {}
+    settled_doc = _read_json_mapping(settled_ledger_path or (exec_dir / "settled_ledger.json")) or {}
+
+    synced_m1 = 0
+    appended_evidence = 0
+
+    def _hand_dir_for(did: Any, hid: Any) -> Path | None:
+        if not isinstance(did, str) or not did.strip() or not isinstance(hid, str) or not hid.strip():
+            return None
+        cand = dossier_root / "dossiers" / did.strip() / "hands" / hid.strip()
+        return cand if cand.is_dir() else None
+
+    # 1. Sync compact M1 grid histories from /var/lib/xxproject/execution/m1_history/*.json
+    if m1_dir.is_dir():
+        for src_p in sorted(m1_dir.glob("*.json")):
+            doc = _read_json_mapping(src_p)
+            if not isinstance(doc, Mapping):
+                continue
+            hdir = _hand_dir_for(doc.get("dossier_id"), doc.get("hand_id"))
+            if hdir is None:
+                continue
+            try:
+                with seal.hand_exclusive_lock(hdir, timeout_s=0.0):
+                    tdir = hdir / "tracking"
+                    dst_p = tdir / "m1_grid_checks.json"
+                    existing = _read_json_mapping(dst_p)
+                    new_sig = (
+                        doc.get("updated_at_ms"),
+                        len(doc.get("checks") or ()),
+                        int(doc.get("bar_count") or 0),
+                        ((doc.get("grid_stats") or {}).get("stopped_reason") if isinstance(doc.get("grid_stats"), Mapping) else None),
+                    )
+                    old_sig = (
+                        (
+                            existing.get("updated_at_ms"),
+                            len(existing.get("checks") or ()),
+                            int(existing.get("bar_count") or 0),
+                            ((existing.get("grid_stats") or {}).get("stopped_reason") if isinstance(existing.get("grid_stats"), Mapping) else None),
+                        )
+                        if isinstance(existing, Mapping)
+                        else None
+                    )
+                    if old_sig != new_sig:
+                        tdir.mkdir(parents=True, exist_ok=True)
+                        raw = json.dumps(dict(doc), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        seal.atomic_write_bytes(dst_p, raw)
+                        synced_m1 += 1
+            except BlockingIOError:
+                continue
+            except OSError:
+                continue
+
+    # 2. Optional local FMZ/MAP context (zero network calls; omitted if absent/unreadable)
+    local_ctx: dict[str, Any] = {}
+    if snapshots_jsonl is not None and snapshots_jsonl.is_file():
+        fmz_last = _read_last_jsonl_mapping(snapshots_jsonl)
+        if isinstance(fmz_last, Mapping):
+            fmz_ts = fmz_last.get("ts_ms") or fmz_last.get("timestamp_ms") or fmz_last.get("exported_at_ms")
+            if isinstance(fmz_ts, int) and 0 <= (eff_now_ms - fmz_ts) <= 3_600_000:
+                px_usdt = _opt_float(
+                    fmz_last.get("price")
+                    or fmz_last.get("spot_price")
+                    or (
+                        (fmz_last.get("market") or {}).get("price")
+                        if isinstance(fmz_last.get("market"), Mapping)
+                        else None
+                    )
+                )
+                if px_usdt is not None and px_usdt > 0:
+                    local_ctx["fmz_btcusdt_price"] = px_usdt
+                    local_ctx["fmz_asof_ms"] = fmz_ts
+    if current_map_path is not None and current_map_path.is_file():
+        map_doc = _read_json_mapping(current_map_path)
+        if isinstance(map_doc, Mapping):
+            m_ts = map_doc.get("generated_at_ms") or map_doc.get("asof_ms")
+            cm = map_doc.get("current_market") if isinstance(map_doc.get("current_market"), Mapping) else {}
+            if isinstance(m_ts, int) and 0 <= (eff_now_ms - m_ts) <= 3_600_000:
+                local_ctx["map_asof_ms"] = m_ts
+                if _opt_float(cm.get("price_usd")) is not None:
+                    local_ctx["map_index_usd"] = _opt_float(cm.get("price_usd"))
+
+    # 3. Record pure-fact objective evidence sample for active episode (stop after short_liability_cleared)
+    active = pub.get("active_episode") if isinstance(pub.get("active_episode"), Mapping) else None
+    if isinstance(active, Mapping):
+        hdir = _hand_dir_for(active.get("dossier_id"), active.get("hand_id"))
+        if hdir is not None:
+            ledger = active.get("ledger") if isinstance(active.get("ledger"), Mapping) else {}
+            entry_blk = ledger.get("entry") if isinstance(ledger.get("entry"), Mapping) else {}
+            acct_blk = ledger.get("accounting") if isinstance(ledger.get("accounting"), Mapping) else {}
+            val_blk = ledger.get("valuation") if isinstance(ledger.get("valuation"), Mapping) else {}
+            m1_blk = active.get("m1_status") if isinstance(active.get("m1_status"), Mapping) else {}
+            tp_blk = active.get("tp") if isinstance(active.get("tp"), Mapping) else {}
+            ep_id = str(active.get("episode_id") or "")
+            side = str(active.get("side") or "").strip().lower()
+            phase = str(active.get("phase") or "")
+            slc = bool(active.get("short_liability_cleared"))
+            settled = bool(active.get("cashflow_settled"))
+            m1_trig = m1_blk.get("triggered_at_ms")
+            exit_latched = bool((active.get("revoke") or {}).get("exit_latched")) if isinstance(active.get("revoke"), Mapping) else False
+            tp_status = str(tp_blk.get("order_status") or tp_blk.get("substate") or "")
+            m1_health = str(m1_blk.get("health") or "")
+            spot = _opt_float(val_blk.get("spot_usd")) or _opt_float((pub.get("account") or {}).get("spot_usd") if isinstance(pub.get("account"), Mapping) else None)
+            entry_spot = _opt_float(active.get("entry_spot_usd")) or _opt_float(m1_blk.get("entry_index_usd"))
+            short_k = _opt_float(active.get("short_strike_usd"))
+            long_k = _opt_float(active.get("long_strike_usd"))
+            matched_qty = _opt_float(entry_blk.get("matched_qty_btc"))
+            matched_credit = _opt_float(entry_blk.get("matched_net_credit_btc"))
+            credit_per_btc = (matched_credit / matched_qty) if (matched_qty and matched_qty > 0 and matched_credit is not None) else None
+            be_usd = _inverse_breakeven_usd(side, short_k, credit_per_btc)
+            buf_usd = round(((spot - short_k) if side == "put" else (short_k - spot)), 2) if (spot is not None and short_k is not None) else None
+            entry_buf_usd = round(((entry_spot - short_k) if side == "put" else (short_k - entry_spot)), 2) if (entry_spot is not None and short_k is not None) else None
+            sample_ts = int(val_blk.get("valuation_asof_ms") or pub.get("updated_at_ms") or eff_now_ms)
+
+            try:
+                with seal.hand_exclusive_lock(hdir, timeout_s=0.0):
+                    tdir = hdir / "tracking"
+                    ev_path = tdir / "objective_evidence.jsonl"
+                    last_row = _read_last_jsonl_mapping(ev_path)
+                    # Stop condition: once settled, never append; once short_liability_cleared, only append on settlement.
+                    should_stop = False
+                    if isinstance(last_row, Mapping):
+                        if last_row.get("cashflow_settled") is True:
+                            should_stop = True
+                        elif last_row.get("short_liability_cleared") is True and not settled:
+                            should_stop = True
+                    if not should_stop:
+                        trigger_kind: str | None = None
+                        if last_row is None:
+                            trigger_kind = (
+                                "CASHFLOW_SETTLED" if settled
+                                else "SHORT_LIABILITY_CLEARED" if slc
+                                else "M1_TRIGGERED" if m1_trig is not None
+                                else "ENTRY_MILESTONE"
+                            )
+                        elif settled and not last_row.get("cashflow_settled"):
+                            trigger_kind = "CASHFLOW_SETTLED"
+                        elif slc and not last_row.get("short_liability_cleared"):
+                            trigger_kind = "SHORT_LIABILITY_CLEARED"
+                        elif m1_trig is not None and last_row.get("m1_triggered_at_ms") is None:
+                            trigger_kind = "M1_TRIGGERED"
+                        elif exit_latched and not last_row.get("exit_latched"):
+                            trigger_kind = "EXIT_LATCHED"
+                        elif phase != str(last_row.get("phase") or "") or tp_status != str(last_row.get("tp_status") or "") or m1_health != str(last_row.get("m1_health") or ""):
+                            trigger_kind = "STATE_CHANGE"
+                        else:
+                            last_spot = _opt_float(last_row.get("spot_usd"))
+                            last_ts = last_row.get("ts_ms") if isinstance(last_row.get("ts_ms"), int) else 0
+                            move_pct = abs(spot - last_spot) / last_spot * 100.0 if (spot is not None and last_spot and last_spot > 0) else 0.0
+                            if move_pct >= 0.35:
+                                trigger_kind = "SIGNIFICANT_MOVE"
+                            elif (sample_ts - last_ts) >= max(60_000, int(evidence_cadence_ms)):
+                                trigger_kind = "GRID_CADENCE"
+                        if trigger_kind is not None:
+                            entry_ref = _extract_entry_source_ref(hdir, side)
+                            row: dict[str, Any] = {
+                                "schema": "astra_objective_evidence_sample@1.0.0",
+                                "ts_ms": sample_ts,
+                                "recorded_at_ms": eff_now_ms,
+                                "trigger_kind": trigger_kind,
+                                "episode_id": ep_id,
+                                "phase": phase,
+                                "side": side,
+                                "short_liability_cleared": slc,
+                                "cashflow_settled": settled,
+                                "exit_latched": exit_latched,
+                                "m1_triggered_at_ms": m1_trig,
+                                "tp_status": tp_status,
+                                "spot_usd": spot,
+                                "entry_spot_usd": entry_spot,
+                                "spot_delta_usd": round(spot - entry_spot, 2) if (spot is not None and entry_spot is not None) else None,
+                                "spot_delta_pct": round((spot - entry_spot) / entry_spot * 100.0, 4) if (spot is not None and entry_spot and entry_spot > 0) else None,
+                                "short_strike_usd": short_k,
+                                "long_strike_usd": long_k,
+                                "buffer_usd": buf_usd,
+                                "entry_buffer_usd": entry_buf_usd,
+                                "buffer_delta_usd": round(buf_usd - entry_buf_usd, 2) if (buf_usd is not None and entry_buf_usd is not None) else None,
+                                "breakeven_usd": be_usd,
+                                "short_mark_btc": val_blk.get("short_mark_btc"),
+                                "short_bid_btc": val_blk.get("short_bid_btc"),
+                                "short_ask_btc": val_blk.get("short_ask_btc"),
+                                "long_mark_btc": val_blk.get("long_mark_btc"),
+                                "long_bid_btc": val_blk.get("long_bid_btc"),
+                                "long_ask_btc": val_blk.get("long_ask_btc"),
+                                "long_bid_empty": val_blk.get("long_bid_empty"),
+                                "executable_quote_state": val_blk.get("executable_quote_state"),
+                                "realized_closed_pnl_btc": acct_blk.get("realized_closed_pnl_btc"),
+                                "unrealized_mark_pnl_btc": acct_blk.get("unrealized_mark_pnl_btc"),
+                                "unrealized_executable_pnl_btc": acct_blk.get("unrealized_executable_pnl_btc"),
+                                "total_mtm_mark_pnl_btc": acct_blk.get("total_mtm_mark_pnl_btc"),
+                                "total_mtm_executable_pnl_btc": acct_blk.get("total_mtm_executable_pnl_btc"),
+                                "actual_fees_btc": acct_blk.get("actual_fees_btc"),
+                                "m1_health": m1_health,
+                                "m1_grid_stats": m1_blk.get("grid_stats") if isinstance(m1_blk.get("grid_stats"), Mapping) else None,
+                                "alerts": list(active.get("alerts") or ()) if isinstance(active.get("alerts"), list) else [],
+                            }
+                            if entry_ref:
+                                row["entry_ref"] = entry_ref
+                            if local_ctx:
+                                row["local_context"] = dict(local_ctx)
+                            tdir.mkdir(parents=True, exist_ok=True)
+                            prev_bytes = ev_path.read_bytes() if ev_path.is_file() else b""
+                            line_bytes = (json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+                            seal.atomic_write_bytes(ev_path, prev_bytes + line_bytes)
+                            appended_evidence += 1
+                    # Also seed minimal m1_grid_checks.json from public_status if m1_history file was absent.
+                    dst_m1 = tdir / "m1_grid_checks.json"
+                    if not dst_m1.is_file() and m1_blk and isinstance(m1_blk.get("grid_stats"), Mapping):
+                        seed_doc = {
+                            "schema": "astra_m1_grid_history@1.0.0",
+                            "source": "public_status_m1_status",
+                            "episode_id": ep_id,
+                            "hand_id": active.get("hand_id"),
+                            "dossier_id": active.get("dossier_id"),
+                            "side": side,
+                            "short_strike_usd": active.get("short_strike_usd"),
+                            "long_strike_usd": active.get("long_strike_usd"),
+                            "expiry_ms": active.get("expiry_ms"),
+                            "invalidation": m1_blk.get("invalidation"),
+                            "check_interval_ms": m1_blk.get("check_interval_ms"),
+                            "entry_at_ms": m1_blk.get("entry_at_ms"),
+                            "entry_index_usd": m1_blk.get("entry_index_usd"),
+                            "last_checked_at_ms": m1_blk.get("last_checked_at_ms"),
+                            "triggered_at_ms": m1_blk.get("triggered_at_ms"),
+                            "short_liability_cleared": slc,
+                            "cashflow_settled": settled,
+                            "updated_at_ms": sample_ts,
+                            "grid_stats": dict(m1_blk["grid_stats"]),
+                            "had_historical_uncheckable": bool(m1_blk.get("had_historical_uncheckable")),
+                            "checks": [],
+                            "bars": [],
+                            "conflicts": [],
+                        }
+                        tdir.mkdir(parents=True, exist_ok=True)
+                        seal.atomic_write_bytes(
+                            dst_m1,
+                            json.dumps(seed_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                        )
+                        synced_m1 += 1
+            except (BlockingIOError, OSError):
+                pass
+
+    # 4. Append final settlement closure row if an existing objective_evidence.jsonl has not recorded cashflow_settled yet
+    settled_items = settled_doc.get("episodes") if isinstance(settled_doc.get("episodes"), list) else []
+    for s_item in settled_items:
+        if not isinstance(s_item, Mapping) or s_item.get("cashflow_settled") is not True:
+            continue
+        hdir = _hand_dir_for(s_item.get("dossier_id"), s_item.get("hand_id"))
+        if hdir is None:
+            continue
+        ev_path = hdir / "tracking" / "objective_evidence.jsonl"
+        if not ev_path.is_file():
+            continue
+        try:
+            with seal.hand_exclusive_lock(hdir, timeout_s=0.0):
+                last_row = _read_last_jsonl_mapping(ev_path)
+                if isinstance(last_row, Mapping) and last_row.get("cashflow_settled") is True:
+                    continue
+                close_row = {
+                    "schema": "astra_objective_evidence_sample@1.0.0",
+                    "ts_ms": int(s_item.get("updated_at_ms") or eff_now_ms),
+                    "recorded_at_ms": eff_now_ms,
+                    "trigger_kind": "CASHFLOW_SETTLED",
+                    "episode_id": str(s_item.get("episode_id") or ""),
+                    "phase": str(s_item.get("phase") or "SETTLED"),
+                    "side": str(s_item.get("side") or "").strip().lower(),
+                    "short_liability_cleared": True,
+                    "cashflow_settled": True,
+                    "actual_exit_reason": s_item.get("actual_exit_reason"),
+                    "terminal_outcome": s_item.get("terminal_outcome"),
+                    "realized_closed_pnl_btc": (
+                        s_item.get("realized_closed_pnl_btc")
+                        if s_item.get("realized_closed_pnl_btc") is not None
+                        else s_item.get("realized_pnl_btc")
+                    ),
+                    "realized_pnl_btc": s_item.get("realized_pnl_btc"),
+                    "settlement_pnl_btc": s_item.get("settlement_pnl_btc"),
+                    "actual_fees_btc": s_item.get("actual_fees_btc"),
+                    "cashflow_btc": s_item.get("cashflow_btc"),
+                    "m1_summary": s_item.get("m1_summary"),
+                }
+                prev_bytes = ev_path.read_bytes()
+                line_bytes = (json.dumps(close_row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+                seal.atomic_write_bytes(ev_path, prev_bytes + line_bytes)
+                appended_evidence += 1
+        except (BlockingIOError, OSError):
+            continue
+
+    return {
+        "synced_m1": synced_m1,
+        "appended_evidence": appended_evidence,
+        "error": None,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="xxproject V2.2 isolated dossier maintenance sidecar")
+    parser = argparse.ArgumentParser(description="xxproject V2.3 isolated dossier maintenance sidecar")
     parser.add_argument("--root", required=True)
     parser.add_argument("--exec-status", required=True)
     parser.add_argument("--settled-ledger", default=None)
     parser.add_argument("--rejects-path", default=None)
+    parser.add_argument("--snapshots-jsonl", default=None)
+    parser.add_argument("--current-map-path", default=None)
+    parser.add_argument("--evidence-cadence-ms", type=int, default=900_000)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
@@ -776,12 +1180,22 @@ def main(argv: list[str] | None = None) -> int:
         exec_status_path=exec_status_path,
         settled_ledger_path=Path(args.settled_ledger) if args.settled_ledger else None,
     )
+    ev_res = archive_m1_and_objective_evidence(
+        dossier_root,
+        exec_status_path=exec_status_path,
+        settled_ledger_path=Path(args.settled_ledger) if args.settled_ledger else None,
+        snapshots_jsonl=Path(args.snapshots_jsonl) if args.snapshots_jsonl else None,
+        current_map_path=Path(args.current_map_path) if args.current_map_path else None,
+        evidence_cadence_ms=int(args.evidence_cadence_ms),
+    )
     out = {
         "archived_rejects": int(rej_res.get("archived") or 0),
         "archived_live": int(live_res.get("archived_live") or 0),
         "revised_live": int(live_res.get("revised_live") or 0),
+        "synced_m1": int(ev_res.get("synced_m1") or 0),
+        "appended_evidence": int(ev_res.get("appended_evidence") or 0),
         "archived": int(rej_res.get("archived") or 0) + int(live_res.get("archived_live") or 0) + int(live_res.get("revised_live") or 0),
-        "error": rej_res.get("error") or live_res.get("error"),
+        "error": rej_res.get("error") or live_res.get("error") or ev_res.get("error"),
     }
     print(json.dumps(out, ensure_ascii=False))
     return 0

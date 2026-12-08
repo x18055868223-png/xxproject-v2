@@ -227,7 +227,6 @@ def test_cognitive_freedom_boundary_has_zero_input_profile_coupling() -> None:
         "astra_llm_transport_v1",
         "astra_financial_instruction",
         "astra_deal_runner_v1",
-        "astra_hold_reviewer_v1",
     )
     for mod in formal_v22_modules:
         src = (tools_dir / f"{mod}.py").read_text(encoding="utf-8")

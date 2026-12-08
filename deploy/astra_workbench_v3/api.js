@@ -22,7 +22,7 @@ function read(url) {
 export const api = {
   currentHand: () => read(`${BASE}/player-audit/current`),
   // The page projection: only what this page draws (the reading view stays at BASE).
-  view: () => read(`${BASE}?view=page`),
+  view: (bust = false) => read(`${BASE}?view=page${bust ? "&bust=1" : ""}`),
   session: () => read(`${BASE}/session`),
   login: (token) => fetch(`${BASE}/session`, {
     method: "POST", credentials: "same-origin",

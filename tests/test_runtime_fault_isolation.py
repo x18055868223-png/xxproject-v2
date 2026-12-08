@@ -29,7 +29,6 @@ from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_expiry_gamma_v1 as expiry_gamma
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_map_data_server_v24 as map_data
 from tools import astra_market_snapshot_v1 as market_snap
 from tools import astra_player_dossier_v1 as player_dossier
@@ -302,49 +301,11 @@ def test_scenario1_workbench_stopped_and_sidecars_absent_full_core_lifecycle(
             assert es_ts is not None
             while int(time.time() * 1000) < es_ts + 40:
                 time.sleep(0.01)
-            wall_now = int(time.time() * 1000)
-            touch_ts = es_ts + 10
-            state["spot_usd"] = 58_000.0
-            state["index_points"] = [[touch_ts - 60_000, 62_000.0], [touch_ts, 58_000.0], [wall_now, 58_000.0]]
-            fake_eg_now = max(((wall_now // HOUR) * HOUR) + 5_000, es_ts + 5_000)
-            last_hr = (fake_eg_now // HOUR) * HOUR - HOUR
-            state["tv_chart"] = {
-                "status": "ok",
-                "ticks": [last_hr - i * HOUR for i in range(40, -1, -1)],
-                "close": [58_000.0 * (1.0 + (0.002 if i % 2 == 0 else -0.002)) for i in range(41)],
-            }
-            orig_collect_eg = hold_reviewer.market_snap.collect_direct_expiry_gamma
-            with monkeypatch.context() as mc_eg:
-                mc_eg.setattr(
-                    hold_reviewer.market_snap,
-                    "collect_direct_expiry_gamma",
-                    lambda pub_client, *, expiry_ms, now_ms, clock_ms=None: orig_collect_eg(
-                        pub_client, expiry_ms=expiry_ms, now_ms=max(now_ms, es_ts + 25), clock_ms=lambda: max(wall_now, es_ts + 30)
-                    ),
-                )
-                # Direct Deribit pin & RV24 only (no Workbench, no snapshots.jsonl!)
-                with _responses_server(
-                    _hold_sse_response(
-                        "REVOKE",
-                        c_ids=list(frozen_c_ids or ["C1"]),
-                        c_basis="post-ES gamma pin confirmed [E_GAMMA_PIN]",
-                    )
-                ) as (hold_url, hold_posted):
-                    monkeypatch.setenv("LLM_BASE_URL", hold_url)
-                    rc_h = hold_reviewer.main([
-                        "--exec-status", str(status_path),
-                        "--dossier-root", str(dos_root),
-                        "--cooldown-file", str(cd_file),
-                        "--deribit-base-url", d_url,
-                        "--snapshots-jsonl", str(tmp_path / "missing_snapshots.jsonl"),
-                    ])
-                    assert rc_h == 0
-                    out_h = json.loads(capsys.readouterr().out.strip())
-                    assert out_h["status"] == "AI_REVOKE_AUTHORIZED", out_h
-                    assert len(hold_posted) == 1
+            # V2.3.1: P5 active AI hold review retired -> M1_MECHANICAL owns mechanical stop-loss (zero hold LLM calls!)
+            exec_p2._trigger_m1(st, ep, es_ts + 10)
             exec_p2._drive(coord, venue, fx["put_short"], fx["put_long"], n=8, dt_ms=5_000)
             ep_done = st.get_episode(ep.episode_id)
-            assert ep_done is not None and ep_done.exit_latched and ep_done.cashflow_settled is True
+            assert ep_done is not None and ep_done.exit_latched and ep_done.exit_latch_reason == "M1_MECHANICAL" and ep_done.cashflow_settled is True
 
             # Verify Dossiers.official() settles cleanly via DeribitPublicClient even when astra_research_archive_v1 is unavailable
             exp_day_str = dt.datetime.fromtimestamp(expiry_ms / 1000.0, tz=dt.timezone.utc).date().isoformat()
@@ -360,8 +321,9 @@ def test_scenario1_workbench_stopped_and_sidecars_absent_full_core_lifecycle(
             st.close()
 
     # Single-side MARKET_SINGLE_SIDE_ONLY deals cleanly with Workbench & sidecars completely stopped
-    fx_single = _live_deribit_fixture(expiry_ms, now_ms, include_call=False, spot_usd=62_000.0)
-    state_s = {**fx_single, "spot_usd": 62_000.0, "book_ts_ms": now_ms - 1_000}
+    now_s = int(time.time() * 1000)
+    fx_single = _live_deribit_fixture(expiry_ms, now_s, include_call=False, spot_usd=62_000.0)
+    state_s = {**fx_single, "spot_usd": 62_000.0, "book_ts_ms": now_s - 1_000}
     with _full_deribit_http_server(state_s) as d_url_s:
         monkeypatch.setenv("ASTRA_DERIBIT_PUBLIC_URL", d_url_s)
         dos_single = tmp_path / "dos_single"
@@ -681,16 +643,28 @@ def test_scenario3_cooldown_lane_and_lock_contention_isolation(
     fake_t = [t0 + 1_000]
     with monkeypatch.context() as mc:
         mc.setattr(deribit_cooldown.time, "sleep", lambda s: (slept.append(s), fake_t.__setitem__(0, fake_t[0] + int(s * 1000))))
+        # V2.3.1: With max_wait_s=0.5 < required FG yield window (2.0s), background yields cleanly via DeribitBudgetYieldError!
+        with pytest.raises(deribit_cooldown.DeribitBudgetYieldError):
+            deribit_cooldown.reserve_slot(
+                cd_file,
+                min_interval_s=0.05,
+                max_wait_s=0.5,
+                priority="background",
+                yield_bg_ms=400,
+                now_ms=fake_t[0],
+                sleep=lambda s: (slept.append(s), fake_t.__setitem__(0, fake_t[0] + int(s * 1000))),
+            )
+        # With generous max_wait_s=5.0, background sleeps past the FG yield window.
         deribit_cooldown.reserve_slot(
             cd_file,
             min_interval_s=0.05,
-            max_wait_s=0.5,
+            max_wait_s=5.0,
             priority="background",
             yield_bg_ms=400,
             now_ms=fake_t[0],
             sleep=lambda s: (slept.append(s), fake_t.__setitem__(0, fake_t[0] + int(s * 1000))),
         )
-    assert any(s > 0.0 for s in slept)
+    assert any(s >= 1.5 for s in slept)
 
     # map_data_server checks foreground_active() when transport is None and skips Deribit HTTP ticker call
     map_cfg_dir = tmp_path / "map_srv"
@@ -724,49 +698,8 @@ def test_scenario3_cooldown_lane_and_lock_contention_isolation(
 def test_scenario4_hold_reviewer_channel_isolation_and_pin_expiry_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Scenario 4: Corrupted snapshots.jsonl preserves Deribit E_GAMMA_PIN/E_RV24; failing Deribit preserves E_FLOW_4H; expiry_gamma_view keeps held expiry."""
-    now_ms = ((int(time.time() * 1000) // HOUR) * HOUR) + 5_000
-    es_ms = now_ms - 15_000
-    expiry_ms = _next_daily_08_utc_ms(now_ms)
-    fx = _live_deribit_fixture(expiry_ms, now_ms, include_call=True, spot_usd=62_000.0)
-    state = {**fx, "spot_usd": 62_000.0, "book_ts_ms": now_ms - 1_000}
-
-    bad_snap = tmp_path / "corrupt_snapshots.jsonl"
-    bad_snap.write_text("{corrupt\n", encoding="utf-8")
-    good_snap = _write_hold_snapshots_jsonl(tmp_path / "good_snapshots.jsonl", flow_end_ms=es_ms + 2_000)
-
-    class _FakePub:
-        def expiry_gamma_get_json(self, url: str, params: dict[str, Any]):
-            if "get_book_summary_by_currency" in url:
-                return {"result": state["book_summary"]}
-            if "get_tradingview_chart_data" in url:
-                return {"result": state["tv_chart"]}
-            raise AssertionError(url)
-
-    items_a, diag_a = hold_reviewer._fetch_incremental_market_context_detailed(
-        snapshots_jsonl=bad_snap,
-        public_client=_FakePub(),
-        es_fill_at_ms=es_ms,
-        expiry_ms=expiry_ms,
-        now_ms=now_ms,
-        clock_ms=lambda: now_ms,
-    )
-    assert {"E_GAMMA_PIN", "E_RV24"}.issubset({it["ref_id"] for it in items_a}), diag_a
-    assert "spot_flow" in (diag_a.get("source_errors") or {})
-
-    class _BoomPub:
-        def expiry_gamma_get_json(self, *_a, **_kw):
-            raise OSError("deribit_eg_down")
-
-    items_b, diag_b = hold_reviewer._fetch_incremental_market_context_detailed(
-        snapshots_jsonl=good_snap,
-        public_client=_BoomPub(),
-        es_fill_at_ms=es_ms,
-        expiry_ms=expiry_ms,
-        now_ms=now_ms,
-    )
-    assert [it["ref_id"] for it in items_b] == ["E_FLOW_4H"]
-    assert "expiry_gamma" in (diag_b.get("source_errors") or {})
+    """Scenario 4: P5 hold reviewer retired; Workbench expiry_gamma_view still keeps held expiry."""
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
 
     # pin_expiry_missing regression: Workbench expiry_gamma_view keeps ALL expiries (not just active candidates)
     wb, _ = wb_test.make_workbench(tmp_path / "wb_s4", api_key=None)
@@ -855,18 +788,12 @@ def test_scenario5_negative_fail_closed_financial_gates_preserved(tmp_path: Path
             ]) == 0
             assert len(posted) == 0
 
-    # 2) Pre-ES direct evidence fails P5 qualification (no qualified post-ES items)
-    es_ms = now_ms - 5_000
-    snap_pre = _write_hold_snapshots_jsonl(tmp_path / "snap_pre.jsonl", flow_end_ms=es_ms - 30_000)
-    with monkeypatch.context() as mc:
-        _install_hold_direct_evidence(
-            mc, snap_pre, now_ms=now_ms, flow_end_ms=es_ms - 30_000, expiry_ms=expiry_ms, pin_computed_ms=es_ms - 30_000
+    # 2) Active hold review interface is retired and rejected before any HTTP call
+    from tools import astra_financial_instruction as fin_instr
+    with pytest.raises(fin_instr.DeliveryError) as ei:
+        fin_instr.post_response(
+            {"verdict_interface": fin_instr.HOLD_INTERFACE, "endpoint": "http://127.0.0.1:9/v1"},
+            "k",
+            5,
         )
-        items_pre, diag_pre = hold_reviewer._fetch_incremental_market_context_detailed(
-            snapshots_jsonl=snap_pre,
-            public_client=object(),
-            es_fill_at_ms=es_ms,
-            expiry_ms=expiry_ms,
-            now_ms=now_ms,
-        )
-    assert items_pre == [] and diag_pre["qualified_count"] == 0
+    assert ei.value.code == "HOLD_REVIEW_RETIRED"

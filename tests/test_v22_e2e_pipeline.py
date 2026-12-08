@@ -26,7 +26,6 @@ from tools import astra_deribit_public_v1 as deribit_pub
 from tools import astra_evidence_qual_v1 as evidence_qual
 from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_financial_instruction as instruction
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_llm_transport_v1 as transport
 from tools import astra_market_snapshot_v1 as market_snap
 from tests import test_astra_exec_p2_integration as exec_p2
@@ -232,85 +231,22 @@ def test_e2e_v22_deal_to_hold_review_dual_proof_revoke_and_settlement(tmp_path: 
             assert ep is not None and ep.matched_qty_btc == D("0.1")
             es_ts = ep.m1_entry_at_ms or ep.entry_closed_at_ms or venue.server_time_ms
 
-            # 1) HOLD verdict with qualified post-ES evidence via deliver_hold_verdict -> AI_HOLD, remains TP_MANAGED
-            r_hold = hold_reviewer.review_active_episode(
-                episode=ep,
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 60_000, 61_500)],
-                llm_config=llm_cfg,
-                spot_usd=D("61500"),
-                qualified_evidence=[
-                    {
-                        "ref_id": "E_FLOW_4H",
-                        "channel": "spot_flow",
-                        "source": "binance_spot_aggtrades",
-                        "asof_ms": es_ts + 60_000,
-                        "available_at_ms": es_ts + 61_000,
-                        "summary": "fast_4h BTCUSDT cvd=+120.00 BTC ret=+0.50%",
-                    }
-                ],
-                clock=lambda: es_ts + 65_000,
-            )
-            assert r_hold["status"] == "AI_HOLD"
+            # V2.3.1: P5 active AI hold review & live AI_REVOKE are retired; HOLD_REVIEW_FAILED raises no alert;
+            # M1_MECHANICAL owns active exit -> RX/LX -> CASHFLOW_SETTLED.
+            ev_dir = hand_dir / "events"
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / "fail_p5.json").write_bytes(seal.encode({"event_id": "fail_p5", "kind": "HOLD_REVIEW_FAILED", "recorded_at_ms": es_ts + 10_000}))
             exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=100)
-            assert st.get_episode(ep.episode_id).exit_latched is False  # type: ignore[union-attr]
+            ep_mid = st.get_episode(ep.episode_id)
+            assert ep_mid is not None and ep_mid.exit_latched is False
+            assert "HOLD_REVIEW_LLM_UNAVAILABLE" not in ep_mid.alerts
 
-            # 2) REVOKE WITHOUT post-ES touch -> rejected by dual-proof gate, Coordinator refuses exit!
-            hold_stage["mode"] = "REVOKE"
-            r_unver = hold_reviewer.review_active_episode(
-                episode=ep,
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 120_000, 59_500)],
-                llm_config=llm_cfg,
-                spot_usd=D("59500"),
-                clock=lambda: es_ts + 125_000,
-            )
-            assert r_unver["status"] == "AI_REVOKE_UNVERIFIED"
-            exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=100)
-            ep_unver = st.get_episode(ep.episode_id)
-            assert ep_unver is not None and ep_unver.exit_latched is False
-            assert any("P5_UNVERIFIED_REVOKE_IGNORED" in a for a in ep_unver.alerts)
-
-            # 3) HOLD_REVIEW_FAILED -> triggers HOLD_REVIEW_LLM_UNAVAILABLE alert cleanly
-            hold_stage["mode"] = "FAIL"
-            r_fail = hold_reviewer.review_active_episode(
-                episode=ep_unver,
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 130_000, 59_400)],
-                llm_config=llm_cfg,
-                spot_usd=D("59400"),
-                clock=lambda: es_ts + 135_000,
-            )
-            assert r_fail["status"] == "HOLD_REVIEW_FAILED"
-            exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=100)
-            assert "HOLD_REVIEW_LLM_UNAVAILABLE" in st.get_episode(ep.episode_id).alerts  # type: ignore[union-attr]
-
-            # 4) CONFIRMED_TOUCHED + REVOKE -> dual-proof authorized -> clears alert -> RX/LX -> CASHFLOW_SETTLED!
-            hold_stage["mode"] = "REVOKE"
-            r_auth = hold_reviewer.review_active_episode(
-                episode=st.get_episode(ep.episode_id),  # type: ignore[arg-type]
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 150_000, 58_000)],
-                llm_config=llm_cfg,
-                spot_usd=D("58000"),
-                qualified_evidence=[
-                    {
-                        "ref_id": "E_FLOW_4H",
-                        "channel": "spot_flow",
-                        "source": "binance_spot_aggtrades",
-                        "asof_ms": es_ts + 150_000,
-                        "available_at_ms": es_ts + 151_000,
-                        "summary": "fast_4h BTCUSDT cvd=-420.00 BTC ret=-2.10%",
-                    }
-                ],
-                clock=lambda: es_ts + 155_000,
-            )
-            assert r_auth["status"] == "AI_REVOKE_AUTHORIZED"
+            exec_p2._trigger_m1(st, ep, es_ts + 150_000)
             exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=8, dt_ms=5_000)
             final_ep = st.get_episode(ep.episode_id)
             assert final_ep is not None
             assert final_ep.exit_latched is True
-            assert final_ep.exit_latch_reason == "AI_REVOKE"
+            assert final_ep.exit_latch_reason == "M1_MECHANICAL"
             assert "HOLD_REVIEW_LLM_UNAVAILABLE" not in final_ep.alerts
             assert final_ep.cashflow_settled is True
         finally:
@@ -621,23 +557,27 @@ def test_signal_producer_legacy_cooldown_parse_failed_recovery_and_hold_status_c
         ),
         encoding="utf-8",
     )
-    parsed_ep = hold_reviewer._episode_from_public_status(status_file, now_ms=now_ms + 1_000)
-    assert parsed_ep is not None
-    assert parsed_ep.entry_spot_usd == D("62000")
-    assert parsed_ep.m1_invalidation == "new_entry"
-    assert parsed_ep.m1_check_interval_ms == 300_000
-    assert parsed_ep.m1_entry_index_usd == D("61950")
-    assert parsed_ep.m1_last_checked_at_ms == now_ms + 60_000
-    rc = hold_reviewer.main(["--exec-status", str(status_file), "--dossier-root", str(dos_root), "--dry-run"])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out.strip())
-    assert out["status"] == "DRY_RUN" and out["episode_id"] == "ep_status_1"
+    parsed_doc = json.loads(status_file.read_text(encoding="utf-8"))["active_episode"]
+    assert parsed_doc["episode_id"] == "ep_status_1" and parsed_doc["m1_status"]["invalidation"] == "new_entry"
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
 
 
 def test_hold_reviewer_freshness_guard_and_deribit_fetch_failure_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Freshness gate rejects stale/missing public_status.json; Deribit market errors persist HOLD_REVIEW_FAILED."""
+    """V2.3.1: hold_reviewer is retired; status_stale_age_ms remains 45s and HOLD_INTERFACE POSTs are rejected."""
+    from tools import astra_exec_contracts_v1 as _contracts_mod
+    _ = (tmp_path, monkeypatch, capsys)
+    assert _contracts_mod.ExecConfig().status_stale_age_ms == 45_000
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
+    with pytest.raises(instruction.DeliveryError) as ei:
+        instruction.post_response(
+            {"verdict_interface": instruction.HOLD_INTERFACE, "endpoint": "http://127.0.0.1:9/v1"},
+            "k",
+            5,
+        )
+    assert ei.value.code == "HOLD_REVIEW_RETIRED"
+    return
     now_ms = int(time.time() * 1000)
     expiry_ms = now_ms + 8 * 3_600_000
     dos_root = tmp_path / "dos_stale"

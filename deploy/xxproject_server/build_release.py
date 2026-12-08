@@ -28,29 +28,19 @@ ENTRYPOINT_ROOTS = [
     "astra_map_data_server_v24",
     "astra_kpf_light_v1",
     "astra_research_archive_v1",
-    "astra_player_tracking_v13",
     "astra_player_dossier_v1",
     "astra_execution_coordinator_v1",
     "astra_deal_runner_v1",
-    "astra_hold_reviewer_v1",
     "astra_dossier_maintenance_v1",
     "materialize_signal_cards",
-    "signal_llm_review",
-    "signal_llm_review_entry",
-    "signal_review_v2_runtime",
     "xxproject_server_health_v1",
 ]
 
 EXTRA_TOOLS = [
     "astra_data_retention_v23.py",
-    "astra_data_server_v23.py",
-    "astra_decision_path_report.py",
     "astra_experience_cards_v1.json",
     "astra_inquiry_terms_v1.json",
-    "astra_joint_v11_model.py",
     "astra_player_rulebook.md",
-    "astra_wpem_reference_v1.py",
-    "astra_wpem_results_v1.py",
     "server_self_check_signal_stack.sh",
     "signal_llm_review_canary_release.sh",
 ]
@@ -65,11 +55,13 @@ V21_RETIRED_UNITS = (
     "astra-player-check.timer",
     "astra-player-check.service",
 )
+P5_RETIRED_UNITS = (
+    "astra-hold-reviewer.timer",
+    "astra-hold-reviewer.service",
+)
 V22_REQUIRED_UNITS = (
     "astra-deal-runner.timer",
     "astra-deal-runner.service",
-    "astra-hold-reviewer.timer",
-    "astra-hold-reviewer.service",
     "astra-dossier-maintenance.timer",
     "astra-dossier-maintenance.service",
 )
@@ -403,11 +395,6 @@ def _collect_entries(root: Path) -> tuple[dict[str, bytes], list[dict[str, str]]
             raise ValueError("V22_DEAL_RUNNER_UNIT_INVALID")
         if active_plan_basename not in deal_body:
             raise ValueError(f"SYSTEMD_PLAYER_PLAN_MISMATCH: astra-deal-runner.service missing {active_plan_basename}")
-        hold_body = content["deploy/xxproject_server/systemd_units_unified/astra-hold-reviewer.service"].decode(
-            "utf-8", errors="replace"
-        )
-        if "--exec-status /var/lib/xxproject/execution/public_status.json" not in hold_body:
-            raise ValueError("V22_HOLD_REVIEWER_UNIT_INVALID")
     else:
         for unit_rel in (
             "deploy/xxproject_server/systemd_units_unified/astra-player-prewarm.service",
@@ -486,6 +473,9 @@ def build_release(
         for unit in V21_RETIRED_UNITS:
             if f"deploy/xxproject_server/systemd_units_unified/{unit}" in content:
                 raise ValueError(f"RETIRED_V21_UNIT_PACKAGED_IN_V22: {unit}")
+        for unit in P5_RETIRED_UNITS:
+            if f"deploy/xxproject_server/systemd_units_unified/{unit}" in content:
+                raise ValueError(f"RETIRED_P5_UNIT_PACKAGED: {unit}")
     files_meta = {
         name: {"sha256": _sha256(raw), "bytes": len(raw)}
         for name, raw in sorted(content.items())

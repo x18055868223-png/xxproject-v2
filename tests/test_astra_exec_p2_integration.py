@@ -594,6 +594,16 @@ def _build_p5_dossier(
     return hand_dir
 
 
+def _trigger_m1(st: store.ExecutionStore, ep: contracts.EpisodeState | None, ts_ms: int) -> None:
+    """Record an in-process M1 mechanical trigger timestamp directly on an episode for exit tests."""
+    assert ep is not None
+    st.conn.execute(
+        "UPDATE episodes SET m1_triggered_at_ms = ? WHERE episode_id = ?",
+        (int(ts_ms), ep.episode_id),
+    )
+    st.conn.commit()
+
+
 def _write_p5_event(
     dossier_root: Path,
     *,
@@ -747,13 +757,17 @@ def test_e2e_2_full_entry_ai_revoke_rx_and_lx(tmp_path: Path):
     try:
         _build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 5_000)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
-        _write_p5_event(dos_root, position=st.get_latest_episode(), kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        ep_cur = st.get_latest_episode()
+        _write_p5_event(dos_root, position=ep_cur, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=2, dt_ms=100)
+        assert st.get_latest_episode().exit_latched is False  # AI_REVOKE retired in V2.3.1
+        _trigger_m1(st, ep_cur, venue.server_time_ms)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
 
         ep_done = st.get_latest_episode()
         assert ep_done is not None and ep_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_done.exit_latch_reason == "M1_MECHANICAL"
         assert not venue.get_positions()
         oracle = sim.IndependentSettlementOracle(initial_balance_btc=D("1.0"), trades=venue.export_raw_trades())
         assert D(venue.get_account_summary()["equity"]) == oracle.expected_cash_balance_btc
@@ -807,7 +821,7 @@ def test_e2e_4_mid_entry_ai_revoke_rx_before_lx(tmp_path: Path):
     try:
         _build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 5_000)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=2, dt_ms=20)
-        _write_p5_event(dos_root, position=st.get_latest_episode(), kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _trigger_m1(st, st.get_latest_episode(), venue.server_time_ms)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=8, dt_ms=100)
 
         ep = st.get_latest_episode()
@@ -1696,7 +1710,7 @@ def _run_sim_exec_scenario(
                 c.purpose == "TP" and c.filled_amount > ZERO and (c.updated_at_ms or 0) >= (ep.exit_started_at_ms or 0)
                 for c in cmds
             )
-            rx_ok = ep.matched_qty_btc > ZERO and ep.exit_latched and ep.exit_latch_reason == "AI_REVOKE" and (rx_filled or post_latch_tp)
+            rx_ok = ep.matched_qty_btc > ZERO and ep.exit_latched and ep.exit_latch_reason == "M1_MECHANICAL" and (rx_filled or post_latch_tp)
             extra_ok = True if scenario == "t2" else (observed_submit_unknown and len([c for c in cmds if c.purpose == "EP"]) == 1)
             ok = rx_ok and ep.terminal_outcome == "EARLY_FLAT_SETTLED" and extra_ok
             return (0 if ok else 2), {"status": "PASSED" if ok else "FAILED", "observed_submit_unknown": observed_submit_unknown, "ledger": ledger}
@@ -1775,7 +1789,7 @@ def test_release_build_deploy_health_and_testnet_t1_to_t5_harness(tmp_path: Path
         if not ep:
             return
         if ep.phase == contracts.LifecyclePhase.TP_MANAGED and step_idx == 3:
-            _write_p5_event(c_obj.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, position=ep, kind="AI_REVOKE", ts_ms=venue2.server_time_ms)  # type: ignore[arg-type]
+            _trigger_m1(c_obj.store, ep, venue2.server_time_ms)
         _refresh_books(venue2, ep.short_instrument, ep.long_instrument)
 
     rc2, res2 = _run_sim_exec_scenario(
@@ -2200,8 +2214,11 @@ def test_m1_real_wall_clock_subaccount_socket_startup_dcod_and_fast_poll(tmp_pat
         )
         unver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_shadow_action": "DISCRETIONARY_REVOKE_UNVERIFIED"})
         ver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_auth_scope": "POST_ES_POSITION", "revoke_exec_episode_id": "ep_x", "revoke_condition_sha256": "s2", "revoke_shadow_action": "REVOKE_DISCRETIONARY"})
+        cond_trig = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "condition_triggered": True, "condition_triggered_at_ms": t_base})
+        dummy_ep_m1 = contracts.EpisodeState(**{**dummy_ep.__dict__, "m1_triggered_at_ms": t_base})
         assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": unver_rev}, t_base) is False
-        assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": ver_rev}, t_base) is True
+        assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": ver_rev}, t_base) is False  # AI_REVOKE retired in V2.3.1
+        assert c_fp.has_fast_poll_trigger(dummy_ep_m1, {"h_act": cond_trig}, t_base) is True
     finally:
         st_fp.close()
 
@@ -2420,8 +2437,8 @@ def test_m4_simulated_t3_t4_single_both_itm_t5_and_negative_no_false_pass(tmp_pa
     def _hook5(_sc: str, c5: coord_mod.ExecutionCoordinator, step_idx: int) -> None:
         v5.advance_time(500)
         ep = c5.store.get_latest_episode()
-        if ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED and step_idx >= 3:
-            _write_p5_event(c5.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, position=ep, kind="AI_REVOKE", ts_ms=v5.server_time_ms)  # type: ignore[arg-type]
+        if ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED and step_idx >= 3 and ep.m1_triggered_at_ms is None:
+            _trigger_m1(c5.store, ep, v5.server_time_ms)
         _refresh_books(v5, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P")
 
     rc5, res5 = _run_sim_exec_scenario(
@@ -2791,7 +2808,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         assert st_a.get_active_episode() is None
 
         # Write valid AI_REVOKE on current hand + historical NOTE("unavailable") on expired dossier
-        _write_p5_event(dos_a, kind="AI_REVOKE", ts_ms=venue_a.server_time_ms + 100)
+        _write_p5_event(dos_a, kind="CONDITION_TRIGGERED", ts_ms=venue_a.server_time_ms + 100)
         _seed_historical_bad_dossier_and_note(dos_a)
 
         venue_a.advance_time(500)
@@ -2803,7 +2820,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         _drive(coord_a, venue_a, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=100)
         assert _all_episodes(st_a) == []
         assert not venue_a.get_positions()
-        assert coord_a._last_reject_reason == "P5_ALREADY_REVOKED"
+        assert coord_a._last_reject_reason == "P5_PRE_ENTRY_CONDITION_TRIGGERED"
     finally:
         st_a.close()
 
@@ -2817,7 +2834,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         ep_open = st_b.get_latest_episode()
         assert ep_open is not None and ep_open.phase == contracts.LifecyclePhase.TP_MANAGED
 
-        _write_p5_event(dos_b, position=ep_open, kind="AI_REVOKE", ts_ms=venue_b.server_time_ms)
+        _trigger_m1(st_b, ep_open, venue_b.server_time_ms)
         _seed_historical_bad_dossier_and_note(dos_b)
         same_ep_events = dos_b / "dossiers" / ep_open.dossier_id / "episodes" / ep_open.p5_episode_id / "events"
         (same_ep_events / "ev_000_note_unavail.json").write_text(
@@ -2831,7 +2848,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
 
         ep_settled = st_b.get_episode(ep_open.episode_id)
         assert ep_settled is not None and ep_settled.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_settled.exit_latched is True and ep_settled.exit_latch_reason == "AI_REVOKE"
+        assert ep_settled.exit_latched is True and ep_settled.exit_latch_reason == "M1_MECHANICAL"
         assert not venue_b.get_positions()
         oracle_b = sim.IndependentSettlementOracle(initial_balance_btc=D("1.0"), trades=venue_b.export_raw_trades())
         assert D(st_b.rebuild_episode_ledger(ep_open.episode_id)["accounting"]["episode_total_realized_pnl_btc"]) == oracle_b.expected_episode_realized_pnl_btc
@@ -2862,14 +2879,14 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         assert ep_c2 is not None and ep_c2.hand_id == "hand_corrupt_hold" and ep_c2.phase == contracts.LifecyclePhase.TP_MANAGED
 
         (hand_c2 / "decision.json").write_text("{corrupt_decision_during_hold", encoding="utf-8")
-        _write_p5_event(dos_c, ep_id="episode_corrupt_hold", position=ep_c2, kind="AI_REVOKE", ts_ms=venue_c.server_time_ms)
+        _trigger_m1(st_c, ep_c2, venue_c.server_time_ms)
         venue_c.set_book(
             "BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05"
         )
         _drive(coord_c, venue_c, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         ep_c2_done = st_c.get_episode(ep_c2.episode_id)
         assert ep_c2_done is not None and ep_c2_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_c2_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_c2_done.exit_latch_reason == "M1_MECHANICAL"
     finally:
         st_c.close()
 
@@ -2883,7 +2900,7 @@ def test_audit_2_slow_query_revoke_and_180s_decision_expiry_blocked_before_first
         try:
             _build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 10_000)
             if mode_label == "before_scan":
-                _write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms - 1_000)
+                _write_p5_event(dos_root, kind="CONDITION_TRIGGERED", ts_ms=venue.server_time_ms - 1_000)
             elif mode_label == "during_query":
                 orig_fetch = adp.fetch_facts
                 wrote = [False]
@@ -2893,7 +2910,7 @@ def test_audit_2_slow_query_revoke_and_180s_decision_expiry_blocked_before_first
                         wrote[0] = True
                         venue.advance_time(500)
                         _refresh_books(venue, short_i, long_i)
-                        _write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+                        _write_p5_event(dos_root, kind="CONDITION_TRIGGERED", ts_ms=venue.server_time_ms)
                     return orig_fetch(short_i, long_i, need_tx_logs=need_tx_logs)
 
                 adp.fetch_facts = _fetch_write_revoke  # type: ignore[method-assign]
@@ -2906,7 +2923,7 @@ def test_audit_2_slow_query_revoke_and_180s_decision_expiry_blocked_before_first
                     orig_patch(ep_id_arg, patch_arg, now_ms=now_ms)
                     if not hooked_sb[0]:
                         hooked_sb[0] = True
-                        _write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+                        _write_p5_event(dos_root, kind="CONDITION_TRIGGERED", ts_ms=venue.server_time_ms)
 
                 st.apply_episode_patch = _patch_then_revoke  # type: ignore[method-assign]
 
@@ -2916,11 +2933,11 @@ def test_audit_2_slow_query_revoke_and_180s_decision_expiry_blocked_before_first
             assert not venue.get_positions()
             if mode_label in {"before_scan", "during_query"}:
                 assert _all_episodes(st) == []
-                assert coord._last_reject_reason == "P5_ALREADY_REVOKED"
+                assert coord._last_reject_reason == "P5_PRE_ENTRY_CONDITION_TRIGGERED"
             else:
                 ep_sb = st.get_latest_episode()
                 assert ep_sb is not None and st.get_commands(ep_sb.episode_id) == []
-                assert not ep_sb.exit_latched and ep_sb.entry_halt_reason == "P5_PRE_ES_REVOKE_HALT"
+                assert not ep_sb.exit_latched and ep_sb.entry_halt_reason == "P5_CONDITION_TRIGGERED"
                 assert ep_sb.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
         finally:
             st.close()
@@ -3020,7 +3037,7 @@ def test_ep_partial_or_full_fill_revoke_before_es_converges_without_duplicate_ep
         def _sub_ep_then_revoke(**kw: Any) -> contracts.ExchangeOrder:
             vo = orig_sub_a(**kw)
             if ":EP:" in str(kw.get("label") or ""):
-                _write_p5_event(dos_a, kind="AI_REVOKE", ts_ms=venue_a.server_time_ms)
+                _trigger_m1(st_a, st_a.get_latest_episode(), venue_a.server_time_ms)
             return vo
 
         adp_a.submit_order = _sub_ep_then_revoke  # type: ignore[method-assign]
@@ -3029,8 +3046,8 @@ def test_ep_partial_or_full_fill_revoke_before_es_converges_without_duplicate_ep
         ep_a = st_a.get_latest_episode()
         assert ep_a is not None and ep_a.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
         assert ep_a.terminal_outcome == "EARLY_FLAT_SETTLED"
-        assert not ep_a.exit_latched and ep_a.entry_halt_reason == "P5_PRE_ES_REVOKE_HALT"
-        assert ep_a.entry_closure_reason == "LONG_ONLY_ABORT:P5_PRE_ES_REVOKE_HALT"
+        assert not ep_a.exit_latched and ep_a.entry_halt_reason == "M1_MECHANICAL"
+        assert ep_a.entry_closure_reason == "LONG_ONLY_ABORT:M1_MECHANICAL"
         cmds_a = st_a.get_commands(ep_a.episode_id)
         assert [c.purpose for c in cmds_a] == ["EP", "LX"]
         assert not venue_a.get_positions()
@@ -3054,7 +3071,7 @@ def test_ep_partial_or_full_fill_revoke_before_es_converges_without_duplicate_ep
             if ":EP:" in str(kw.get("label") or ""):
                 venue_b.inject_partial_fill_cap("BTC-25NOV26-60000-P", None)
                 venue_b.set_book("BTC-25NOV26-60000-P", bid="0.0001", bid_size="5.0", ask="0.0003", ask_size="5.0", mark_price="0.0002")
-                _write_p5_event(dos_b, kind="AI_REVOKE", ts_ms=venue_b.server_time_ms)
+                _trigger_m1(st_b, st_b.get_latest_episode(), venue_b.server_time_ms)
             return vo
 
         adp_b.submit_order = _sub_part_ep_then_revoke_dust  # type: ignore[method-assign]
@@ -3091,7 +3108,7 @@ def test_ep_partial_or_full_fill_revoke_before_es_converges_without_duplicate_ep
         assert ep_c is not None
         assert [c.status for c in st_c.get_commands(ep_c.episode_id)] == [contracts.CommandStatus.SUBMIT_UNKNOWN]
 
-        _write_p5_event(dos_c, kind="AI_REVOKE", ts_ms=venue_c.server_time_ms + 50)
+        _trigger_m1(st_c, ep_c, venue_c.server_time_ms + 50)
         venue_c.advance_time(100)
         _drive(coord_c, venue_c, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=100)
         ep_c_done = st_c.get_episode(ep_c.episode_id)
@@ -3161,14 +3178,14 @@ def test_events_utf8_truncation_and_eacces_permission_error_fail_closed_without_
 
         ev_dir_u = dos_u / "dossiers" / ep_u.dossier_id / "episodes" / ep_u.p5_episode_id / "events"
         (ev_dir_u / "ev_001_bad_utf8.json").write_bytes(b'{"kind":"NOTE","msg":"\xe4\xb8')
-        _write_p5_event(dos_u, position=ep_u, kind="AI_REVOKE", ts_ms=venue_u.server_time_ms)
+        _trigger_m1(st_u, ep_u, venue_u.server_time_ms)
         venue_u.set_book(
             "BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05"
         )
         _drive(coord_u, venue_u, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         ep_u_done = st_u.get_episode(ep_u.episode_id)
         assert ep_u_done is not None and ep_u_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_u_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_u_done.exit_latch_reason == "M1_MECHANICAL"
         assert "P5_FACTS_UNREADABLE" in ep_u_done.alerts
     finally:
         st_u.close()
@@ -3318,14 +3335,15 @@ def test_real_p5_latest_dossier_contract_case_file_l1_and_ai_hold_unknown_recove
         assert ep_exec is not None and ep_exec.phase == contracts.LifecyclePhase.TP_MANAGED
         assert ep_exec.c_decision_ref_btc == p5c.c_decision_ref_btc
 
-        # HOLD_REVIEW_FAILED sets hold_review_llm_unavailable=True; subsequent AI_HOLD_UNKNOWN clears it!
+        # V2.3.1: Retired HOLD_REVIEW_FAILED stays passive metadata (hold_review_llm_unavailable always False)
         fail_ts = venue.server_time_ms + 1_000
         (ep_dir / "events" / f"ev_{fail_ts}_fail.json").write_text(
             json.dumps({"kind": "HOLD_REVIEW_FAILED", "recorded_at_ms": fail_ts, "observed_at_ms": fail_ts, "decided_at_ms": None, "body": {"reason": "http_502"}}),
             encoding="utf-8",
         )
         p5_fail = coord_mod.read_hand_p5_state(coord.dossier_root, dossier_id=dos_id, hand_id=hand_id, p5_episode_id=p5_ep_id)
-        assert p5_fail is not None and p5_fail.hold_review_llm_unavailable is True
+        assert p5_fail is not None and p5_fail.hold_review_llm_unavailable is False
+        assert p5_fail.last_p5_review_kind == "HOLD_REVIEW_FAILED"
 
         unk_ts = fail_ts + 2_000
         (ep_dir / "events" / f"ev_{unk_ts}_hold_unk.json").write_text(
@@ -3335,13 +3353,13 @@ def test_real_p5_latest_dossier_contract_case_file_l1_and_ai_hold_unknown_recove
         p5_unk = coord_mod.read_hand_p5_state(coord.dossier_root, dossier_id=dos_id, hand_id=hand_id, p5_episode_id=p5_ep_id)
         assert p5_unk is not None and p5_unk.hold_review_llm_unavailable is False
 
-        # Verified AI_REVOKE unwinds cleanly to CASHFLOW_SETTLED
+        # M1_MECHANICAL unwinds cleanly to CASHFLOW_SETTLED (AI_REVOKE retired)
         venue.advance_time(5_000)
-        _write_p5_event(coord.dossier_root, dossier_id=dos_id, ep_id=p5_ep_id, position=ep_exec, kind="AI_REVOKE", ts_ms=venue.server_time_ms)  # type: ignore[arg-type]
+        _trigger_m1(st, ep_exec, venue.server_time_ms)
         _drive(coord, venue, short_inst, long_inst, n=6, dt_ms=500)
         ep_final = st.get_episode(ep_exec.episode_id)
         assert ep_final is not None and ep_final.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_final.exit_latch_reason == "AI_REVOKE"
+        assert ep_final.exit_latch_reason == "M1_MECHANICAL"
     finally:
         st.close()
 
@@ -3972,13 +3990,8 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         assert [c.purpose for c in cmds_entry] == ["EP", "ES", "TP"]
         assert cmds_entry[0].filled_amount == D("0.1") and cmds_entry[1].filled_amount == D("0.1")
 
-        # Trigger AI_REVOKE -> cancels TP -> buys back ES -> sells LX -> positions flat & settled
-        _write_p5_event(
-            dos_ok,
-            position=ep_ok, kind="AI_REVOKE",
-            dossier_id="Deribit_BTC_20261129T080000Z",
-            ts_ms=max(v_ok.server_time_ms, ep_ok.created_at_ms, int(time.time() * 1000)),
-        )
+        # Trigger M1_MECHANICAL -> cancels TP -> buys back ES -> sells LX -> positions flat & settled
+        _trigger_m1(st_ok, ep_ok, max(v_ok.server_time_ms, ep_ok.created_at_ms, int(time.time() * 1000)))
         for _ in range(5):
             v_ok.set_server_time(int(time.time() * 1000))
             ws_ok["refresh_books"]()
@@ -4080,12 +4093,7 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         ep_ex = st_ex.get_latest_episode()
         assert ep_ex is not None and ep_ex.phase == contracts.LifecyclePhase.TP_MANAGED
         ws_ex["avail_override"] = D("0.0010")
-        _write_p5_event(
-            dos_ex,
-            position=ep_ex, kind="AI_REVOKE",
-            dossier_id="Deribit_BTC_20261129T080000Z",
-            ts_ms=max(v_ex.server_time_ms, ep_ex.created_at_ms, int(time.time() * 1000)),
-        )
+        _trigger_m1(st_ex, ep_ex, max(v_ex.server_time_ms, ep_ex.created_at_ms, int(time.time() * 1000)))
         for _ in range(5):
             v_ex.set_server_time(int(time.time() * 1000))
             ws_ex["refresh_books"]()
@@ -4190,8 +4198,8 @@ def test_live_cutover_dedup_shadow_fence_and_persistent_auth(tmp_path: Path, mon
         ep1 = st.get_latest_episode()
         assert ep1 is not None and ep1.decision_id and ep1.decision_sha256
 
-        # Settle via AI_REVOKE
-        _write_p5_event(dos_root, ep_id="ep_dup_1", position=ep1, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        # Settle via M1_MECHANICAL (AI_REVOKE retired in V2.3.1)
+        _trigger_m1(st, ep1, venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         assert st.get_episode(ep1.episode_id).cashflow_settled is True  # type: ignore[union-attr]
@@ -4359,7 +4367,7 @@ def test_contract_b_status_slot_occupancy_and_settled_ledger_generation(tmp_path
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
         ep2 = st.get_active_episode()
         assert ep2 is not None and ep2.hand_id == "hand_cb_2"
-        _write_p5_event(dos_root, ep_id="ep_cb_2", position=ep2, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _trigger_m1(st, ep2, venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         assert st.get_episode(ep2.episode_id).cashflow_settled is True  # type: ignore[union-attr]
@@ -4378,7 +4386,7 @@ def test_contract_b_status_slot_occupancy_and_settled_ledger_generation(tmp_path
         assert final_st["slot_occupancy"]["occupied"] is False
         reasons = {h["hand_id"]: h["actual_exit_reason"] for h in final_st["history_episodes"]}
         assert reasons["hand_cb_1"] == "TP_FILLED_EARLY_EXIT"
-        assert reasons["hand_cb_2"] == "AI_REVOKE_EXIT"
+        assert reasons["hand_cb_2"] == "M1_MECHANICAL_EXIT"
         assert reasons["hand_cb_3"] == "NATURAL_EXPIRY_SETTLED"
         for h in final_st["history_episodes"]:
             assert {"episode_id", "hand_id", "p5_episode_id", "mode", "env", "ep_filled_btc", "es_filled_btc", "has_real_fill", "realized_closed_pnl_btc", "settlement_pnl_btc", "cashflow_btc", "trades_missing_tx_log_count", "entry_spot_usd"} <= set(h)

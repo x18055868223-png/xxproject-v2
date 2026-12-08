@@ -170,33 +170,33 @@ def test_b2_reconcile_order_removed_while_preserving_negative_proofs_and_immutab
 def test_b3_in_process_parse_dedup_preserves_http_boundary_and_tamper_checks(tmp_path: Path):
     dossier = pt13.dossier
     tracking = pt13.tracking
-    orig_parse = dossier.parse
+    orig_verify = tracking._selected_bundle
     counts = {"in_process": 0, "workbench_http": 0}
 
-    def counted_parse(*args, **kwargs):
+    def counted_verify(*args, **kwargs):
         stack = inspect.stack()
         if any("astra_workbench_v20" in frame.filename for frame in stack):
             counts["workbench_http"] += 1
         else:
             counts["in_process"] += 1
-        return orig_parse(*args, **kwargs)
+        return orig_verify(*args, **kwargs)
 
     try:
-        # 1. Clean 1st-attempt lock: 1 in-process parse, 2 HTTP boundary parses (refresh_quote + lock)
+        # 1. Clean 1st-attempt lock: 1 in-process seal check, 2 HTTP boundary checks (refresh_quote + lock)
         wb1, d1, hand1, _now1, _ = pt13.sample(tmp_path / "ok", "Accept / Call")
-        dossier.parse = counted_parse  # type: ignore[assignment]
+        tracking._selected_bundle = counted_verify  # type: ignore[assignment]
         with pt13.serving(wb1) as base1:
             res1 = tracking._link_with_fresh_quote(d1, hand1, pt13.post(base1, wb1), pt13.RULE)
         assert res1["state"] == "SHADOW_LOCK_CREATED"
         assert counts["in_process"] == 1
         assert counts["workbench_http"] == 2
-        dossier.parse = orig_parse
+        tracking._selected_bundle = orig_verify
 
-        # 2. Retry path: still 1 in-process parse across retry loop
+        # 2. Retry path: still 1 in-process seal check across retry loop
         wb2, d2, hand2, _now2, _ = pt13.sample(tmp_path / "retry", "Accept / Call")
         counts["in_process"] = 0
         counts["workbench_http"] = 0
-        dossier.parse = counted_parse  # type: ignore[assignment]
+        tracking._selected_bundle = counted_verify  # type: ignore[assignment]
         with pt13.serving(wb2) as base2:
             real_svc = pt13.post(base2, wb2)
             attempts = [0]
@@ -212,7 +212,7 @@ def test_b3_in_process_parse_dedup_preserves_http_boundary_and_tamper_checks(tmp
         assert res2["state"] == "SHADOW_LOCK_CREATED"
         assert counts["in_process"] == 1
         assert counts["workbench_http"] == 3
-        dossier.parse = orig_parse
+        tracking._selected_bundle = orig_verify
 
         # 3. Security invariant: tampered request.json origin still raises Blocked even when _proof is passed
         wb3, d3, hand3, _now3, _ = pt13.sample(tmp_path / "tamper", "Accept / Call")
@@ -226,4 +226,4 @@ def test_b3_in_process_parse_dedup_preserves_http_boundary_and_tamper_checks(tmp
             with pytest.raises(tracking.Blocked, match="lock_request_identity_mismatch"):
                 tracking.request_proof(hand3, _proof=copy.deepcopy(proof))
     finally:
-        dossier.parse = orig_parse
+        tracking._selected_bundle = orig_verify

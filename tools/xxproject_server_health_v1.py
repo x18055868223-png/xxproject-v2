@@ -473,7 +473,6 @@ MANAGED_DAEMON_SERVICES = (
 )
 CORE_TIMERS = (
     "astra-deal-runner.timer",
-    "astra-hold-reviewer.timer",
     "astra-dossier-maintenance.timer",
     "astra-player-settle.timer",
 )
@@ -502,13 +501,18 @@ OBSERVATION_CHECK_KEYS = frozenset({
 MANAGED_TIMERS = (
     "astra-research-archive.timer",
     "astra-deal-runner.timer",
-    "astra-hold-reviewer.timer",
     "astra-dossier-maintenance.timer",
     "astra-player-settle.timer",
     "astra-map-data.timer",
     "astra-kpf-light.timer",
     "astra-log-retention.timer",
     "signal-audit-materialize.timer",
+)
+P5_RETIRED_TIMERS = (
+    "astra-hold-reviewer.timer",
+)
+P5_RETIRED_SERVICES = (
+    "astra-hold-reviewer.service",
 )
 V22_ONLY_TIMERS = (
     "astra-deal-runner.timer",
@@ -557,11 +561,21 @@ def _check_systemd_units(
         expected_release is None
         or (expected_release / "tools" / "astra_deal_runner_v1.py").is_file()
     )
+    has_hold_reviewer = bool(
+        expected_release is not None
+        and (expected_release / "tools" / "astra_hold_reviewer_v1.py").is_file()
+    )
     unit_etc_dir = systemd_dir or Path("/etc/systemd/system")
-    expected_timers = MANAGED_TIMERS if is_v22 else V21_MANAGED_TIMERS
-    forbidden_timers = V21_RETIRED_TIMERS if is_v22 else V22_ONLY_TIMERS
-    expected_oneshots = tuple(t[:-len(".timer")] + ".service" for t in MANAGED_TIMERS) if is_v22 else ()
-    forbidden_services = V21_RETIRED_SERVICES if is_v22 else V22_ONLY_SERVICES
+    if is_v22:
+        expected_timers = (*MANAGED_TIMERS, *P5_RETIRED_TIMERS) if has_hold_reviewer else MANAGED_TIMERS
+        forbidden_timers = V21_RETIRED_TIMERS if has_hold_reviewer else (*V21_RETIRED_TIMERS, *P5_RETIRED_TIMERS)
+        expected_oneshots = tuple(t[:-len(".timer")] + ".service" for t in expected_timers)
+        forbidden_services = V21_RETIRED_SERVICES if has_hold_reviewer else (*V21_RETIRED_SERVICES, *P5_RETIRED_SERVICES)
+    else:
+        expected_timers = V21_MANAGED_TIMERS
+        forbidden_timers = V22_ONLY_TIMERS
+        expected_oneshots = ()
+        forbidden_services = V22_ONLY_SERVICES
     obs_units = set(OBSERVATION_DAEMON_SERVICES) | set(OBSERVATION_TIMERS) | {
         t[:-len(".timer")] + ".service" for t in OBSERVATION_TIMERS
     }
@@ -767,7 +781,6 @@ EXEC_CRITICAL_ALERTS = frozenset({
     "EXTERNAL_UNATTRIBUTED_POSITION",
     "UNEXPECTED_LONG_IN_SHORT_LEG",
     "UNEXPECTED_SHORT_IN_LONG_LEG",
-    "HOLD_REVIEW_LLM_UNAVAILABLE",
     "WRITES_DISABLED_OPEN_ORDERS_OR_RISK_MANUAL_TAKEOVER",
 })
 EXEC_CRITICAL_PREFIXES = (

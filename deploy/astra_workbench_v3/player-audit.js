@@ -1,4 +1,4 @@
-import { btc, h, isNum, numOrNull, usd } from "./format.js";
+import { btc, h, isNum, isV2PlanId, numOrNull, usd } from "./format.js";
 
 import { actualExitCn, admissionRejectReasonCn } from "./execution.js";
 import { LABELS, lockProgressText, stageText } from "./current-hand.js";
@@ -48,8 +48,8 @@ export function isV1Hand(card) {
   if (!card || typeof card !== "object") return false;
   if (card.era === "v1") return true;
   if (card.era === "v2") return false;
-  if (card.plan_id === "daily_r16@5") return false;
-  if (card.plan_id && card.plan_id !== "daily_r16@5") return true;
+  if (isV2PlanId(card.plan_id)) return false;
+  if (card.plan_id && !isV2PlanId(card.plan_id)) return true;
   const refTs = isNum(card.scheduled_at_ms) ? card.scheduled_at_ms : card.frozen_at_ms;
   return isNum(refTs) && refTs < V2_ERA_CUTOFF_MS;
 }

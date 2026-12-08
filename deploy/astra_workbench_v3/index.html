@@ -28,6 +28,7 @@ try { const t = localStorage.getItem("astra-theme"); if (t === "dark" || t === "
     <div class="state" id="budget" hidden><span>今日复核 —</span></div>
     <div class="state" id="refreshed"><span>—</span></div>
     <div class="strip-actions">
+      <button class="ghost" id="refresh-btn" type="button" title="重新读取工作台最新快照（只读重投影，不额外增加交易所请求）">↻ 刷新</button>
       <button class="ghost" id="theme-btn" type="button">深色</button>
       <button class="ghost" id="session-btn" type="button">登录</button>
     </div>

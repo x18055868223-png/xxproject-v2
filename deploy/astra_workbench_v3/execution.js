@@ -1,7 +1,7 @@
 // Live execution, read-only: what the AI player decided, what the executor is doing,
 // the real position it holds and how this hand ends. Facts come only from
 // GET /execution/live (or the local simulated fixture); this module has no write path.
-import { h, clear, isNum, dur, clock, ago } from "./format.js";
+import { h, clear, isNum, numOrNull, dur, clock, ago, usd, usdtSigned, signedBtcExact, btcExact } from "./format.js";
 
 /* ── vocabulary ─────────────────────────────────────────── */
 
@@ -159,8 +159,8 @@ const ALERTS = [
   [/^UNKNOWN_UNVERIFIABLE_PAST_HOT_CACHE:/, "bad", "未知订单超出缓存", "未知订单超过热缓存核验期，需人工核对并处理后才能恢复。"],
   [/^ORDER_RECONCILE_CONFLICT_/, "bad", "订单对账冲突", "交易所历史与本地成交数量不一致，对应锁定量冻结等待人工核对。"],
   [/^ORDER_TRADES_EXCEED_ORDER_FILLED:/, "bad", "成交汇总异常", "明细成交量超过订单成交量，新操作已保护性阻断。"],
-  [/^(HOLD_REVIEW_LLM_UNAVAILABLE|M1_TRIGGERED_LLM_UNAVAILABLE|HOLD_REVIEW_FAILED)/, "bad", "持仓复审不可用",
-    "AI 牌手暂时无法复核这一局，不会机械平仓；REVOKE 判断缺位期间需留意。"],
+  [/^(HOLD_REVIEW_LLM_UNAVAILABLE|M1_TRIGGERED_LLM_UNAVAILABLE|HOLD_REVIEW_FAILED)/, "bad", "持仓复审历史记录",
+    "历史 AI 持仓复核调用异常（现行制度已退役 AI 盘中复核，持仓由 M1 与 TP85 机械托管）。"],
   [/^M1_DATA_GAP_UNCHECKABLE/, "bad", "M1 保护指数缺口（无法核验）",
     "入场后分钟指数持续缺失或接口不可用，M1 机械保护暂无法确认是否触发；不视为正常未触发，止盈与既有退出不受阻断。"],
   [/^EXTERNAL_UNATTRIBUTED_POSITION/, "bad", "账户出现未归因仓位", "新开仓已阻断，需核对子账户。"],
@@ -169,7 +169,7 @@ const ALERTS = [
   [/^ENTRY_GATE_WAIT:/, "warn", "建仓门控等待", "资金或保证金检查暂未放行，等待条件满足后再建仓。"],
   [/^QUOTE_UNAVAILABLE_AT_REVOKE/, "warn", "退出时缺有效报价", "短腿卖价或标记价不可用，执行器逐秒重读后再买回。"],
   [/^(MARK_MISSING_AT_REVOKE|ASK_MISSING_AT_REVOKE)/, "warn", "退出时报价不全", "已按交易所价格带或标记价护栏买回短腿。"],
-  [/^(TP_UNATTAINABLE|TP_UNATTAINABLE_ALERT)/, "warn", "未挂止盈单", "匹配净信用过低，最小合法价位也无盈利空间；仓位仍由 REVOKE 与到期覆盖。"],
+  [/^(TP_UNATTAINABLE|TP_UNATTAINABLE_ALERT)/, "warn", "未挂止盈单", "匹配净信用过低，最小合法价位也无盈利空间；仓位仍由 M1 机械止损与到期交割覆盖。"],
   [/^CANCEL_SLOW_ALERT/, "warn", "撤单确认偏慢", "撤单超过 8 秒未确认，继续核验交易所订单终态。"],
   [/^STAGE2_DELIVERY_FUTURE_PENDING/, "warn", "交割过渡期货未结", "实值期权已转为同到期期货，等待交割现金流。"],
   [/^EXIT_PRICE_BELOW_EXCHANGE_MIN_BAND/, "warn", "退出限价低于价格带", "短腿买回价格低于交易所下限，等待盘口恢复后重试。"],
@@ -353,6 +353,11 @@ function tpLine(tp) {
   const px = isDec(tp?.active_limit_price_btc) ? `买回限价 ${fmtDec(tp.active_limit_price_btc)}` : null;
   const rem = isDec(tp?.active_remaining_btc) ? `剩余 ${fmtDec(tp.active_remaining_btc, "BTC")}` : null;
   const cap = decNum(tp?.target_capture_ratio ?? tp?.capture_ratio);
+  if (ordSt === "FILLED") {
+    const spent = isDec(tp?.spent_btc) ? `平仓支出 ${fmtDec(tp.spent_btc, "BTC")}` : null;
+    const capTxt = isNum(cap) ? `捕获 ${Math.round(cap * 100)}%` : null;
+    return { text: ["止盈单已成交（空头义务已解除）", spent, capTxt].filter(Boolean).join(" · "), tone: "ok" };
+  }
   if (ordSt && UNKNOWN_CMD.has(ordSt)) return { text: "止盈单结果未知，核验中", tone: "bad" };
   if (st === "TP_ACTIVE" || st === "TP_CLAMPED_TO_MIN_TICK") {
     if (ordSt && ordSt !== "OPEN") return { text: "止盈单未在挂（等待重挂或核验）", tone: "warn" };
@@ -472,10 +477,21 @@ export function execModel(status, { fixture = false, nowMs = Date.now(), fetched
     banners.push({ tone: "bad", title: `${unknown.length} 笔订单结果未知`,
       text: "交易所回执不明，按完整证据核验前对应数量保持锁定，不新增风险、不重复下单；退出与止盈的既有保护照常。" });
   }
+  const shortCleared = Boolean(ep?.short_liability_cleared || ep?.cashflow_settled);
+  const holdRetired = status?.ai_hold_review_retired === true;
+  const historicalAlerts = [];
   const activeAlerts = (Array.isArray(ep?.alerts) ? ep.alerts : []).filter((a) => {
     const code = String(a || "");
     if (takeover && /^WRITES_DISABLED/.test(code)) return false;
     if (ep?.revoke?.cash_wall_10009 === false && /^RX_MARGIN_OR_CASH_EXHAUSTED/.test(code)) return false;
+    if (shortCleared && /^M1_DATA_GAP_UNCHECKABLE/.test(code)) {
+      historicalAlerts.push({ code, label: "历史 M1 指数缺口（空头已清零，非当前金融风险）" });
+      return false;
+    }
+    if ((holdRetired || shortCleared) && /^(HOLD_REVIEW_LLM_UNAVAILABLE|HOLD_REVIEW_EVIDENCE_UNAVAILABLE|HOLD_REVIEW_FAILED)/.test(code)) {
+      historicalAlerts.push({ code, label: "历史 AI 复核告警（AI 盘中复核已退役）" });
+      return false;
+    }
     return true;
   });
   banners.push(...alertLines(activeAlerts));
@@ -511,7 +527,9 @@ export function execModel(status, { fixture = false, nowMs = Date.now(), fetched
     mode, modeInfo, fixture, fresh, armed: armedOf(status || {}), shadowMode, writesOff, takeover, slotOccupied, lockedUnfilled,
     level, stripText: `${fixture ? "模拟" : "执行"} · ${stripCore}`,
     stripTitle: `${modeInfo.text} · ${fresh.text}`,
-    banners, stage, ep, cmds, unknown, openRisk, refNow,
+    banners, historicalAlerts, stage, ep, cmds, unknown, openRisk, refNow,
+    usdtConversion: status?.usdt_conversion || null,
+    aiHoldReviewRetired: holdRetired,
     action: ep ? actionOf(ep, stage, cmds) : null,
     track: ep ? trackOf(ep, stage) : null,
     account: acct ? {
@@ -694,17 +712,17 @@ function renderEpisode(m) {
       isNum(ep.expiry_ms) ? `到期 ${clock(ep.expiry_ms)}` : null, left].filter(Boolean).join(" · ") }),
     href ? h("a", { class: "exec-link", href, text: "查看卷宗" }) : null);
 
-  // AI player: the hand exists only because of a valid Accept; REVOKE is the one AI signal that ends it early.
+  // AI player: initial underwriting verdict only (V2.3.1 retired active intraday AI hold review).
   const dec = ep.decision || {};
   const decAt = dec.decided_at_ms ?? (isNum(ep.decided_at_ms) && ep.decided_at_ms > 0 ? ep.decided_at_ms : null);
   const rev = ep.latest_review || null;
-  const aiMain = [h("span", { class: "drow-v", text: "Accept" }),
+  const aiMain = [h("span", { class: "drow-v", text: "Accept（初始承保）" }),
     isNum(decAt) ? h("span", { class: "muted small num", text: clock(decAt) }) : null];
   if (ep.exit_latched && ep.exit_latch_reason === "AI_REVOKE") {
-    aiMain.push(h("span", { class: "drow-v bad-text", text: "→ REVOKE" }),
+    aiMain.push(h("span", { class: "drow-v bad-text", text: "→ 历史 REVOKE" }),
       isNum(ep.exit_started_at_ms) ? h("span", { class: "muted small num", text: clock(ep.exit_started_at_ms) }) : null);
   } else if (rev?.action) {
-    aiMain.push(h("span", { class: "chip", text: `最近复核 ${rev.action}` }),
+    aiMain.push(h("span", { class: "chip", text: `历史复核 ${rev.action}（只读）` }),
       isNum(rev.at_ms) ? h("span", { class: "muted small num", text: ago(rev.at_ms, m.refNow) }) : null);
   }
   const revokeDiffExit = ep.cashflow_settled === true && ep.exit_latched && ep.exit_latch_reason === "AI_REVOKE"
@@ -712,25 +730,76 @@ function renderEpisode(m) {
   const aiSub = revokeDiffExit
     ? `实盘实际结束方式：${actualExitCn(ep.actual_exit_reason, ep.actual_exit_reason)}（REVOKE 未买回短腿）`
     : ep.exit_latched && ep.exit_latch_reason && ep.exit_latch_reason !== "AI_REVOKE"
-      ? `退出原因：${EXIT_CN[ep.exit_latch_reason] || "其他"}（非 AI 信号）`
-      : ep.entry_halted && /CONDITION|INVALIDATED/.test(String(ep.entry_halt_reason || ""))
-        ? "条件触发：只停止新增，已成仓位继续托管，等待 AI 正式复审" : null;
+      ? `退出原因：${EXIT_CN[ep.exit_latch_reason] || "其他"}（机械规则）`
+      : "建仓后不再调用 LLM 复核；止损由 M1 机械接管，止盈由 TP85 托管";
 
-  // Real position from venue facts.
+  // Real position & USDT primary cumulative PnL from authoritative BTC ledger.
   const shortQ = decNum(ep.short_pos_btc), protQ = decNum(ep.prot_pos_btc);
   const covered = isNum(shortQ) && isNum(protQ) ? protQ >= Math.abs(shortQ) : null;
   const posMain = [
-    h("span", { class: "drow-v num", text: `短腿 ${fmtDec(ep.short_pos_btc)}` }),
-    h("span", { class: "drow-v num", text: `保护腿 ${fmtDec(ep.prot_pos_btc)}` }),
+    h("span", { class: "drow-v num", text: `短腿 ${fmtDec(ep.short_pos_btc)} BTC` }),
+    h("span", { class: "drow-v num", text: `保护腿 ${fmtDec(ep.prot_pos_btc)} BTC` }),
     covered === false ? h("span", { class: "chip bad", text: "保护不足" })
+      : ep.short_liability_cleared ? h("span", { class: "chip ok", text: "空头义务已解除" })
       : covered === true && nonZero(ep.short_pos_btc) ? h("span", { class: "chip ok", text: "保护覆盖" }) : null,
     m.stage.stage2 ? h("span", { class: "chip warn", text: "交割期货未结" }) : null,
   ];
   const matchedPos = nonZero(entry.matched_qty_btc);
-  const val = acct.valuation || {};
+  const val = acct.valuation || ep.ledger?.valuation || {};
+  const conv = m.usdtConversion || {};
+  const convRate = numOrNull(conv.rate) ?? numOrNull(val.spot_usd) ?? numOrNull(ep.entry_spot_usd);
+  const convLabel = conv.rate_label || (convRate ? "Deribit BTC/USD 指数（≈USDT）" : "换算价缺失");
+  const convAsof = conv.rate_asof_ms ?? val.valuation_asof_ms ?? ep.updated_at_ms;
+  const rClosed = numOrNull(acct.realized_closed_pnl_btc);
+  const rTotal = numOrNull(acct.episode_total_realized_pnl_btc);
   const uMark = acct.unrealized_mark_pnl_btc;
   const uExec = acct.unrealized_executable_pnl_btc;
+  const uMarkNum = numOrNull(uMark);
+  const uExecNum = numOrNull(uExec);
+  const tMarkNum = numOrNull(acct.total_mtm_mark_pnl_btc) ?? (rClosed !== null && uMarkNum !== null ? rClosed + uMarkNum : null);
+  const tExecNum = numOrNull(acct.total_mtm_executable_pnl_btc) ?? (rClosed !== null && uExecNum !== null ? rClosed + uExecNum : null);
+  const hasRealizedClosed = rClosed !== null && Math.abs(rClosed) > 1e-12;
+  const longBidEmpty = val.long_bid_empty === true || (isNum(protQ) && protQ > 0 && val.long_bid_btc == null && val.long_mark_btc != null);
   const valAsof = isNum(val.valuation_asof_ms) ? `，截至 ${clock(val.valuation_asof_ms)}` : "";
+  const fmtPair = (b) => {
+    const n = numOrNull(b);
+    if (n === null) return "—";
+    return convRate && convRate > 0 ? `${usdtSigned(n * convRate)} (${signedBtcExact(n)})` : signedBtcExact(n);
+  };
+
+  let pnlHero = null;
+  if (m.stage.key === "settled" && rTotal !== null) {
+    pnlHero = h("div", { class: `pnl-hero-box ${rTotal > 0 ? "ok" : rTotal < 0 ? "bad" : ""}` },
+      h("div", { class: "pnl-hero-line" },
+        h("span", { class: "muted small", text: "本局最终已实现净盈亏" }),
+        h("span", { class: "pnl-usdt-main", text: convRate ? usdtSigned(rTotal * convRate) : signedBtcExact(rTotal) }),
+        h("span", { class: "pnl-btc-orig", text: signedBtcExact(rTotal) })),
+      convRate ? h("div", { class: "pnl-rate-note", text: `折算率 ${usd(convRate, 2)} · ${convLabel}${isNum(convAsof) ? ` · 时点 ${clock(convAsof)}` : ""} · 底层 BTC 权威账本不变` }) : null);
+  } else if (m.stage.key !== "settled" && val.stale !== true && (tMarkNum !== null || uMarkNum !== null || hasRealizedClosed)) {
+    const headlineBtc = hasRealizedClosed ? (tMarkNum ?? rClosed) : (uMarkNum ?? uExecNum);
+    const headlineTag = hasRealizedClosed ? "本局累计盈亏（已实现 + 残余标记）" : "本局净未实现盈亏（标记价）";
+    const cells = [
+      hasRealizedClosed ? h("div", { class: "pnl-cell" }, h("label", { text: "已实现净盈亏（已扣费用）" }), h("strong", { text: fmtPair(rClosed) })) : null,
+      uMarkNum !== null ? h("div", { class: "pnl-cell" }, h("label", { text: hasRealizedClosed ? "残余保护腿未实现（标记）" : "未实现（标记价）" }), h("strong", { text: fmtPair(uMarkNum) })) : null,
+      (hasRealizedClosed ? tExecNum : uExecNum) !== null
+        ? h("div", { class: "pnl-cell" },
+            h("label", { text: hasRealizedClosed ? "可执行经济结果（下限）" : "可执行盘口（含预估费）" }),
+            h("strong", { text: fmtPair(hasRealizedClosed ? tExecNum : uExecNum) }),
+            longBidEmpty ? h("span", { class: "muted small", text: "保护腿无买盘（long_bid=null，非真实零价值）" }) : null)
+        : null,
+      isDec(acct.actual_fees_btc) ? h("div", { class: "pnl-cell" }, h("label", { text: "累计实付手续费（已内扣）" }), h("strong", { text: convRate ? `${usd(Math.abs(Number(acct.actual_fees_btc)) * convRate, 2)} USDT (${btcExact(acct.actual_fees_btc)})` : btcExact(acct.actual_fees_btc) })) : null,
+    ].filter(Boolean);
+    pnlHero = h("div", { class: `pnl-hero-box ${headlineBtc > 0 ? "ok" : headlineBtc < 0 ? "bad" : ""}` },
+      h("div", { class: "pnl-hero-line" },
+        h("span", { class: "muted small", text: headlineTag }),
+        h("span", { class: "pnl-usdt-main", text: convRate ? usdtSigned(headlineBtc * convRate) : signedBtcExact(headlineBtc) }),
+        h("span", { class: "pnl-btc-orig", text: signedBtcExact(headlineBtc) })),
+      cells.length ? h("div", { class: "pnl-grid" }, ...cells) : null,
+      h("div", { class: "pnl-rate-note", text: convRate
+        ? `折算率 ${usd(convRate, 2)} · ${convLabel}${isNum(convAsof) ? ` · 时点 ${clock(convAsof)}` : ""} · 底层 BTC 账本不重复计入净信用与手续费`
+        : "USDT 换算率缺失，仅显示底层 BTC 权威数值" }));
+  }
+
   let unrealizedLine = null;
   if (m.stage.key !== "settled") {
     if (val.stale === true) {
@@ -738,7 +807,10 @@ function renderEpisode(m) {
     } else if (String(val.preferred_basis || "").toUpperCase().startsWith("EXECUTABLE") && isDec(uExec)) {
       unrealizedLine = `净未实现 ${signed(uExec)}（可执行盘口${valAsof}）`;
     } else if (isDec(uMark)) {
-      unrealizedLine = `净未实现 ${signed(uMark)}（标记价${valAsof}）` + (isDec(uExec) ? ` · 可执行盘口 ${signed(uExec)}` : "");
+      const execHint = isDec(uExec)
+        ? (longBidEmpty ? ` · 可执行盘口 ${signed(uExec)}（无买盘报价≠零价值）` : ` · 可执行盘口 ${signed(uExec)}`)
+        : "";
+      unrealizedLine = `净未实现 ${signed(uMark)}（标记价${valAsof}）${execHint}`;
     } else if (isDec(uExec)) {
       unrealizedLine = `净未实现 ${signed(uExec)}（可执行盘口${valAsof}）`;
     } else if (matchedPos || nonZero(entry.ep_filled_btc)) {
@@ -746,29 +818,72 @@ function renderEpisode(m) {
       unrealizedLine = `估值缺失${miss}`;
     }
   }
+  const trades = Array.isArray(ep.ledger?.trades) ? ep.ledger.trades : [];
+  const fillBits = [];
+  for (const p of ["EP", "ES", "TP", "RX", "LX"]) {
+    const trs = trades.filter((t) => String(t?.purpose || "").toUpperCase() === p);
+    if (!trs.length) continue;
+    const totQ = trs.reduce((a, t) => a + (numOrNull(t.amount ?? t.qty_btc) || 0), 0);
+    const avgP = totQ > 0 ? trs.reduce((a, t) => a + (numOrNull(t.amount ?? t.qty_btc) || 0) * (numOrNull(t.price ?? t.price_btc) || 0), 0) / totQ : null;
+    if (avgP !== null) fillBits.push(`${p} @ ${btcExact(avgP)}`);
+  }
+  const residualQuoteTxt = isNum(protQ) && protQ > 0 && (val.long_mark_btc != null || val.long_ask_btc != null)
+    ? `保护腿盘口 标记 ${btcExact(val.long_mark_btc)} / 买一 ${longBidEmpty ? "无买盘" : btcExact(val.long_bid_btc)} / 卖一 ${btcExact(val.long_ask_btc)}`
+    : null;
   const posSub = [
     matchedPos && isDec(entry.matched_net_credit_btc) ? `配对净信用 ${fmtDec(entry.matched_net_credit_btc, "BTC")}` : null,
+    fillBits.length ? `实盘成交 ${fillBits.join(" · ")}` : null,
+    residualQuoteTxt,
     unrealizedLine,
   ].filter(Boolean).join(" · ") || null;
+
+  // M1 actual 5m grid check statistics (separate from poll attempts & historical anomalies).
+  const m1 = ep.m1_status && typeof ep.m1_status === "object" ? ep.m1_status : null;
+  let m1Row = null;
+  if (m1) {
+    const gs = m1.grid_stats && typeof m1.grid_stats === "object" ? m1.grid_stats : null;
+    const unck = m1.uncheckable && typeof m1.uncheckable === "object" ? m1.uncheckable : null;
+    const dueArrLen = Array.isArray(unck?.due_checkpoints) ? unck.due_checkpoints.length : 0;
+    const isCleared = Boolean(ep.short_liability_cleared || ep.cashflow_settled);
+    const m1Health = isCleared ? "INACTIVE" : String(m1.health || "OK").toUpperCase();
+    const m1Chip = m1Health === "TRIGGERED" ? h("span", { class: "chip bad", text: "M1 已触发" })
+      : m1Health === "INACTIVE" ? h("span", { class: "chip ok", text: "空头已清 · 已停止监测" })
+      : m1Health.startsWith("UNCHECKABLE") ? h("span", { class: "chip bad", text: "M1 暂不可核验" })
+      : m1Health === "AWAITING_FINALIZATION" ? h("span", { class: "chip warn", text: "等待分钟终结" })
+      : h("span", { class: "chip ok", text: "M1 正常" });
+    const statLine = gs
+      ? `到期网格 ${gs.due_total ?? 0}（通过 ${gs.checked_ok ?? 0} · 触发 ${gs.triggered ?? 0} · 不可核验 ${gs.uncheckable ?? 0}${gs.awaiting_finalization ? ` · 待终结 ${gs.awaiting_finalization}` : ""}）· 轮询 ${gs.poll_attempts ?? 0} 次 / 补采 ${gs.retry_polls ?? 0} 次`
+      : (isCleared
+          ? `最近核验 ${isNum(m1.last_checked_at_ms) ? clock(m1.last_checked_at_ms) : "—"} · 历史曾有 ${dueArrLen} 个待核网格（轮询 ${unck?.consecutive_failures ?? 0} 次，空头已清零，非当前风险）`
+          : `最近核验 ${isNum(m1.last_checked_at_ms) ? clock(m1.last_checked_at_ms) : "—"}${dueArrLen ? ` · 不可核验网格 ${dueArrLen}（轮询重试 ${unck?.consecutive_failures ?? 0} 次）` : ""}`);
+    const histBadge = (m1.had_historical_uncheckable || (isCleared && dueArrLen > 0))
+      ? h("span", { class: "chip", text: "含历史异常（非当前风险）" })
+      : null;
+    m1Row = row("机械 M1", [m1Chip, h("span", { class: "muted small", text: `规则 ${m1.invalidation || "—"}` }), histBadge].filter(Boolean), statLine);
+  }
 
   const rows = [
     row("AI 牌手", aiMain, aiSub),
     row("执行器", h("span", { class: `drow-v ${m.action.tone ? `${m.action.tone}-text` : ""}`.trim(), text: m.action.text }), null),
+    m1Row,
     row("真实仓位", posMain, posSub),
-  ];
+  ].filter(Boolean);
   const postEntry = Boolean(ep.entry_closed || ep.exit_latched);
   const settledish = ep.cashflow_settled === true || (postEntry && ep.inventory_cleared === true && m.stage.key !== "unknown_pending" && !m.stage.stage2);
   const endSub = settledish
-    ? [isDec(acct.episode_total_realized_pnl_btc) ? `已实现 ${signed(acct.episode_total_realized_pnl_btc)}` : "已实现 未知",
+    ? [isDec(acct.episode_total_realized_pnl_btc) ? `已实现 ${fmtPair(acct.episode_total_realized_pnl_btc)}` : "已实现 未知",
        isDec(acct.actual_fees_btc) ? `手续费 ${fmtDec(acct.actual_fees_btc, "BTC")}` : null,
        ep.cashflow_settled === true ? "以交易所流水为准" : "流水落齐前不计为结清"].filter(Boolean).join(" · ")
+    : ep.short_liability_cleared ? "TP85 已成交，空头义务解除；保留残余保护腿至到期自然结算"
     : m.stage.key === "exit" ? "短腿买回后回收保护腿，再核对流水结清"
-    : "正常结束：止盈成交或到期交割；AI REVOKE 会提前退出";
+    : "正常结束：TP85 止盈成交或到期交割；止损由 M1 / 裸空保护机械执行（AI 盘中复核已退役）";
   rows.push(row("一局结束", renderTrack(m.track), endSub));
 
-  // The executor row already names the one live order; the table only earns its place when there is more to see.
+  const histNote = (m.historicalAlerts || []).length
+    ? h("div", { class: "exec-hist-note", text: `历史记录（非当前金融风险）：${m.historicalAlerts.map((x) => x.label).join("；")}` })
+    : null;
   const showCmds = m.unknown.length > 0 || m.cmds.length > 1 || m.takeover;
-  return h("div", { class: "exec-episode" }, title, h("div", { class: "deck-rows exec-rows" }, ...rows), showCmds ? renderCmds(m.cmds) : null);
+  return h("div", { class: "exec-episode" }, title, pnlHero, h("div", { class: "deck-rows exec-rows" }, ...rows), histNote, showCmds ? renderCmds(m.cmds) : null);
 }
 
 function renderLockedUnfilled(m) {

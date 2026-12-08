@@ -103,7 +103,7 @@ _PAGE_CANDIDATE_KEYS = (
     "review_validity", "review_gate", "observation_review", "lock_availability", "current_usage",
     "remaining_to_expiry_ms", "review_display", "evidence_url", "space_gate", "decision_reduction", "market_marks", "upstream", "error_type", "spatial_position",
     "exogenous_events", "entry_warnings", "readings", "unsuitable",
-    "last_valid_candidate", "discovery_status", "formal_evidence_eligible", "live_lock_eligible",
+    "last_valid_candidate", "held_capture", "capture_gaps", "discovery_status", "formal_evidence_eligible", "live_lock_eligible",
 )
 _PAGE_SNAPSHOT_DROP = {"data_identity", "origins", "llm_review"}
 _PAGE_DISPLAY_DROP = {"observation_lineage"}

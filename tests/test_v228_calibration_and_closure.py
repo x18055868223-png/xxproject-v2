@@ -17,7 +17,6 @@ from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_policy_v1 as policy
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_player_condition_v1 as player_condition
 from tools import astra_workbench_v20 as wb_mod
 from tools import xxproject_server_health_v1 as health_mod
@@ -841,13 +840,13 @@ def test_v228_m1_exact_dedup_cache_recovery_and_persistent_alert(tmp_path: Path)
         ep = st.get_active_episode()
         assert ep is not None and ep.matched_qty_btc == D("0.1") and ep.phase == contracts.LifecyclePhase.TP_MANAGED
 
-        # Observe checkpoint 1 causally at c1+6s: c1 is mature; adversarial future bar c1+60s MUST NOT be cached
-        adp.chart_points = [(c1, D("62000")), (c1 + MINUTE, D("99999"))]
-        v.set_server_time(c1 + 6_000)
-        st1 = m1_tests._step_m1_sync(coord, ep.episode_id, c1 + 6_000)
+        # Observe checkpoint 1 causally at c1+120s: c1 is finalized; adversarial future bar c1+3m MUST NOT be cached
+        adp.chart_points = [(c1, D("62000")), (c1 + 3 * MINUTE, D("99999"))]
+        v.set_server_time(c1 + 120_000)
+        st1 = m1_tests._step_m1_sync(coord, ep.episode_id, c1 + 120_000)
         assert st1["active_episode"]["m1_status"]["last_checked_at_ms"] == c1
         cached_bars_after_c1, cached_conflicts_after_c1 = st.load_m1_bar_state(ep.episode_id)
-        assert c1 in cached_bars_after_c1 and (c1 + MINUTE) not in cached_bars_after_c1 and cached_conflicts_after_c1 == []
+        assert c1 in cached_bars_after_c1 and (c1 + 3 * MINUTE) not in cached_bars_after_c1 and cached_conflicts_after_c1 == []
 
         # Restart Coordinator cleanly -> cache supplies c1; c2 outage persists
         st.close()
@@ -857,15 +856,15 @@ def test_v228_m1_exact_dedup_cache_recovery_and_persistent_alert(tmp_path: Path)
             mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
             store=st2, adapter=adp2, status_path=tmp_path / "m1" / "public_status.json", dossier_root=dos,
         )
-        coord2.startup_init(now_ms=c1 + 10_000)
+        coord2.startup_init(now_ms=c1 + 125_000)
 
         c2 = c1 + 5 * MINUTE
         adp2.chart_fail = True
-        v.set_server_time(c2 + 6_000)
-        m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 6_000)
+        v.set_server_time(c2 + 120_000)
+        m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 120_000)
         # Advance past persistent gap threshold (60s+) with repeated failure -> M1_DATA_GAP_UNCHECKABLE alert & non-blocking TP!
-        v.set_server_time(c2 + 75_000)
-        st_gap = m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 75_000)
+        v.set_server_time(c2 + 190_000)
+        st_gap = m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 190_000)
         ae_gap = st_gap["active_episode"]
         assert any(a.startswith("M1_DATA_GAP_UNCHECKABLE:") for a in ae_gap["alerts"])
         assert ae_gap["m1_status"]["health"] == "UNCHECKABLE_PERSISTENT"
@@ -882,8 +881,8 @@ def test_v228_m1_exact_dedup_cache_recovery_and_persistent_alert(tmp_path: Path)
             (c1 + 4 * MINUTE, D("57500")),
             (c2, D("59500")),
         ]
-        v.set_server_time(c2 + 95_000)
-        st_rec = m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 95_000)
+        v.set_server_time(c2 + 210_000)
+        st_rec = m1_tests._step_m1_sync(coord2, ep.episode_id, c2 + 210_000)
         ep_trig = st2.get_episode(ep.episode_id)
         assert ep_trig is not None and ep_trig.m1_triggered_at_ms == c2
         assert ep_trig.exit_latched is True and ep_trig.exit_latch_reason == "M1_MECHANICAL"
@@ -942,77 +941,9 @@ def test_v228_p1_sweep_cooldown_and_js_window_labels(tmp_path: Path, monkeypatch
     assert contracts.sweep_ask_price(shallow_ok, D("0.1")) == D("0.0060")
     assert contracts.sweep_bid_price(shallow_ok, D("0.1")) == D("0.0050")
 
-    # 7.2 hold_reviewer CLI default cooldown_ms == 1_800_000 (overrides cleanly with --cooldown-ms 0 or --force)
-    monkeypatch.delenv("ASTRA_HOLD_REVIEW_COOLDOWN_MS", raising=False)
-    dos = tmp_path / "dos_hr"
+    # 7.2 V2.3.1: hold_reviewer CLI retired (no active hold LLM calls)
     now_ms = int(time.time() * 1000)
-    exp_ms = now_ms + 4 * 3_600_000
-    _build_direct_sealed_hand(
-        dos, dossier_id="Deribit_BTC_HR", hand_id="hand_hr", side="put",
-        short_inst="BTC-TEST-58000-P", long_inst="BTC-TEST-56000-P",
-        short_strike=58_000, long_strike=56_000, expiry_ms=exp_ms,
-        decided_at_ms=now_ms - 5_000, spot_usd=62_000,
-    )
-    hand_dir = dos / "dossiers" / "Deribit_BTC_HR" / "hands" / "hand_hr"
-    rev_recent_dir = hand_dir / "reviews" / "rev_recent"
-    rev_recent_dir.mkdir(parents=True, exist_ok=True)
-    # Seed a very recent AI_HOLD review evidence.json (5s ago, no new refs/touch) -> CLI default cooldown should SKIPPED_COOLDOWN!
-    (rev_recent_dir / "evidence.json").write_text(json.dumps({
-        "review_id": "rev_recent",
-        "kind": "AI_HOLD",
-        "exec_episode_id": "ep_hr",
-        "decided_at_ms": now_ms - 5_000,
-        "touch_status": "UNTOUCHED",
-        "qualified_evidence_refs": [],
-    }), encoding="utf-8")
-    st_path = tmp_path / "hr_pub.json"
-    st_path.write_text(json.dumps({
-        "generated_at_ms": now_ms,
-        "facts_asof_ms": now_ms,
-        "stale_after_ms": 45_000,
-        "stale": False,
-        "health": "OK",
-        "active_episode": {
-            "episode_id": "ep_hr",
-            "dossier_id": "Deribit_BTC_HR",
-            "hand_id": "hand_hr",
-            "p5_episode_id": "p5_ep_hr",
-            "side": "put",
-            "short_instrument": "BTC-TEST-58000-P",
-            "long_instrument": "BTC-TEST-56000-P",
-            "short_strike_usd": "58000",
-            "long_strike_usd": "56000",
-            "expiry_ms": exp_ms,
-            "phase": "TP_MANAGED",
-            "created_at_ms": now_ms - 30_000,
-            "matched_qty_btc": "0.1",
-            "cashflow_settled": False,
-            "exit_latched": False,
-            "m1_status": {"invalidation": "new_entry", "entry_at_ms": now_ms - 25_000, "check_interval_ms": 300_000},
-        },
-    }), encoding="utf-8")
-    from tools import astra_deribit_public_v1 as dpub
-    monkeypatch.setenv("LLM_API_KEY", "test-k")
-    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
-    monkeypatch.setenv("LLM_MODEL", "m")
-    monkeypatch.setattr(dpub.DeribitPublicClient, "get_index_price", lambda *_a, **_kw: D("62000"))
-    monkeypatch.setattr(
-        dpub.DeribitPublicClient,
-        "get_index_chart_data",
-        lambda *_a, **_kw: ((now_ms - 30_000, 62000.0), (now_ms - 1_000, 62000.0)),
-    )
-    rc_hr = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence"])
-    assert rc_hr == 0
-    hr_out = json.loads(capsys.readouterr().out.strip())
-    assert hr_out["status"] == "SKIPPED_COOLDOWN" and hr_out["cooldown_ms"] == hold_reviewer.DEFAULT_HOLD_REVIEW_COOLDOWN_MS
-    # Explicit --cooldown-ms 0 or --force bypasses cooldown cleanly (no paid LLM; fails closed cleanly on mock port 9)
-    rc_hr0 = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence", "--cooldown-ms", "0"])
-    assert rc_hr0 == 0
-    assert json.loads(capsys.readouterr().out.strip())["status"] != "SKIPPED_COOLDOWN"
-    monkeypatch.setenv("ASTRA_HOLD_REVIEW_COOLDOWN_MS", "0")
-    rc_hre = hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(dos), "--no-incremental-evidence"])
-    assert rc_hre == 0
-    assert json.loads(capsys.readouterr().out.strip())["status"] != "SKIPPED_COOLDOWN"
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
 
     # 7.3 execution.js window labels distinguish 180s / 60s / 20s and M1 persistent gap alert
     js_out = _node_eval_js(
@@ -1222,15 +1153,15 @@ def test_v228_r3_m1_causality_conflict_persistence_and_resilience(tmp_path: Path
         assert st_fast_host["active_episode"]["m1_status"]["last_checked_at_ms"] is None
         assert st.load_m1_bar_state(ep.episode_id) == ({}, [])
 
-        # 2) Cache c1 cleanly at c1 + 6s; backward clock jitter to c1 + 3s withholds c1 from output WITHOUT erasing c1 from SQLite;
-        #    invalid future entry (c1 + 60s) manually seeded in disk IS pruned.
-        adp.chart_points = [(c1, D("62000")), (c1 + MINUTE, D("99999"))]
-        v.set_server_time(c1 + 6_000)
-        m1_tests._step_m1_sync(coord, ep.episode_id, c1 + 6_000)
+        # 2) Cache c1 cleanly at c1 + 120s; backward clock jitter to c1 + 3s withholds c1 from output WITHOUT erasing c1 from SQLite;
+        #    invalid future entry (c1 + 3m) manually seeded in disk IS pruned.
+        adp.chart_points = [(c1, D("62000")), (c1 + 3 * MINUTE, D("99999"))]
+        v.set_server_time(c1 + 120_000)
+        m1_tests._step_m1_sync(coord, ep.episode_id, c1 + 120_000)
         assert ep.episode_id in coord._m1_point_cache
         bars_saved, _ = st.load_m1_bar_state(ep.episode_id)
         assert list(bars_saved.keys()) == [c1]
-        st.save_m1_bar_state(ep.episode_id, {c1: D("62000"), c1 + MINUTE: D("99999")}, [])
+        st.save_m1_bar_state(ep.episode_id, {c1: D("62000"), c1 + 3 * MINUTE: D("99999")}, [])
         coord._m1_point_cache.pop(ep.episode_id, None)
         merged_jitter = coord._merge_m1_authoritative_points(ep, (), obs_server_ms=c1 + 3_000)
         assert merged_jitter == []
@@ -1238,10 +1169,10 @@ def test_v228_r3_m1_causality_conflict_persistence_and_resilience(tmp_path: Path
         assert list(bars_after_jitter.keys()) == [c1]
 
         # 3) Partial due = [c2, c3]: c2 passes, c3 fails -> m1_last_checked advances to c2, remaining due=[c3], not persistent yet
-        c_pts_partial = [(c1 + i * MINUTE, D("62000")) for i in range(1, 10)]  # stops at c2+4m, misses c3
+        c_pts_partial = [(c1 + i * MINUTE, D(str(62000 + i))) for i in range(1, 10)]  # stops at c2+4m, misses c3
         adp.chart_points = c_pts_partial
-        v.set_server_time(c3 + 6_000)
-        st_part = m1_tests._step_m1_sync(coord, ep.episode_id, c3 + 6_000)
+        v.set_server_time(c3 + 120_000)
+        st_part = m1_tests._step_m1_sync(coord, ep.episode_id, c3 + 120_000)
         ep_part = st.get_episode(ep.episode_id)
         assert ep_part is not None and ep_part.m1_last_checked_at_ms == c2
         assert st_part["active_episode"]["m1_status"]["health"] == "UNCHECKABLE_TRANSIENT"
@@ -1249,12 +1180,12 @@ def test_v228_r3_m1_causality_conflict_persistence_and_resilience(tmp_path: Path
 
         # 4) Same-batch conflict on c3 (62000 then 61800) + valid sibling bar (c3-60s) atomically persist, and conflict survives restart!
         adp.chart_points = [
-            (c3 - MINUTE, D("62000")),
+            (c3 - MINUTE, D("62009")),
             (c3, D("62000")),
             (c3, D("61800")),
         ]
-        v.set_server_time(c3 + 22_000)  # past 15s M1 retry cooldown from c3 + 6_000!
-        m1_tests._step_m1_sync(coord, ep.episode_id, c3 + 22_000)
+        v.set_server_time(c3 + 136_000)  # past 15s M1 retry cooldown from c3 + 120_000!
+        m1_tests._step_m1_sync(coord, ep.episode_id, c3 + 136_000)
         bars_c, conflicts_c = st.load_m1_bar_state(ep.episode_id)
         assert (c3 - MINUTE) in bars_c and bars_c[c3] == D("62000")
         assert (c3, D("61800")) in conflicts_c
@@ -1273,10 +1204,10 @@ def test_v228_r3_m1_causality_conflict_persistence_and_resilience(tmp_path: Path
             mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
             store=st2, adapter=adp2, status_path=tmp_path / "m1_r3" / "public_status.json", dossier_root=dos,
         )
-        coord2.startup_init(now_ms=c3 + 95_000)
-        adp2.chart_points = [(c3 - MINUTE, D("62000"))]  # omits c3 completely!
-        v.set_server_time(c3 + 100_000)
-        st_restart_conf = m1_tests._step_m1_sync(coord2, ep.episode_id, c3 + 100_000)
+        coord2.startup_init(now_ms=c3 + 205_000)
+        adp2.chart_points = [(c3 - MINUTE, D("62009"))]  # omits c3 completely!
+        v.set_server_time(c3 + 210_000)
+        st_restart_conf = m1_tests._step_m1_sync(coord2, ep.episode_id, c3 + 210_000)
         ae_conf = st_restart_conf["active_episode"]
         assert ae_conf["m1_status"]["health"] == "UNCHECKABLE_PERSISTENT"
         assert any(a.startswith("M1_DATA_GAP_UNCHECKABLE:") for a in ae_conf["alerts"])
@@ -1290,12 +1221,12 @@ def test_v228_r3_m1_causality_conflict_persistence_and_resilience(tmp_path: Path
             mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
             store=st3, adapter=adp3, status_path=tmp_path / "m1_r3" / "public_status.json", dossier_root=dos,
         )
-        coord3.startup_init(now_ms=c3 + 105_000)
+        coord3.startup_init(now_ms=c3 + 215_000)
         st_init3 = json.loads((tmp_path / "m1_r3" / "public_status.json").read_text(encoding="utf-8"))
         assert any(a.startswith("M1_DATA_GAP_UNCHECKABLE:") for a in st_init3["active_episode"]["alerts"])
         hc = health_mod._check_execution_status(
             tmp_path / "m1_r3" / "public_status.json",
-            now_ms=c3 + 105_000,
+            now_ms=c3 + 215_000,
             max_age_ms=30_000,
             require_shadow_only=False,
             expected_mode="TESTNET",
@@ -1751,10 +1682,6 @@ def test_v228_r3_entry_diag_ghost_book_and_hold_cooldown(tmp_path: Path, monkeyp
     )
     assert dec_rx.actions == () and "RX_STAGE1_GUARD_WAIT" in dec_rx.notes and "EXIT_CAP_EXCEEDED" not in dec_rx.alerts
 
-    # 3) hold_reviewer rejects invalid & negative ASTRA_HOLD_REVIEW_COOLDOWN_MS unless overridden by CLI --cooldown-ms
-    st_path = tmp_path / "dummy_status.json"
-    st_path.write_text("{}", encoding="utf-8")
-    for bad_env in ("abc", "-5"):
-        monkeypatch.setenv("ASTRA_HOLD_REVIEW_COOLDOWN_MS", bad_env)
-        with pytest.raises(ValueError, match="ASTRA_HOLD_REVIEW_COOLDOWN_MS|negative_cooldown"):
-            hold_reviewer.main(["--exec-status", str(st_path), "--dossier-root", str(tmp_path), "--no-incremental-evidence"])
+    # 3) V2.3.1: hold_reviewer CLI is retired (no active cooldown env consumed)
+    _ = (tmp_path, monkeypatch)
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()

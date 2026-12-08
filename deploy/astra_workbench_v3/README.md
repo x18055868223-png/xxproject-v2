@@ -24,7 +24,7 @@
    - 每步一键标记（更倾向承保 / 没变 / 更倾向不承保）；“刷新到现在”按同一合同重读，开始时与现在并列。
    - 结论：锁定追踪（锁定记录附带核验）、不承保、继续观察。模型复核按钮在 AU 步。
    - 列表只显示合约未到期的核验，最新在前；到期后服务端回填结果并删除会话，实验记录留在 `decision_path/records.jsonl`。
-7. **锁定追踪**：经核验的锁定标“经核验”；展开后为锁定时、锁定后过程、依据账本、持有中复核与盈亏。
+7. **锁定追踪**：经核验的锁定标“经核验”；实盘 V2.2/V2.3 牌局（`exec_*`）完整展示入场冻结快照、实盘分腿成交价、逆向盈亏平衡点、入场 vs 当前客观证据对照、真实指数/证据时序、M1 机械网格核验统计、关键成交明细与 USDT 主盈亏（附原始 8 位 BTC 精度及折算时点，区分无买盘报价与真实零价值；AI 盘中持仓复核已退役，历史记录保留在牌手审计只读查看）。
 8. **推理审计**：两个页签。
    - **模型复核**：模型逐点结论 ↔ 证据账本。
    - **提问单**（docs/opus/14）：提问者对该合约的问题、竞争假设与到期前判别现象 ↔ 所引案卷条目。标注“未验证，只作参考”。正文中的案卷 ref、字段名和枚举码由 `inquiry_terms.js` 读成中文，原文在悬停提示里。默认跟随保单卡；从 AU 步跳来时固定为核验中的合约。核验进行中、尚未到审计步时默认收起，以防锚定。
@@ -38,7 +38,7 @@
 
 | 用途 | 方法与路径 |
 |---|---|
-| 页面主数据 | `GET /api/workbench?view=page`（含 `expiry_gamma` 本期墙与实现波动、`decision_path` 核验概览；每 30 秒轮询，标签页隐藏时暂停） |
+| 页面主数据 | `GET /api/workbench?view=page[&bust=1]`（含 `expiry_gamma`、`decision_path`、`deribit_budget`、`held_capture`/`capture_gaps`；每 30 秒轮询，顶部提供只读“刷新”按钮触发 `bust=1` 而不新增交易所请求） |
 | 提问单 | `GET /api/workbench/inquiry?short=&long=[&file=][&summary=1]`（只读，读研究存档） |
 | 核验 | `GET /api/workbench/decision-path[/<id>]`；`POST /api/workbench/decision-path`（开始 / 继续）、`.../<id>/refresh`、`.../<id>/step`、`.../<id>/conclude` |
 | 锁定过程 / 对照 | `GET /api/workbench/locked-candidates/<id>/series`、`GET /api/workbench/locked-candidates/<id>` |

@@ -124,9 +124,10 @@ def test_install_upgrade_rollback_preserves_state_and_secrets(tmp_path: Path):
     assert "signal-audit-materialize.service" in inst1["installed_units"]
     assert "signal-audit-materialize.timer" in inst1["installed_units"]
     assert "astra-deal-runner.service" in inst1["installed_units"]
-    assert "astra-hold-reviewer.service" in inst1["installed_units"]
+    assert "astra-hold-reviewer.service" not in inst1["installed_units"]
+    assert "astra-hold-reviewer.timer" not in inst1["installed_units"]
     assert "astra-dossier-maintenance.service" in inst1["installed_units"]
-    assert len(inst1["installed_units"]) == 21
+    assert len(inst1["installed_units"]) == 19
     ver1 = deployer.cmd_verify(prefix)
     assert ver1["ok"] is True
     assert ver1["release_id"] == r1["release_id"]
@@ -385,12 +386,11 @@ def test_workbench_unit_env_precedence_and_network_health_checks(tmp_path: Path,
     deal_runner_text = (
         ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-deal-runner.service"
     ).read_text(encoding="utf-8")
-    hold_rev_text = (
+    assert not (
         ROOT / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-hold-reviewer.service"
-    ).read_text(encoding="utf-8")
+    ).exists()
     assert "astra_deal_runner_v1.py" in deal_runner_text
     assert "--plan /opt/xxproject/current/deploy/player_dossier/plan.daily_r16.v8_financial_instruction.json" in deal_runner_text
-    assert "--exec-status /var/lib/xxproject/execution/public_status.json" in hold_rev_text
 
     # Seed offline health/data files and valid live_public_read_only snapshot
     sig_logs = tmp_path / "logs"
@@ -1296,7 +1296,12 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
             unit = cmd[2]
             if unit == "astra-player-settle.timer":
                 return _FakeCompleted(f"{settle_status[0]}\n")
-            if unit in health_v1.V21_RETIRED_TIMERS or unit in health_v1.V21_RETIRED_SERVICES:
+            if (
+                unit in health_v1.V21_RETIRED_TIMERS
+                or unit in health_v1.V21_RETIRED_SERVICES
+                or unit in health_v1.P5_RETIRED_TIMERS
+                or unit in health_v1.P5_RETIRED_SERVICES
+            ):
                 return _FakeCompleted("inactive\n")
             return _FakeCompleted("active\n")
         if cmd[:2] == ["systemctl", "show"]:
@@ -1327,6 +1332,7 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
     res_retired_active = health_v1._check_systemd_units(None, include_execution=True)
     assert res_retired_active["ok"] is False
     assert "retired_timer_still_active:astra-player-deal.timer:active" in res_retired_active["failures"]
+    assert "retired_timer_still_active:astra-hold-reviewer.timer:active" in res_retired_active["failures"]
     monkeypatch.setattr(health_v1.subprocess, "run", _fake_health_run)
 
     # _sync_managed_timers enables/keeps astra-player-settle.timer active on a LIVE host

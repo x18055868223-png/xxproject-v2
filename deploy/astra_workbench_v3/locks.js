@@ -2,7 +2,7 @@
 // like when locked (t0), how it has changed since, and how the sampling went.
 // The cost of the book (payout at expiry, maximum loss) is read here, after a
 // contract is locked, rather than on the candidate cards.
-import { h, s, get, isNum, numOrNull, usd, clock, dur } from "./format.js";
+import { h, s, get, isNum, isV2PlanId, numOrNull, usd, usdtSigned, clock, dur } from "./format.js";
 import { actualExitCn } from "./execution.js";
 
 const SIDE_CN = { put: "Put", call: "Call" };
@@ -92,8 +92,8 @@ const FLOW_DIR_CN = { bullish: "主动买方占优", bearish: "主动卖方占�
 const GAMMA_CN = { POSITIVE_GAMMA_PINNING: "正 Gamma", NEGATIVE_GAMMA_AMPLIFYING: "负 Gamma", TRANSITION: "过渡", UNKNOWN: "未知" };
 const GATE_CN = { STRUCTURE_BLOCKED: "FMZ 空间门关闭（仅参考）", STRUCTURE_ELIGIBLE: "FMZ 空间门放行（仅参考）" };
 
-const btcText = (v, d = 5) => (isNum(v) ? `${v < 0 ? "−" : ""}${Math.abs(v).toFixed(d).replace(/0+$/, "").replace(/\.$/, "")} BTC` : "—");
-const signedBtc = (v, d = 5) => (isNum(v) ? `${v > 0 ? "+" : ""}${btcText(v, d)}` : "—");
+const btcText = (v, d = 8) => (isNum(v) ? `${v < 0 ? "−" : ""}${Math.abs(v).toFixed(d).replace(/0+$/, "").replace(/\.$/, "") || "0"} BTC` : "—");
+const signedBtc = (v, d = 8) => (isNum(v) ? `${v > 0 ? "+" : ""}${btcText(v, d)}` : "—");
 const signedPct = (v, d = 2) => (isNum(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%` : "—");
 const fmtQty = (v) => {
   const n = numOrNull(v);
@@ -126,8 +126,8 @@ export function isV1SettledEpisode(e) {
   if (e.era === "v1") return true;
   if (e.era === "v2") return false;
   const planId = e.ai_shadow?.plan_id;
-  if (planId === "daily_r16@5") return false;
-  if (planId && planId !== "daily_r16@5") return true;
+  if (isV2PlanId(planId)) return false;
+  if (planId && !isV2PlanId(planId)) return true;
   return isNum(e.created_at_ms) && e.created_at_ms < V2_ERA_CUTOFF_MS;
 }
 
@@ -237,19 +237,24 @@ function protocolChip(status, extraCls = "") {
   return null;
 }
 
-function aiMgmtChips(mgmt, { liveMode = false } = {}) {
+function aiMgmtChips(mgmt, { liveMode = false, shortCleared = false } = {}) {
   if (!mgmt) return [];
   const chips = [];
   const sm = mgmt.shadow_management || {};
   const v = mgmt.latest_verdict ?? mgmt.latest_review?.verdict ?? mgmt.verdict
     ?? (isNum(mgmt.ai_revoked_at_ms) || mgmt.ai_revoked ? "REVOKE" : null);
-  const vChip = aiVerdictChip(v, "ld-mgmt-chip");
-  if (vChip) chips.push(vChip);
+  const vUpper = String(v || "").toUpperCase();
+  if (liveMode && shortCleared && (vUpper === "HOLD_REVIEW_FAILED" || vUpper === "FAILED" || vUpper === "ERROR" || vUpper === "TIMEOUT")) {
+    chips.push(h("span", { class: "chip ld-mgmt-chip", text: "历史复核记录" }));
+  } else {
+    const vChip = aiVerdictChip(v, "ld-mgmt-chip");
+    if (vChip) chips.push(vChip);
+  }
   const mechState = mgmt.mechanical_condition_state ?? sm.mechanical_condition_state;
   if (mechState === "TRIGGERED" || mgmt.condition_triggered || isNum(mgmt.condition_triggered_at_ms) || isNum(sm.condition_triggered_at_ms)) {
     chips.push(h("span", { class: "chip bad ld-mgmt-chip", text: "规则已触发" }));
   } else if (mechState === "DATA_GAP") {
-    chips.push(h("span", { class: "chip warn ld-mgmt-chip", text: "网格缺口" }));
+    chips.push(h("span", { class: (liveMode && shortCleared) ? "chip ld-mgmt-chip" : "chip warn ld-mgmt-chip", text: (liveMode && shortCleared) ? "历史网格缺口" : "网格缺口" }));
   }
   const protoStatus = mgmt.protocol_status ?? sm.protocol_status ?? mgmt.latest_review?.protocol_status;
   const pChip = protocolChip(protoStatus, "ld-mgmt-chip");
@@ -295,7 +300,7 @@ export function lockList(episodes, { selected, onOpen, renderDetail, showAll = f
           text: e.ai_shadow ? (e.ai_shadow.model ? `AI · ${e.ai_shadow.model}` : "AI") : "用户" }),
         e.verification_id ? h("span", { class: "chip verified", title: "由 Decision Path 核验结论创建", text: "经核验" }) : null),
       h("td", { class: "n", text: clock(c.expiry_ms) }),
-      h("td", {}, h("span", { class: `chip ${st.tone}`, text: st.text }), st.why ? h("span", { class: "muted small", text: ` ${st.why}` }) : null, ...aiMgmtChips(e.ai_dossier_management, { liveMode })),
+      h("td", {}, h("span", { class: `chip ${st.tone}`, text: st.text }), st.why ? h("span", { class: "muted small", text: ` ${st.why}` }) : null, ...aiMgmtChips(e.ai_dossier_management, { liveMode, shortCleared: Boolean(e.live_execution?.short_liability_cleared || e.live_execution?.cashflow_settled) })),
       h("td", {}, outcomeChip(e.outcome, e)),
       h("td", { class: "n", text: clock(e.created_at_ms) }),
       h("td", { class: "n", text: liveMode && e.synthesized ? "实盘直连" : `${e.point_count ?? 0} 点${e.gap_count ? `，缺口 ${e.gap_count}` : ""}${isNum(e.cold_archived_at_ms) ? " · 冷归档" : ""}` }),
@@ -325,6 +330,9 @@ const OUTCOME_BASIS = {
   shadow_exit_indicative_only: "指示估值 · 非实盘",
   shadow_exit_unpriced: "退出价不可核实",
   live_realized: "实盘已实现盈亏",
+  live_total_mtm_mark: "实盘累计盈亏（已实现净盈亏 + 剩余持仓标记价未实现，不重复计入净信用与手续费）",
+  live_total_mtm_executable: "实盘累计盈亏（已实现净盈亏 + 剩余持仓可执行盘口）",
+  live_realized_partial: "实盘已实现部分净盈亏（剩余持仓估值暂缺）",
   live_unrealized_mark: "实盘净未实现盈亏（标记价）",
   live_unrealized_executable: "实盘净未实现盈亏（可执行盘口，含预估平仓费）",
   live_valuation_stale: "实时估值或执行状态已过期",
@@ -345,17 +353,26 @@ function outcomeChip(o, e = null) {
     }
     const val = numOrNull(o?.pnl_btc)
       ?? (basis === "live_realized" ? numOrNull(o?.realized_pnl_btc ?? le?.realized_pnl_btc)
+        : basis === "live_total_mtm_mark" ? numOrNull(o?.total_mtm_mark_pnl_btc ?? le?.total_mtm_mark_pnl_btc)
+        : basis === "live_total_mtm_executable" ? numOrNull(o?.total_mtm_executable_pnl_btc ?? le?.total_mtm_executable_pnl_btc)
+        : basis === "live_realized_partial" ? numOrNull(o?.realized_closed_pnl_btc ?? le?.realized_closed_pnl_btc)
         : basis === "live_unrealized_executable" ? numOrNull(o?.unrealized_executable_pnl_btc ?? le?.unrealized_executable_pnl_btc)
         : numOrNull(o?.unrealized_mark_pnl_btc ?? le?.unrealized_mark_pnl_btc));
     if (val === null) {
       return h("span", { class: "chip warn", text: "估值缺失", title: OUTCOME_BASIS.live_valuation_missing });
     }
+    const convRate = numOrNull(o?.usdt_conversion?.rate) ?? numOrNull(le?.valuation?.spot_usd) ?? numOrNull(le?.entry_spot_usd);
+    const usdtVal = numOrNull(o?.pnl_usdt) ?? (convRate && convRate > 0 ? val * convRate : null);
     const tag = basis === "live_realized" ? "已实现"
+      : basis === "live_total_mtm_mark" ? "累计·标记"
+      : basis === "live_total_mtm_executable" ? "累计·盘口"
+      : basis === "live_realized_partial" ? "已实现部分"
       : basis === "live_unrealized_executable" ? "浮动·盘口"
       : "浮动·标记";
     const tone = val > 0 ? "ok" : val < 0 ? "bad" : (OUTCOME_TONE[o?.verdict] || "");
+    const chipLabel = usdtVal !== null ? `${usdtSigned(usdtVal)} · ${signedBtc(val, 8)}` : signedBtc(val, 8);
     return h("span", {},
-      h("span", { class: `chip ${tone}`, text: signedBtc(val, 6), title: OUTCOME_BASIS[basis] || "" }),
+      h("span", { class: `chip ${tone}`, text: chipLabel, title: OUTCOME_BASIS[basis] || "" }),
       h("span", { class: "muted small", text: ` ${tag}` }));
   }
   if (!o || !o.verdict) {
@@ -429,7 +446,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
     const hand = `#player-hand/${encodeURIComponent(a.dossier_id)}/${encodeURIComponent(a.hand_id)}`;
     const counter = a.counter_excerpt;
     const actor = a.model ? `AI · ${a.model}` : "AI";
-    const mgmtChips = aiMgmtChips(d.ai_dossier_management || e.ai_dossier_management, { liveMode: Boolean(le) });
+    const mgmtChips = aiMgmtChips(d.ai_dossier_management || e.ai_dossier_management, { liveMode: Boolean(le), shortCleared: Boolean(le?.short_liability_cleared || le?.cashflow_settled) });
     box.append(h("div", { class: "ld-sec small" },
       h("div", { class: "ld-ai-head" },
         h("span", { class: "muted", text: `${actor} · Accept · 发牌 ${clock(a.hand_frozen_at_ms)} · 作答 ${clock(a.decided_at_ms)}` }),
@@ -477,7 +494,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
           ? " · 网格检查存在数据缺口"
           : " · 未触发";
     const mgmtBox = h("div", { class: "ld-sec small ld-ai-mgmt" },
-      h("h5", { text: le ? "AI 持仓复核摘要" : "AI 持仓复核与影子管理摘要" }),
+      h("h5", { text: le ? "历史 AI 持仓复核记录（已退役 · 只读审计）" : "AI 持仓复核与影子管理摘要" }),
       isShadowExited ? h("p", { class: "banner warn", text: "AI 撤销 → 影子已退出（终态）→ 已停止主动追踪" }) : null,
       h("p", { class: "muted num",
         text: `冻结规则固定检查：${checkCount} 次${checkStateText}` }));
@@ -562,10 +579,16 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
 
   // 1. at lock (t0)
   const sd = rows["liability.short_distance"] || {};
-  const t0Spot = (le ? numOrNull(le.entry_spot_usd) : null) ?? spotFrom(side, c.short_strike_usd, get(sd, "t0.value"));
-  const t1Spot = spotFrom(side, c.short_strike_usd, get(sd, "t1.value"));
-  const be = (ov.baseline_breakeven_usd || []).find(isNum);
+  const t0Spot = (le ? numOrNull(le.entry_spot_usd) : null) ?? numOrNull(d.baseline?.entry_spot_usd) ?? spotFrom(side, c.short_strike_usd, get(sd, "t0.value"));
+  const t1Spot = numOrNull(d.latest?.spot_usd) ?? numOrNull(le?.valuation?.spot_usd) ?? spotFrom(side, c.short_strike_usd, get(sd, "t1.value"));
+  const be = isNum(ov.baseline_breakeven_usd)
+    ? ov.baseline_breakeven_usd
+    : (Array.isArray(ov.baseline_breakeven_usd) ? ov.baseline_breakeven_usd.find(isNum) : null)
+      ?? numOrNull(d.baseline?.actual_breakeven_usd);
+  const t0BufPct = numOrNull(get(sd, "t0.value")) ?? numOrNull(d.baseline?.entry_buffer_pct);
+  const t0BufUsd = numOrNull(d.baseline?.entry_buffer_usd) ?? numOrNull(ov.entry_buffer_usd);
   const beRow = rows["liability.baseline_breakeven_1_distance"] || {};
+  const beDistPct = numOrNull(get(beRow, "t0.value")) ?? (isNum(be) && isNum(t0Spot) && t0Spot > 0 ? ((side === "call" ? (be - t0Spot) : (t0Spot - be)) / t0Spot) * 100 : null);
   const livePartialEpOnly = Boolean(le && !(matchedQty > 0) && epFilled > 0);
   const netT0 = le ? (matchedQty > 0 ? numOrNull(le.matched_net_credit_btc) : null) : ref.entry_after_fee_btc;
   const scaleQty = le ? (matchedQty && matchedQty > 0 ? matchedQty : 1) : 1;
@@ -577,17 +600,41 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   const twoStage = d.two_stage_settlement ?? laArchive?.two_stage_settlement;
   const liveSettlePrice = numOrNull(twoStage?.crosscheck?.settlement_price_usd ?? twoStage?.delivery_price_usd);
   const settlePrice = le ? liveSettlePrice : (settlement && settlement.status === "settled" ? settlement.delivery.delivery_price_usd : null);
+  const fa = d.fill_averages || d.baseline?.fill_averages || null;
+  const obsInfo = d.observations || d.baseline?.observations || le?.observations || null;
+  const fillSub = fa
+    ? [
+        numOrNull(fa.avg_es_btc) !== null ? `卖短腿 ${btcText(fa.avg_es_btc, 8)}` : null,
+        numOrNull(fa.avg_ep_btc) !== null ? `买保护 ${btcText(fa.avg_ep_btc, 8)}` : null,
+        numOrNull(fa.avg_tp_btc) !== null ? `TP ${btcText(fa.avg_tp_btc, 8)}` : null,
+        numOrNull(obsInfo?.credit_retention_ratio) !== null ? `信用保留 ${(Number(obsInfo.credit_retention_ratio) * 100).toFixed(1)}%` : null,
+      ].filter(Boolean).join(" · ")
+    : "";
   const figs = h("div", { class: "figures ld-figs" },
-    fig(signedPct(get(sd, "t0.value")), "锁定时短腿距现价", isNum(t0Spot) ? `现价约 ${usd(t0Spot)}` : ""),
-    fig(isNum(be) ? usd(be) : "—", "盈亏平衡价（固定）", isNum(get(beRow, "t0.value")) ? `锁定时距现价 ${signedPct(beRow.t0.value)}` : "锁定时未形成"),
-    fig(btcText(netT0, le ? 6 : 5), le ? "实盘配对净信用" : "扣入场费后信用",
-      le ? (livePartialEpOnly ? "保护腿部分成交，尚未形成卖方价差" : (isNum(netT0) ? `配对量 ${fmtQty(matchedQty)} BTC` : "配对净信用缺失"))
+    fig(t0BufPct !== null ? signedPct(t0BufPct) : "—", le ? "入场短腿缓冲" : "锁定时短腿距现价",
+      [t0BufUsd !== null ? `余量 $${usd(t0BufUsd, 2)}` : null, isNum(t0Spot) ? `入场约 $${usd(t0Spot, 2)}` : null,
+        isNum(ov.entry_sigma) ? `${ov.entry_sigma.toFixed(2)}σ` : null].filter(Boolean).join(" · ")),
+    fig(isNum(be) ? `$${usd(be, 2)}` : "—", le ? "实盘盈亏平衡价（逆向）" : "盈亏平衡价（固定）",
+      beDistPct !== null ? `入场距现价 ${signedPct(beDistPct)}` : "锁定时未形成"),
+    fig(btcText(netT0, le ? 8 : 5), le ? "实盘配对净信用" : "扣入场费后信用",
+      le ? (livePartialEpOnly ? "保护腿部分成交，尚未形成卖方价差" : ([isNum(netT0) ? `配对量 ${fmtQty(matchedQty)} BTC` : "配对净信用缺失", fillSub].filter(Boolean).join(" · ")))
         : (isNum(ref.entry_credit_btc) ? `信用 ${btcText(ref.entry_credit_btc)}，入场费 ${isNum(ref.entry_fee_btc) ? btcText(ref.entry_fee_btc) : "缺失"}` : "锁定时信用缺失")),
-    fig(isNum(maxLossUsd) ? `${usd(maxLossUsd)} 美元` : "—", "最坏到期亏损",
+    fig(isNum(maxLossUsd) ? `$${usd(maxLossUsd, 2)}` : "—", "最坏到期亏损",
       isNum(lossAtLongBtc) ? (side === "put"
-        ? `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 4)}，继续下跌 BTC 数还会增加`
-        : `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 4)}，为 BTC 口径最大值`) : ""));
-  box.append(section(le ? "入场与责任边界" : "锁定时", figs,
+        ? `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 6)}，继续下跌 BTC 数还会增加`
+        : `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 6)}，为 BTC 口径最大值`) : ""));
+  const frozenMeta = d.synthesized && d.baseline
+    ? [
+        isNum(d.baseline.frozen_at_ms) ? `冻结时间 ${clock(d.baseline.frozen_at_ms)}` : null,
+        isNum(d.baseline.frozen_index_usd) ? `冻结指数 $${usd(d.baseline.frozen_index_usd, 2)}` : null,
+        isNum(d.baseline.expected_move_usd) ? `预期波动 1σ = $${usd(d.baseline.expected_move_usd, 1)}` : null,
+        e.ai_shadow?.model ? `模型 ${e.ai_shadow.model}` : null,
+        e.ai_shadow?.plan_id ? `计划 ${e.ai_shadow.plan_id}` : null,
+      ].filter(Boolean).join(" · ")
+    : "";
+  box.append(section(le ? "入场冻结快照与责任边界" : "锁定时", figs,
+    frozenMeta ? h("p", { class: "muted small num", text: frozenMeta }) : null,
+    e.ai_shadow?.counter_excerpt ? h("p", { class: "muted small", text: `入场最强反证：${e.ai_shadow.counter_excerpt}` }) : null,
     livePartialEpOnly
       ? h("p", { class: "muted small", text: "保护腿部分成交，尚未形成卖方价差，暂不绘制双腿到期赔付曲线。" })
       : payoffChart({ side, ks: c.short_strike_usd, kl: c.long_strike_usd, qty: scaleQty, net: netT0, be, t0Spot, t1Spot, settle: settlePrice })));
@@ -603,16 +650,79 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
       : h("p", { class: "muted small", text: seriesError ? `过程读取失败：${seriesError}` : "正在读取过程…" })));
   }
 
-  // 2. since lock
+  // 2. since lock (legacy compare rows OR synthesized V2.2+ entry-vs-current objective compare rows)
   const keyRows = ["liability.short_distance", "liability.protection_distance", "liability.baseline_breakeven_1_distance",
     "liability.baseline_breakeven_2_distance", "quote.visible_credit_btc", "quote.net_credit_after_entry_fee_btc",
     "fee.entry_fee_btc"].map((k) => rows[k]).filter(Boolean);
-  if (!d.synthesized || keyRows.length) {
+  const synthCompareRows = d.synthesized
+    ? (Array.isArray(d.rows) ? d.rows.filter((r) => r && typeof r.baseline_text === "string") : [])
+    : [];
+  if (synthCompareRows.length) {
+    const ct = h("table", { class: "t compact ld-cmp-table" },
+      h("thead", {}, h("tr", {}, ...["对照项", "入场 / 冻结", "当前最新", "变化 / 状态"].map((x) => h("th", { text: x })))),
+      h("tbody", {}, ...synthCompareRows.map((r) => h("tr", {},
+        h("td", { text: r.label || r.key || "—" }),
+        h("td", { class: "num small", text: r.baseline_text || "—" }),
+        h("td", { class: "num small", text: r.latest_text || "—" }),
+        h("td", { class: `num small st-${r.status || "same"}`, text: r.delta_text || "—" })))));
+    box.append(section("入场证据 vs 当前证据对照", h("div", { class: "scroll-x" }, ct)));
+  } else if (!d.synthesized || keyRows.length) {
     const t = h("table", { class: "t compact" }, h("thead", {}, h("tr", {}, ...["项目", "锁定时", "最新", "变化"].map((x) => h("th", { text: x })))));
     const tb = h("tbody");
     for (const r of keyRows) tb.append(changeRow(r));
     t.append(tb);
     box.append(section("之后的变化（明细）", h("div", { class: "scroll-x" }, t)));
+  }
+
+  // 2a. M1 mechanical grid checks & objective trades/events timeline for live episodes
+  if (d.synthesized && d.m1_history) {
+    const mh = d.m1_history;
+    const gs = mh.grid_stats || {};
+    const checks = Array.isArray(mh.checks) ? mh.checks : [];
+    const bar = h("div", { class: "m1-stats-bar num" },
+      h("span", { class: "chip", text: `到期网格 ${gs.due_total ?? checks.length}` }),
+      h("span", { class: "chip ok", text: `核验通过 ${gs.checked_ok ?? 0}` }),
+      (gs.triggered || 0) > 0 ? h("span", { class: "chip bad", text: `触发 ${gs.triggered}` }) : null,
+      (gs.uncheckable || 0) > 0 ? h("span", { class: le?.short_liability_cleared ? "chip" : "chip bad", text: `不可核验 ${gs.uncheckable}` }) : null,
+      (gs.awaiting_finalization || 0) > 0 ? h("span", { class: "chip warn", text: `待终结 ${gs.awaiting_finalization}` }) : null,
+      h("span", { class: "muted small", text: `轮询 ${gs.poll_attempts ?? 0} 次 · 补采重试 ${gs.retry_polls ?? 0} 次${mh.bar_count != null ? ` · 1m 终结条 ${mh.bar_count}` : ""}` }),
+      gs.stopped_reason ? h("span", { class: "chip ok", text: `已停止：${gs.stopped_reason}` }) : null,
+      mh.had_historical_uncheckable ? h("span", { class: "chip", text: "含历史不可核验记录（非当前风险）" }) : null);
+    let checkDet = null;
+    if (checks.length) {
+      const recentChecks = checks.slice(-30).reverse();
+      const mt = h("table", { class: "t compact" },
+        h("thead", {}, h("tr", {}, ...["网格时刻", "状态", "指数价", "距短腿", "重试", "备注"].map((x) => h("th", { text: x })))),
+        h("tbody", {}, ...recentChecks.map((ck) => h("tr", {},
+          h("td", { class: "num small", text: clock(ck.check_at_ms) }),
+          h("td", { class: "small", text: ck.status === "not_triggered" ? "通过" : ck.status === "triggered" ? "触发" : ck.status === "awaiting_finalization" ? "待终结" : "不可核验" }),
+          h("td", { class: "num small", text: isNum(ck.index_price_usd) ? `$${usd(ck.index_price_usd, 2)}` : "—" }),
+          h("td", { class: "num small", text: isNum(ck.distance_usd) ? `$${usd(ck.distance_usd, 2)}` : "—" }),
+          h("td", { class: "num small", text: String(ck.retry_count ?? 0) }),
+          h("td", { class: "small muted", text: ck.gap_kind || ck.reason || (ck.had_uncheckable ? "曾补采恢复" : "—") })))));
+      checkDet = h("details", { class: "ld-more" },
+        h("summary", { text: `展开最近 ${recentChecks.length} 条网格核验记录（共 ${checks.length} 条）` }),
+        h("div", { class: "scroll-x" }, mt));
+    }
+    box.append(section("M1 机械网格核验记录", bar, checkDet));
+  }
+  const liveTrades = Array.isArray(d.trades) ? d.trades : [];
+  if (d.synthesized && liveTrades.length) {
+    const tt = h("table", { class: "t compact" },
+      h("thead", {}, h("tr", {}, ...["时刻", "用途", "合约", "方向", "数量", "成交价 (BTC)", "手续费 (BTC)", "流水"].map((x) => h("th", { text: x })))),
+      h("tbody", {}, ...liveTrades.map((tr) => h("tr", {},
+        h("td", { class: "num small", text: clock(tr.timestamp_ms ?? tr.ts_ms ?? tr.executed_at_ms) }),
+        h("td", { class: "small", text: String(tr.purpose || "—") }),
+        h("td", { class: "num small", text: String(tr.instrument_name || "—") }),
+        h("td", { class: "small", text: tr.direction === "buy" ? "买入" : tr.direction === "sell" ? "卖出" : String(tr.direction || "—") }),
+        h("td", { class: "num small", text: fmtQty(tr.amount ?? tr.qty_btc) }),
+        h("td", { class: "num small", text: btcText(numOrNull(tr.price ?? tr.price_btc), 8) }),
+        h("td", { class: "num small", text: btcText(numOrNull(tr.fee ?? tr.fee_btc), 8) }),
+        h("td", { class: "small", text: tr.tx_confirmed ? "✓ 已对账" : "待流水" })))));
+    box.append(section(`关键成交与金融事件（${liveTrades.length} 笔）`, h("div", { class: "scroll-x" }, tt)));
+  }
+  if (d.synthesized && series?.series_note_cn) {
+    box.append(h("p", { class: "muted small", text: series.series_note_cn }));
   }
 
   // 2b. this expiry's structure at lock and now
@@ -710,9 +820,10 @@ function liveResultView(le, series, seriesError, d) {
     const la = d?.ai_dossier_management?.live_execution_archive || null;
     const twoStage = d?.two_stage_settlement ?? la?.two_stage_settlement;
     const settlePx = numOrNull(twoStage?.crosscheck?.settlement_price_usd ?? twoStage?.delivery_price_usd);
-    const spot = settlePx ?? numOrNull(le.valuation?.spot_usd) ?? numOrNull(le.entry_spot_usd);
-    const usdPart = isNum(realized) && isNum(spot)
-      ? `（约 ${realized < 0 ? "−" : "+"}${usd(Math.abs(realized * spot))} 美元）` : "";
+    const conv = d?.usdt_conversion || d?.episode?.outcome?.usdt_conversion || {};
+    const spot = numOrNull(conv.rate) ?? settlePx ?? numOrNull(le.valuation?.spot_usd) ?? numOrNull(le.entry_spot_usd);
+    const convLabel = conv.rate_label || (settlePx ? "到期交割价（≈USDT）" : "参考指数（≈USDT）");
+    const convTs = conv.rate_asof_ms ?? le.updated_at_ms;
     const exitLabel = liveSettledLabel(le).replace(/^已结清 · /, "");
     const revokeNoRx = le.exit_latch_reason === "AI_REVOKE" && le.actual_exit_reason && le.actual_exit_reason !== "AI_REVOKE_EXIT";
     const tradesCount = Array.isArray(d?.trades) && d.trades.length
@@ -720,19 +831,22 @@ function liveResultView(le, series, seriesError, d) {
     const revNote = isNum(la?.revision_count) && la.revision_count > 0
       ? `已修订 ${la.revision_count} 次（第 ${la.revision_seq} 版 · ${clock(la.revised_at_ms)}）` : null;
     const detailParts = [
-      isNum(cashflow) ? `净现金流 ${signedBtc(cashflow, 6)}` : null,
+      isNum(cashflow) ? `净现金流 ${signedBtc(cashflow, 8)}` : null,
       tradesCount ? `实际成交 ${tradesCount} 笔` : null,
-      isNum(settlePx) ? `交割价 ${usd(settlePx)} USD` : null,
+      isNum(settlePx) ? `交割价 $${usd(settlePx, 2)}` : null,
+      isNum(spot) ? `折算率 ${usd(spot, 2)}（${convLabel} · ${clock(convTs)}）` : null,
       revNote,
       `结清时间 ${clock(le.updated_at_ms)}`,
     ].filter(Boolean).join("；");
     return h("div", { class: `ld-result settle${isNum(realized) ? (realized >= 0 ? " ok" : " bad") : ""}` },
-      h("b", { text: "已实现盈亏" }),
-      h("span", { class: "num", text: isNum(realized) ? `${signedBtc(realized, 6)}${usdPart}` : "未知" }),
+      h("b", { text: "已实现净盈亏" }),
+      h("span", { class: "num", text: isNum(realized)
+        ? (isNum(spot) ? `${usdtSigned(realized * spot)}（${signedBtc(realized, 8)}）` : signedBtc(realized, 8))
+        : "未知" }),
       h("span", { class: "ld-cap", text: [
         `退出方式：${exitLabel}${revokeNoRx ? "（AI 曾发 REVOKE，未买回短腿）" : ""}`,
-        isNum(fees) ? `实付手续费 ${btcText(fees, 6)}` : null,
-        isNum(settlePnl) ? `交割现金流 ${signedBtc(settlePnl, 6)}` : null,
+        isNum(fees) ? `实付手续费 ${btcText(fees, 8)}` : null,
+        isNum(settlePnl) ? `交割现金流 ${signedBtc(settlePnl, 8)}` : null,
       ].filter(Boolean).join(" · ") }),
       h("small", { text: detailParts }));
   }
@@ -740,33 +854,51 @@ function liveResultView(le, series, seriesError, d) {
   const val = le.valuation || {};
   const uMark = numOrNull(le.unrealized_mark_pnl_btc);
   const uExec = numOrNull(le.unrealized_executable_pnl_btc);
+  const realizedClosed = numOrNull(le.realized_closed_pnl_btc);
+  const hasRealizedClosed = isNum(realizedClosed) && Math.abs(realizedClosed) > 1e-12;
+  const tMark = numOrNull(le.total_mtm_mark_pnl_btc) ?? (hasRealizedClosed && isNum(uMark) ? realizedClosed + uMark : null);
+  const tExec = numOrNull(le.total_mtm_executable_pnl_btc) ?? (hasRealizedClosed && isNum(uExec) ? realizedClosed + uExec : null);
+  const conv = d?.usdt_conversion || d?.episode?.outcome?.usdt_conversion || {};
+  const convRate = numOrNull(conv.rate) ?? numOrNull(val.spot_usd) ?? numOrNull(le.entry_spot_usd);
+  const convLabel = conv.rate_label || "Deribit BTC/USD 指数（≈USDT）";
+  const convTs = conv.rate_asof_ms ?? val.valuation_asof_ms ?? le.updated_at_ms;
+  const protQ = numOrNull(le.prot_pos_btc) ?? 0;
+  const longBidEmpty = val.long_bid_empty === true || (protQ > 0 && val.long_bid_btc == null && val.long_mark_btc != null);
   const isStale = val.stale === true;
   const missing = Array.isArray(val.missing_reasons) ? val.missing_reasons.filter(Boolean) : [];
   const asofMs = val.valuation_asof_ms ?? le.updated_at_ms;
   const basisTxt = val.preferred_basis === "EXECUTABLE" ? "优先可执行盘口" : "标记价为主（盘口并列）";
   const matchedNet = numOrNull(le.matched_net_credit_btc);
   const fees = numOrNull(le.actual_fees_btc);
-  const realizedClosed = numOrNull(le.realized_closed_pnl_btc);
   const tpLimit = numOrNull(le.tp?.active_limit_price_btc);
+  const tpFilled = String(le.tp?.order_status || "").toUpperCase() === "FILLED";
   const stText = episodeState({ live_execution: le }).text;
-  const primary = val.preferred_basis === "EXECUTABLE" ? (uExec ?? uMark) : (uMark ?? uExec);
+  const primary = hasRealizedClosed
+    ? (val.preferred_basis === "EXECUTABLE" ? (tExec ?? tMark ?? realizedClosed) : (tMark ?? tExec ?? realizedClosed))
+    : (val.preferred_basis === "EXECUTABLE" ? (uExec ?? uMark) : (uMark ?? uExec));
   const missingWarn = isStale
     ? `实时估值滞后：状态或报价已过期${missing.length ? `（${missing.join("、")}）` : ""}`
-    : (!isNum(uMark) && !isNum(uExec))
+    : (!isNum(uMark) && !isNum(uExec) && !hasRealizedClosed)
       ? `实时估值缺失${missing.length ? `（${missing.join("、")}）` : ""}`
       : null;
+  const pairTxt = (b) => isNum(b) ? (isNum(convRate) && convRate > 0 ? `${usdtSigned(b * convRate)}（${signedBtc(b, 8)}）` : signedBtc(b, 8)) : "缺失";
 
   return h("div", { class: `ld-result${!isStale && isNum(primary) ? (primary >= 0 ? " ok" : " bad") : ""}` },
-    h("b", { text: "实盘浮动盈亏" }),
+    h("b", { text: hasRealizedClosed ? "实盘累计盈亏（已实现 + 残余未实现）" : "实盘浮动盈亏" }),
     missingWarn ? h("span", { class: "warn-text", text: missingWarn }) : null,
-    h("span", { class: "num", text: `浮动盈亏（标记价）：${isNum(uMark) ? signedBtc(uMark, 6) : "缺失"} · 浮动盈亏（可执行盘口，含预估平仓费）：${isNum(uExec) ? signedBtc(uExec, 6) : "缺失"}` }),
-    h("span", { class: "ld-cap", text: `口径：${basisTxt} · 截至 ${clock(asofMs)}` }),
+    isNum(primary) ? h("div", { class: "pnl-hero-line" },
+      h("span", { class: "pnl-usdt-main", text: isNum(convRate) && convRate > 0 ? usdtSigned(primary * convRate) : signedBtc(primary, 8) }),
+      h("span", { class: "pnl-btc-orig", text: signedBtc(primary, 8) })) : null,
+    h("span", { class: "num small", text: hasRealizedClosed
+      ? `累计（标记价）：${pairTxt(tMark)} · 已实现净盈亏：${pairTxt(realizedClosed)} · 残余未实现（标记）：${pairTxt(uMark)} · 可执行经济结果（下限）：${pairTxt(tExec)}${longBidEmpty ? "（保护腿无买盘，非真实零价值）" : ""}`
+      : `浮动盈亏（标记价）：${isNum(uMark) ? signedBtc(uMark, 8) : "缺失"} · 浮动盈亏（可执行盘口，含预估平仓费）：${isNum(uExec) ? signedBtc(uExec, 8) : "缺失"}${longBidEmpty ? "（保护腿无买盘，非真实零价值）" : ""}` }),
+    h("span", { class: "ld-cap", text: `口径：${basisTxt} · 截至 ${clock(asofMs)}${isNum(convRate) ? ` · 折算价 ${usd(convRate, 2)}（${convLabel} · ${clock(convTs)}）` : " · USDT 换算价缺失"}` }),
     h("small", { text: [
       `当前持仓：短腿 ${le.short_pos_btc ?? "0"} / 保护腿 ${le.prot_pos_btc ?? "0"} BTC`,
-      `${stText}${isNum(tpLimit) ? `（止盈限价 ${tpLimit}）` : ""}`,
-      isNum(matchedNet) ? `配对净信用 ${btcText(matchedNet, 6)}` : null,
-      isNum(fees) ? `实付手续费 ${btcText(fees, 6)}` : null,
-      isNum(realizedClosed) && realizedClosed !== 0 ? `已实现部分 ${signedBtc(realizedClosed, 6)}` : null,
+      `${stText}${tpFilled ? "（TP85 已成交）" : isNum(tpLimit) ? `（止盈限价 ${tpLimit}）` : ""}`,
+      isNum(matchedNet) ? `入场配对净信用 ${btcText(matchedNet, 8)}（参考，不重复计入）` : null,
+      isNum(fees) ? `累计实付手续费 ${btcText(fees, 8)}（已内扣）` : null,
+      protQ > 0 ? `保护腿报价 标记 ${btcText(numOrNull(val.long_mark_btc), 8)} / 买一 ${longBidEmpty ? "无买盘" : btcText(numOrNull(val.long_bid_btc), 8)} / 卖一 ${btcText(numOrNull(val.long_ask_btc), 8)}` : null,
     ].filter(Boolean).join("；") }));
 }
 
@@ -915,7 +1047,8 @@ function pathNowView(pn) {
 // ── lock-time reasons (thesis ledger) and the hold review ─────────
 const TONE_CLASS = { ok: "ok", warn: "warn", bad: "bad", muted: "skip" };
 const HOLD_BLOCK_CN = {
-  ai_shadow_hold_review_unified: "已统一由 AI 事件门按需复核",
+  v22_legacy_path_retired: "AI 盘中持仓复核已退役（现由 M1 机械止损与 TP85 托管）",
+  ai_shadow_hold_review_unified: "AI 盘中持仓复核已退役（历史记录可在牌手审计查看）",
   manual_review_service_not_configured: "模型复核未配置",
   lock_not_active: "锁定已结束",
   hold_review_inflight: "复核进行中",
@@ -1025,8 +1158,9 @@ function holdView(led, hold, { session, busy, onHoldReview, aiShadow = false }) 
   if (failed && (!last || (failed.finished_at_ms || 0) > (last.finished_at_ms || 0))) {
     box.append(h("p", { class: "muted small", text: `${clock(failed.finished_at_ms)} 的复核：${HOLD_FAIL_CN[failed.status] || "未完成"}。` }));
   }
-  if (unified) {
-    box.append(h("p", { class: "muted small ld-ai-unified-note", text: "由 AI 事件门统一按需复核；请前往「每日交割卷宗与 AI 牌手审计」查看，不再从旧工作台重复触发。" }));
+  const retired = Boolean(reasons.includes("v22_legacy_path_retired") || unified);
+  if (retired) {
+    box.append(h("p", { class: "muted small ld-ai-unified-note", text: "AI 盘中持仓复核已退役；持仓期间由机械 M1 止损与 TP85 止盈管理，历史复核记录保留在「每日交割卷宗与 AI 牌手审计」供只读查阅。" }));
     return box;
   }
   if (reasons.includes("lock_not_active")) return box;
@@ -1434,7 +1568,7 @@ export function processView(series, c, { be }) {
   const side = c.side, ks = c.short_strike_usd, kl = c.long_strike_usd;
   const T = (p) => p.asof_ms ?? p.recorded_at_ms;
   const t0 = T(pts[0]), t1 = T(pts[pts.length - 1]);
-  const W = 720, PL = 64, PR = 14;
+  const W = 720, PL = 78, PR = 14;
   const lanes = { price: [14, 150], result: [182, 244], strips: [258, 300] };
   const H = 322;
   const X = (t) => PL + (t - t0) / Math.max(1, t1 - t0) * (W - PL - PR);
@@ -1492,7 +1626,7 @@ export function processView(series, c, { be }) {
 
   // lane 3: state strips
   const strips = [
-    ["FMZ 原生门（参考）", (p) => (p.space_gate_state === "STRUCTURE_ELIGIBLE" ? "var(--ok)" : p.space_gate_state ? "var(--warn)" : null)],
+    ["FMZ 门（参）", (p) => (p.space_gate_state === "STRUCTURE_ELIGIBLE" ? "var(--ok)" : p.space_gate_state ? "var(--warn)" : null)],
     ["主动成交", (p) => {
       if (p.flow_ready === false || !p.flow_direction) return null;
       const sgn = FLOW_SIGN[p.flow_direction];

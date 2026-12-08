@@ -182,9 +182,12 @@ def test_upgrade_and_rollback_between_baseline_and_v22(
     assert inst_v22["previous_release_id"] == rel_old["release_id"]
     assert secret_file.read_text(encoding="utf-8") == "OPENAI_API_KEY=keep-me-across-upgrades\n"
     assert "astra-deal-runner.service" in inst_v22["installed_units"]
-    assert "astra-hold-reviewer.service" in inst_v22["installed_units"]
+    assert "astra-hold-reviewer.service" not in inst_v22["installed_units"]
     for v22_unit in v22_deployer.V22_ONLY_UNITS:
-        assert (systemd_dst / v22_unit).is_file(), f"missing {v22_unit} after V2.2 install"
+        if v22_unit in {"astra-hold-reviewer.service", "astra-hold-reviewer.timer"}:
+            assert not (systemd_dst / v22_unit).exists(), f"retired P5 {v22_unit} must not be installed"
+        else:
+            assert (systemd_dst / v22_unit).is_file(), f"missing {v22_unit} after V2.2 install"
     for retired in v22_deployer.V21_RETIRED_UNITS:
         assert not (systemd_dst / retired).exists(), f"retired V2.1 unit still present after upgrade: {retired}"
         assert ["systemctl", "stop", retired] in fake_systemctl_calls

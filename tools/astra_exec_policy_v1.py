@@ -132,115 +132,13 @@ def classify_p5_revoke_for_episode(
     *,
     p5_condition_triggered: bool = False,
 ) -> tuple[str, str | None]:
-    """Single authoritative revoke consumer returning ('EXIT'|'HALT_ENTRY_ONLY'|'NONE', reason)."""
-    if p5_contract is None or not p5_contract.revoked:
-        return ("NONE", None)
+    """Retired in V2.3.1: AI hold review & AI_REVOKE carry zero live exit or halt authority.
 
-    act = str(p5_contract.revoke_shadow_action or "")
-    scope = str(p5_contract.revoke_auth_scope or "")
-    cond_trig = bool(p5_contract.condition_triggered or p5_condition_triggered)
-
-    identity_ok = True
-    if episode is not None:
-        identity_ok = (
-            p5_contract.hand_id == episode.hand_id
-            and p5_contract.dossier_id == episode.dossier_id
-            and p5_contract.episode_id == episode.p5_episode_id
-        )
-        if identity_ok and p5_contract.facts_readable:
-            expected_chash = contract_hash_for_contract(p5_contract)
-            identity_ok = (
-                p5_contract.side == episode.side
-                and p5_contract.short_instrument == episode.short_instrument
-                and p5_contract.long_instrument == episode.long_instrument
-                and p5_contract.expiry_ms == episode.expiry_ms
-                and (not episode.contract_hash or expected_chash == episode.contract_hash)
-            )
-            if identity_ok and act in {"REVOKE_DISCRETIONARY", "REVOKE_PRE_ES_ENTRY"}:
-                identity_ok = bool(
-                    p5_contract.revoke_condition_sha256
-                    and p5_contract.revoke_condition_sha256 == p5_contract.condition_sha256
-                )
-        elif identity_ok and act in {"REVOKE_DISCRETIONARY", "REVOKE_PRE_ES_ENTRY"}:
-            # Compare the authorization digest with the contract persisted at admission.
-            identity_ok = _matches_frozen_condition(episode, p5_contract, p5_contract.revoke_condition_sha256)
-
-    if act == "REVOKE_ALIGNED":
-        if identity_ok and cond_trig:
-            return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED" if episode is None else "P5_CONDITION_TRIGGERED")
-        return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED" if episode is None else "P5_UNVERIFIED_REVOKE_HALT")
-
-    if act == "REVOKE_DISCRETIONARY":
-        if episode is None:
-            if scope == "POST_ES_POSITION" and (
-                not p5_contract.facts_readable or (p5_contract.revoke_condition_sha256 == p5_contract.condition_sha256)
-            ):
-                return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED")
-            return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED")
-        if (
-            identity_ok
-            and scope == "POST_ES_POSITION"
-            and bool(p5_contract.revoke_exec_episode_id)
-            and p5_contract.revoke_exec_episode_id == episode.episode_id
-        ):
-            actual_post_es = (
-                episode.matched_qty_btc > ZERO
-                or (episode.m1_entry_at_ms is not None and episode.m1_entry_at_ms > 0)
-                or (
-                    episode.entry_closed_at_ms is not None
-                    and episode.entry_closed_at_ms > 0
-                    and not (episode.entry_closure_reason or "").startswith("ABORTED_ZERO_FILL")
-                )
-            )
-            if not actual_post_es:
-                return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-            actual_es_ms = (
-                episode.m1_entry_at_ms
-                if (episode.m1_entry_at_ms is not None and episode.m1_entry_at_ms > 0)
-                else episode.entry_closed_at_ms
-            )
-            es_fill_ms = p5_contract.revoke_es_fill_at_ms
-            tw_ts = p5_contract.revoke_touch_ts_ms
-            tw_px = p5_contract.revoke_touch_price_usd
-            if p5_contract.direct_sealed or p5_contract.revoke_evidence_verified:
-                if not p5_contract.revoke_evidence_verified:
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if es_fill_ms is None or es_fill_ms <= 0:
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if actual_es_ms is not None and actual_es_ms > 0 and es_fill_ms != actual_es_ms:
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if (
-                    tw_ts is None
-                    or tw_ts <= 0
-                    or tw_ts < es_fill_ms
-                    or (actual_es_ms is not None and actual_es_ms > 0 and tw_ts < actual_es_ms)
-                    or tw_ts >= episode.expiry_ms
-                ):
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if tw_px is None or tw_px <= ZERO:
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if (tw_px > episode.short_strike_usd) if episode.side == "put" else (tw_px < episode.short_strike_usd):
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-            else:
-                if es_fill_ms is not None and tw_ts is not None and (tw_ts < es_fill_ms or tw_ts >= episode.expiry_ms):
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-                if tw_px is not None and (
-                    tw_px <= ZERO
-                    or ((tw_px > episode.short_strike_usd) if episode.side == "put" else (tw_px < episode.short_strike_usd))
-                ):
-                    return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-            return ("EXIT", "AI_REVOKE")
-        return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-
-    if act == "REVOKE_PRE_ES_ENTRY":
-        if episode is None:
-            return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED")
-        exec_match = (not p5_contract.revoke_exec_episode_id) or (p5_contract.revoke_exec_episode_id == episode.episode_id)
-        if identity_ok and scope == "PRE_ES_ENTRY" and exec_match:
-            return ("HALT_ENTRY_ONLY", "P5_PRE_ES_REVOKE_HALT")
-        return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
-
-    return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED" if episode is None else "P5_UNVERIFIED_REVOKE_HALT")
+    Historical settled SQLite episodes with exit_latch_reason='AI_REVOKE' remain readable
+    via episode.exit_latched and derive_actual_exit_reason().
+    """
+    _ = (p5_contract, episode, p5_condition_triggered)
+    return ("NONE", None)
 
 
 def check_new_exposure_permission(
@@ -1049,8 +947,7 @@ def evaluate_step(
         elif cand_ep_ms > last_ep_fill_at_ms:
             last_ep_fill_at_ms = cand_ep_ms
 
-    # Anchor ES first-fill timestamp unconditionally on es_filled > 0 so P5 hold reviewer
-    # can verify post-ES touch timing even when m1_invalidation is unset.
+    # Anchor ES first-fill timestamp unconditionally on es_filled > 0 for M1 grid phase.
     m1_entry_at_ms = episode.m1_entry_at_ms
     m1_entry_index_usd = episode.m1_entry_index_usd
     if m1_entry_at_ms is None and es_filled > ZERO:
@@ -1068,33 +965,18 @@ def evaluate_step(
         )
         m1_entry_index_usd = facts.spot_usd if facts.spot_usd > ZERO else episode.entry_spot_usd
 
-    # 4. P5 Alerts, Irreversible Exit Latch & Entry Halt triggers (Spec 2.2.2)
+    # 4. Alerts, Irreversible Exit Latch & Entry Halt triggers (P5 AI hold review retired in V2.3.1)
     if require_p5_facts and (p5_contract is None or not p5_contract.facts_readable):
         alerts.append("P5_FACTS_UNREADABLE")
-    if p5_contract is not None:
-        if p5_contract.hold_review_llm_unavailable:
-            alerts.append("HOLD_REVIEW_LLM_UNAVAILABLE")
-        else:
-            alerts = [a for a in alerts if a != "HOLD_REVIEW_LLM_UNAVAILABLE"]
-        if p5_contract.hold_review_evidence_unavailable:
-            alerts.append("HOLD_REVIEW_EVIDENCE_UNAVAILABLE")
-        else:
-            alerts = [a for a in alerts if a != "HOLD_REVIEW_EVIDENCE_UNAVAILABLE"]
+    # Clear any stale V2.2/V2.3.0 hold-review alerts carried across upgrade.
+    alerts = [
+        a for a in alerts
+        if a not in {"HOLD_REVIEW_LLM_UNAVAILABLE", "HOLD_REVIEW_EVIDENCE_UNAVAILABLE"}
+    ]
 
-    revoke_kind, revoke_reason = classify_p5_revoke_for_episode(
-        p5_contract,
-        episode,
-        p5_condition_triggered=p5_condition_triggered,
-    )
     m1_active = mechanical_condition_active(episode, p5_contract, now_ms)
-    # A model's alignment describes its answer. Only the native M1 receipt grants the mechanical exit.
-    p5_revoked = revoke_kind == "EXIT"
-    pre_es_revoke_halt = (revoke_kind == "HALT_ENTRY_ONLY" and revoke_reason == "P5_PRE_ES_REVOKE_HALT")
-    if p5_contract and p5_contract.revoked and not p5_revoked and not m1_active:
-        if pre_es_revoke_halt:
-            alerts.append("P5_PRE_ES_REVOKE_HALT_NO_POSITION_EXIT")
-        else:
-            alerts.append(f"P5_UNVERIFIED_REVOKE_IGNORED:{p5_contract.revoke_shadow_action}")
+    if p5_contract and p5_contract.revoked and not m1_active:
+        notes.append("AI_REVOKE_RETIRED_IGNORED")
 
     operator_exit_all = episode.operator_exit_all
     exit_latched = episode.exit_latched
@@ -1115,11 +997,6 @@ def evaluate_step(
             exit_latched = True
             exit_latch_reason = "M1_MECHANICAL"
             exit_started_at_ms = now_ms
-        elif p5_revoked:
-            exit_latched = True
-            exit_latch_reason = "AI_REVOKE"
-            # Spec 1.2.3 & 3.2: anchor exit_started_at_ms strictly to local latching now_ms!
-            exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
     else:
         if operator_exit_all and exit_latch_reason != "OPERATOR_EXIT_ALL":
             exit_latch_reason = "OPERATOR_EXIT_ALL"
@@ -1131,7 +1008,6 @@ def evaluate_step(
         or exit_latched
         or writes_disabled
         or (not capital_auth.entry_armed)
-        or pre_es_revoke_halt
         or m1_active
     )
     entry_halt_reason = episode.entry_halt_reason
@@ -1141,8 +1017,6 @@ def evaluate_step(
         entry_halt_reason = "M1_MECHANICAL"
     elif exit_latched and not entry_halt_reason:
         entry_halt_reason = exit_latch_reason
-    elif pre_es_revoke_halt and not entry_halt_reason:
-        entry_halt_reason = "P5_PRE_ES_REVOKE_HALT"
     elif writes_disabled and not entry_halt_reason:
         entry_halt_reason = "WRITES_DISABLED"
     elif not capital_auth.entry_armed and not episode.entry_closed and not entry_halt_reason:
@@ -1350,7 +1224,7 @@ def evaluate_step(
                             action_type=ActionType.CANCEL_BY_LABEL,
                             target_cmd_id=c.cmd_id,
                             target_label=c.label,
-                            reason=exit_latch_reason or "REVOKE_CANCEL_TP",
+                            reason=exit_latch_reason or "EXIT_LATCHED",
                         )
                     )
 
@@ -1451,7 +1325,7 @@ def evaluate_step(
                                                     reduce_only=True,
                                                     post_only=False,
                                                     reject_post_only=False,
-                                                    reason=exit_latch_reason or "AI_REVOKE",
+                                                    reason=exit_latch_reason or "EXIT_LATCHED",
                                                 )
                                             )
                                     else:

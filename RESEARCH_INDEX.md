@@ -2,7 +2,7 @@
 
 This index separates empirically verified production/research facts from disproven hypotheses and open questions across V1 engineering (Stages I–V) and quantitative research (`A / B / B2-X / B-CLOSE / C / D-GOAL`).
 
-**Current Scientific Status**: Historical Dev research (Series A–D) is formally closed with verdict **`D_RESEARCH_FINAL_CLOSEOUT_READY` / `NO_DEMONSTRATED_INCREMENT`** over the historical V1/V2.0 baseline (`A_BASE` + `S2_BASE` / `daily_r16@5`). The `Stage A → Stage B` firewall remains active for current V2.2 production (`daily_r16@8`): no unverified research hypothesis is promoted to a live trading or prompting rule.
+**Current Scientific Status**: Historical Dev research (Series A–D) is formally closed with verdict **`D_RESEARCH_FINAL_CLOSEOUT_READY` / `NO_DEMONSTRATED_INCREMENT`** over the historical V1/V2.0 baseline (`A_BASE` + `S2_BASE` / `daily_r16@5`). The `Stage A → Stage B` firewall remains active for current V2.3 production (`daily_r16@8`, `0.240 |Δ|`, `$2,000` wing; active P5 AI hold review retired in V2.3.1 candidate): no unverified research hypothesis is promoted to a live trading or prompting rule.
 
 ## 1. Established & Verified Assets (Retained)
 

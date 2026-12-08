@@ -357,13 +357,29 @@ def qualify_foreground_deal_pair(
     }
 
 
-def _client_raw_get(client: Any, method: str, params: Mapping[str, Any] | None = None, *, min_interval_s: float | None = None) -> Any:
+def _client_raw_get(
+    client: Any,
+    method: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    min_interval_s: float | None = None,
+    pre_reserved: bool = False,
+) -> Any:
     if hasattr(client, "_raw_get"):
+        kwargs: dict[str, Any] = {}
         if min_interval_s is not None:
+            kwargs["min_interval_s"] = min_interval_s
+        if pre_reserved:
+            kwargs["pre_reserved"] = True
+        if kwargs:
             try:
-                return client._raw_get(method, params, min_interval_s=min_interval_s)
+                return client._raw_get(method, params, **kwargs)
             except TypeError:
-                pass
+                if min_interval_s is not None:
+                    try:
+                        return client._raw_get(method, params, min_interval_s=min_interval_s)
+                    except TypeError:
+                        pass
         return client._raw_get(method, params)
     p = dict(params or {})
     if method == "public/get_index_price":
@@ -541,7 +557,7 @@ def capture_foreground_deal_cases(
     current_map_path: Path | str | None = None,
     clock: Callable[[], int] | None = None,
     width_usd: float = discovery.DEFAULT_WIDTH_USD,
-    max_discovery_round_s: float = 45.0,
+    max_discovery_round_s: float = 75.0,
 ) -> dict[str, Any]:
     """Directly capture 0.24Δ candidate pair, books, expiry_gamma, optional FMZ/KPF, and build case_file@0.1."""
     exp_target = resolve_expected_short_delta_target(plan_doc)
@@ -558,7 +574,13 @@ def capture_foreground_deal_cases(
     cap_diag: dict[str, Any] = {}
 
     def _disc_transport(_base: str, path: str, params: Mapping[str, Any], _timeout: float) -> dict[str, Any]:
-        res = _client_raw_get(client, path.lstrip("/"), params, min_interval_s=0.05)
+        norm = path.lstrip("/")
+        res = _client_raw_get(
+            client,
+            norm,
+            params,
+            min_interval_s=0.15 if norm == "public/get_order_book" else 0.05,
+        )
         return {
             "result": res,
             "data_engine_receipt": {"retrieved_at_ms": eval_now()},
@@ -603,15 +625,32 @@ def capture_foreground_deal_cases(
     )
     cap_diag["kpf_map_ref_status"] = map_status
 
-    def _quote_transport(path: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        # Keep paired leg book reads back-to-back within 2s skew while foreground slot yields background.
-        res = _client_raw_get(
-            client,
-            path.lstrip("/"),
-            params,
-            min_interval_s=0.0 if path == "public/get_order_book" else 0.05,
-        )
-        return dict(res) if isinstance(res, Mapping) else {}
+    def _make_quote_transport() -> Callable[[str, Mapping[str, Any]], dict[str, Any]]:
+        pair_tokens = [0]
+
+        def _qt(path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+            norm = path.lstrip("/")
+            if norm == "public/get_order_book":
+                # Atomically reserve 2 Pool A1 tokens before leg 1 so both legs execute back-to-back (<1.5s skew) without overdraft.
+                used_pair = False
+                if pair_tokens[0] <= 0 and hasattr(client, "reserve_book_pair"):
+                    client.reserve_book_pair(max_wait_s=10.0, yield_bg_ms=5_000)
+                    pair_tokens[0] = 2
+                if pair_tokens[0] > 0:
+                    pair_tokens[0] -= 1
+                    used_pair = True
+                res = _client_raw_get(
+                    client,
+                    norm,
+                    params,
+                    min_interval_s=0.0,
+                    pre_reserved=used_pair,
+                )
+            else:
+                res = _client_raw_get(client, norm, params, min_interval_s=0.05)
+            return dict(res) if isinstance(res, Mapping) else {}
+
+        return _qt
 
     cases_by_side: dict[str, dict[str, Any]] = {}
     candidate_items: list[dict[str, Any]] = []
@@ -654,7 +693,7 @@ def capture_foreground_deal_cases(
                 short_inst,
                 long_inst,
                 discovery.DEFAULT_QUANTITY_BTC,
-                transport=_quote_transport,
+                transport=_make_quote_transport(),
                 clock_ms=eval_now,
             )
             quote_val_ms = int(payload["market"]["valuation_ts_ms"])

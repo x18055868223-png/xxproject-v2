@@ -861,14 +861,13 @@ def test_p0_2_financial_semantics_p0_strict_vs_legacy_parity() -> None:
     }
     p0_text = player_input.build_input(put_case, call_case, put_card, call_card, input_profile="p0_strict@1")
     assert "并不必等到机械越界才退出" not in p0_text
-    assert "两条彼此独立的异常退出通道" in p0_text
-    assert "（1）机械M1通道" in p0_text
+    assert "不进行AI盘中复核且AI不具备主动退出权限" in p0_text
+    assert "（1）机械M1止损" in p0_text
     assert "独立触发机械退出，无须C条款破坏证据，也不等待模型确认" in p0_text
     assert "仅精确触及短腿不算M1触发" in p0_text
-    assert "（2）独立持仓复核（P5）通道" in p0_text
-    assert "不必等待M1触发" in p0_text
-    assert "入场后确认触腿事实与合格独立C条款破坏证据" in p0_text
-    assert "不构成实际退出权限" in p0_text
+    assert "（2）TP85止盈" in p0_text
+    assert "不构成主动退出权限" in p0_text
+    assert "不再调用LLM进行Hold/Revoke复核" in p0_text
 
     legacy_text = player_input.build_input(put_case, call_case, put_card, call_card, input_profile="legacy_v1")
     assert "并不必等到机械越界才退出" in legacy_text
@@ -955,7 +954,7 @@ def test_baseline_identity_retry_recovery_and_historical_immutability(
     h_new = dos / "dossiers" / "Deribit_BTC_NEW" / "hands" / "hand_new_001"
     id_new = json.loads((h_new / "evidence" / "identity.json").read_text(encoding="utf-8"))
     att_new = json.loads(next((h_new / "responses").glob("*/attempt.json")).read_text(encoding="utf-8"))
-    assert id_new["render_version"] == "player_input_p0_strict@1.2"
+    assert id_new["render_version"] == "player_input_p0_strict@1.3"
     assert isinstance(id_new.get("rules_sha256"), str) and len(id_new["rules_sha256"]) == 64
     assert isinstance(id_new.get("generator"), dict) and "astra_player_input_v1.py" in id_new["generator"]
     assert id_new["source_bundle_available_at_ms"] == max_read + 100

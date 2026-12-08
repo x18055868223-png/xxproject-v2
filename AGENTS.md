@@ -11,7 +11,7 @@
 ### A. 所有任务必读
 1. 根目录 [AGENTS.md](AGENTS.md)（本文件）。
 2. 外部全局 `Ponytail 5`（默认 `full`，若当前 Harness 可用则按全局规则或 skill 加载；不可用时直接按本文件第 4–5 节执行，不得假装已自动加载）。
-3. [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md)（v1.5，Astra 模型工作风格、AI 牌手规范、连续牌局原则与交付前自审）。
+3. [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md)（v1.6，Astra 模型工作风格、AI 牌手初始承保规范与交付前自审）。
 4. 当前 Git 状态（`git status`、当前 Commit/分支及本地未提交改动），确认无其他 Agent 正在修改相关文件，并保护本地未提交的研究原型（例如独立工作区中的 FHS 原型）。
 
 ### B. 按任务范围读取专业权威文档
@@ -44,7 +44,7 @@
 | :--- | :--- |
 | [AGENTS.md](AGENTS.md) | 唯一项目级 Agent 规则入口：开工读序、权威关系、工程原则、复杂度与多 Agent 协作、安全门禁与停止规则 |
 | `Ponytail 5`（外部全局） | 通用编码克制、YAGNI、最小充分改动与代码评审（外部规则，不复制进仓库） |
-| [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) | Astra 模型输出风格、AI 牌手业务规范、连续牌局两阶段标准与三句自审定义 |
+| [ASTRA_MODEL_STYLE.md](ASTRA_MODEL_STYLE.md) | Astra 模型输出风格、AI 牌手初始承保规范与三句自审定义 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 现行运行架构、模块边界、调用关系、Single Source of Truth 与 Linux 多 UID 权限边界 |
 | [RULEBOOK.md](RULEBOOK.md) | 用户批准的金融制度、逆向期权数学、AI 牌手准入/持有规则与确定性执行不变量 |
 | [PROJECT_BASELINE.md](PROJECT_BASELINE.md) | 项目使命、第一性原理、`State → Decision → Path → Outcome` 与三角色边界 |
@@ -70,14 +70,14 @@
 
 ## 5. 架构必要性与复杂度治理
 
-所有代码与配置变更必须守护 V2.2 五项架构不变量（由 `pytest -q tests/test_architecture_invariants.py` 强制校验，完整结构见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
+所有代码与配置变更必须守护以下 7 项架构不变量（由 `pytest -q tests/test_architecture_invariants.py` 强制校验，完整结构见 [ARCHITECTURE.md](ARCHITECTURE.md)）：
 1. **执行闭包零 Workbench / `LockedCandidateStore` / 旧 Dossier 耦合**：执行层只消费经 `astra_decision_seal_v1.py` 验签的 `decision.json`。
 2. **M1 常驻 Coordinator 进程内且非阻塞**：有界超时异步拉取，不依赖慢 HTTP / LLM 或外部定时器，不阻塞 TP / M1 / `NAKED_SHORT_BREACH`。
-3. **仅类型化 Tool-Call 指令**：初始裁决（`financial-instruction@2` `deliver_verdict`）与 P5 复核（`hold-instruction@1` `deliver_hold_verdict`）共用 `astra_llm_transport_v1.py`，禁止新增自由文本解析器或平行仲裁器。
-4. **Deribit 前后台冷却隔离**：后台采集一律使用 `lane="background"`，正式发牌/复核/报价使用 `lane="foreground"`。
+3. **仅类型化 Tool-Call 初始裁决（P5 盘中复核已退役）**：AI 牌手仅负责初始承保裁决（`financial-instruction@2` `deliver_verdict`，经 `astra_llm_transport_v1.py`）；`hold-instruction@1`、`astra_hold_reviewer_v1.py`、`astra-hold-reviewer.{service,timer}` 及 `AI_REVOKE` 生产退出授权已于 V2.3.1 彻底退役（建仓后零 LLM 复核请求；历史复核、退出事件与真实消耗保留只读审计能力）。禁止新增自由文本解析器或平行仲裁器。
+4. **Deribit 前后台冷却隔离**：后台采集一律使用 `lane="background"`，正式发牌/报价/结算使用 `lane="foreground"`。
 5. **认知自由与市场准入边界**：FHS 先验、贝叶斯更新、EV 模型与 Prompt 变更仅在 `tools/cognitive/` 与 `deploy/cognitive/` 内实现 `CognitivePlugin`，不得侵入传输/封签/执行层；`p0_strict@1` 与 `MARKET_SINGLE_SIDE_ONLY` 证据封装于 `tools/astra_market_snapshot_v1.py`。
-6. **运行时故障域隔离（V2.3.1）**：正式发牌、P5 持仓复核与官方结算路径严禁通过 HTTP、环境变量或隐式顶层导入依赖 Workbench（`/api/workbench`、`ASTRA_WORKBENCH_*`）、KPF、GEX 或研究归档 sidecar；核心业务通过直采通道、`astra_deribit_public_v1`、`astra_deribit_cooldown_v1` 前台独占通道、`astra-map-data` 冷却避让、避开 `16:00–16:30 UTC` 的错峰 `astra-research-archive.timer` 以及分级 systemd/deploy/health 机制与展示层并行隔离。
-7. **M1 行情容错、Deribit 统一配额预算与前置迁移门禁（V2.3.1）**：`astra_exec_store_v1` 与 `ExecutionCoordinator` 区分 `5s..65s` 临时分钟条（`provisional_ts` 可随 `65s+` 终结样本平滑升级）与 `>=65s` 终结样本及同批冲突，`1d` 缺分钟自动切换 `2d`，重试采用 `15s/15s/30s/60s` 分级退避、5 分钟 `M1_CHECK` 证据去重，并在 `ep.short_liability_cleared` 后立即停止 M1 与 `hold_reviewer` 轮询；跨进程限流区分为 Bucket A1（未鉴权 `/public/{ticker,get_order_book*}`，共享池上限 `4.0`、`0.80 req/s` 恢复、永久保留 `2.0` 前台额度且前台不等待后台令牌债）、Bucket A2（Coordinator 鉴权子账户 `public/get_order_book` + `15s` 稳态复用）与 Bucket B（通用公网端点 `general`）；`deploy_release.py preflight` 强制校验 `/etc/signal-audit/llm.env` 的 `ASTRA_PLAYER_MODEL` 迁移（阻断 `PLAYER_MODEL_MIGRATION_REQUIRED`）。
+6. **运行时故障域隔离（V2.3.1）**：正式发牌与官方结算路径严禁通过 HTTP、环境变量或隐式顶层导入依赖 Workbench（`/api/workbench`、`ASTRA_WORKBENCH_*`）、KPF、GEX 或研究归档 sidecar；核心业务通过直采通道、`astra_deribit_public_v1`、`astra_deribit_cooldown_v1` 前台独占通道、`astra-map-data` 冷却避让与 Pool B `get_index_price`、避开 `16:00–16:30 UTC` 的错峰 `astra-research-archive.timer` 以及分级 systemd/deploy/health 机制与展示层并行隔离。
+7. **M1 终结裁决边界、网格证据归档与 Deribit 三池配额预算（V2.3.1）**：`astra_exec_store_v1` 与 `ExecutionCoordinator` 采用 `120s` 分钟终结缓冲与 `180s` 精确沿用值（carry-forward）宽限，`provisional_ts` **严禁**进入机械裁决或推进 `m1_last_checked_at_ms`；逐网格结果写入 `m1_grid_log` 并导出 `0o644` `m1_history/<ep>.json`（由 `astra-dossier-maintenance` 在 `bitnami:research` 权限边界内归档至 `hands/<id>/tracking/{m1_grid_checks.json,objective_evidence.jsonl}`，空头义务解除后停止轮询与采样但保留历史）；跨进程 `.deribit_cooldown.json.pacer` 统一管理重叠限额 Pool A1（未鉴权 `/public/{ticker,get_order_book*}`，`cap=4.0`、`0.80 req/s`、`2.0` 前台永久保留，前台严格校验令牌并通过 `tokens=2` 原子预留双腿报价，**且每次 A1 同步扣减 B 池**）与 Pool B（`general`，`cap=80.0`、`16.0 req/s`、`20.0` 前台保留），等待超限抛出 `DeribitBudgetYieldError`（与真实 HTTP 429 严格区分），锁失败回退保守进程内令牌桶；Coordinator 鉴权盘口使用独立子账户 Pool A2（`cap=4.0`、`0.80 req/s` + 同 tick `1.2s` / 稳态 `15s` 复用）；`deploy_release.py preflight` 强制校验 `/etc/signal-audit/llm.env` 的 `ASTRA_PLAYER_MODEL` 迁移（阻断 `PLAYER_MODEL_MIGRATION_REQUIRED`）。
 
 **V2.3.1 架构隔离六项必答审查问题**：
 1. 正式业务路径是否仍存在任何到 Workbench/KPF/GEX/研究归档的 HTTP、环境或模块依赖？
@@ -99,7 +99,7 @@
 ## 7. 金融与工程责任边界
 
 - **表达自由，语义确定，一次冻结，执行严格**：认知 Prompt 内容与版本独立于执行协议；仅在裁决边界准入最小无歧义金融语义并原样保留请求与原始回执；封签提交后下游只验签并消费已存语义，禁止对已接受回执重跑现行语义解析器。
-- **工程不得擅改金融语义**：未经用户明确批准，任何工程改动不得修改 [RULEBOOK.md](RULEBOOK.md) 定义的金融边界（`180s` TTL、`max_qty_btc = 0.1 BTC`、`max_active_episodes = 1`、`85%` TP、`EP` 先于 `ES`、严格价外准入、M1 机械规则、P5 双重证据门禁、`NAKED_SHORT_BREACH` 等）。新增执行权能或机械规则必须走独立批准的金融接口与制度变更。
+- **工程不得擅改金融语义**：未经用户明确批准，任何工程改动不得修改 [RULEBOOK.md](RULEBOOK.md) 定义的金融边界（`180s` TTL、`max_qty_btc = 0.1 BTC`、`max_active_episodes = 1`、`85%` TP、`EP` 先于 `ES`、严格价外准入、M1 机械规则、`NAKED_SHORT_BREACH` 等；P5 AI 盘中主动退出授权已按项目负责人最终制度在 V2.3.1 正式退役）。新增执行权能或机械规则必须走独立批准的金融接口与制度变更。
 - **研究与生产防火墙（`Stage A → Stage B`）**：严格遵守 [PROJECT_BASELINE.md](PROJECT_BASELINE.md) 与 [RESEARCH_INDEX.md](RESEARCH_INDEX.md)。历史 A–D 系列开发研究已结案为 `NO_DEMONSTRATED_INCREMENT`；未经明确授权与冻结后前瞻性样本外验证，**严禁**将未验证统计假设、风险压力比或 Prompt 补丁注入生产执行或 AI 牌手规则。
 
 ## 8. Harness 与反证要求

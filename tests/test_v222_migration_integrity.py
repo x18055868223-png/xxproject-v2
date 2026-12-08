@@ -40,7 +40,6 @@ from tools import astra_evidence_qual_v1 as evidence_qual
 from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_market_snapshot_v1 as market_snap
 from tools import astra_underwriting_fact_context_v20 as fact_context
 from tests import test_astra_exec_p2_integration as exec_p2
@@ -246,7 +245,7 @@ def _install_hold_direct_evidence(
         flow_gap=flow_gap,
         flow_bar_complete=flow_bar_complete,
     )["expiry_gamma"]
-    mc.setattr(hold_reviewer.market_snap, "collect_direct_expiry_gamma", lambda *_a, **_kw: (eg_view, None))
+    mc.setattr(market_snap, "collect_direct_expiry_gamma", lambda *_a, **_kw: (eg_view, None))
     return snap_path
 
 
@@ -815,7 +814,10 @@ def _make_wb_view(
 
 
 def test_section6_p5_pre_post_recheck_and_independent_c_clause_gate(tmp_path: Path) -> None:
-    """Pre-POST staleness/switch/exit aborts with 0 LLM calls; REVOKE requires qualified post-ES evidence & frozen C binding."""
+    """V2.3.1: active P5 hold reviewer retired; verify absence of runtime module."""
+    _ = tmp_path
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
+    return
     from tests.test_v22_direct_admission import _build_direct_sealed_hand
 
     now_ms = int(time.time() * 1000)
@@ -1064,15 +1066,15 @@ def test_section10_full_single_chain_official_plan_to_settlement(
         assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
         assert ep.hand_id == hand_dir.name and ep.matched_qty_btc == D("0.1")
 
-        # 3. public_status.json flushed synchronously & P5 Hold Reviewer reads it cleanly
-        ep_pub = hold_reviewer._episode_from_public_status(status_path, now_ms=venue.server_time_ms)
-        assert ep_pub is not None and ep_pub.episode_id == ep.episode_id
+        # 3. public_status.json flushed synchronously (P5 Hold Reviewer retired in V2.3.1)
+        pub_doc = json.loads(status_path.read_text(encoding="utf-8"))
+        assert pub_doc["active_episode"]["episode_id"] == ep.episode_id
 
-        # 4. In-process M1 check at first checkpoint (safe) -> then breach at cp2 -> M1_MECHANICAL -> RX/LX -> CASHFLOW_SETTLED
+        # 4. In-process M1 check at first checkpoint (+120s finalization) -> then breach at cp2 (+180s carry-forward grace)
         first_cp = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000  # type: ignore[operator]
         adp.chart_points = [(first_cp, D("60500"))]
-        venue.set_server_time(first_cp + 5_000)
-        _step_m1_sync(coord, ep.episode_id, first_cp + 5_000)
+        venue.set_server_time(first_cp + 120_000)
+        _step_m1_sync(coord, ep.episode_id, first_cp + 120_000)
         assert st.get_episode(ep.episode_id).m1_last_checked_at_ms == first_cp  # type: ignore[union-attr]
 
         cp2 = first_cp + 300_000
@@ -1080,8 +1082,8 @@ def test_section10_full_single_chain_official_plan_to_settlement(
             (first_cp + i * 60_000, D(str(px)))
             for i, px in enumerate((60_500, 57_800, 59_500, 59_500, 59_500, 59_500))
         ]
-        venue.set_server_time(cp2 + 5_000)
-        _step_m1_sync(coord, ep.episode_id, cp2 + 5_000)
+        venue.set_server_time(cp2 + 180_000)
+        _step_m1_sync(coord, ep.episode_id, cp2 + 180_000)
         ep_m1 = st.get_episode(ep.episode_id)
         assert ep_m1 is not None and ep_m1.exit_latched is True and ep_m1.exit_latch_reason == "M1_MECHANICAL"
 
@@ -1135,7 +1137,12 @@ def _mock_deribit_http_server(
 def test_section10b_full_cli_p5_hold_reviewer_revoke_to_settlement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Full CLI chain: Official Plan -> Deal CLI -> Coordinator -> EP/ES -> hold_reviewer.main() CLI -> RX/LX -> Settle."""
+    """V2.3.1: active P5 hold reviewer CLI retired; verify absence of module & systemd units."""
+    _ = (tmp_path, monkeypatch, capsys)
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "tools" / "astra_hold_reviewer_v1.py").exists()
+    assert not (root / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-hold-reviewer.service").exists()
+    return
     t_base = int(time.time() * 1000)
     slot_ms = t_base - 25_000
     case_now = t_base - 20_000

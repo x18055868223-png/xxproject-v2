@@ -140,15 +140,18 @@ def test_m1_phase_alignment_all_60_seconds_and_zero_calls_off_checkpoint(tmp_pat
         first_cp = (ep.m1_entry_at_ms // MINUTE + 1) * MINUTE
         assert first_cp == base_min + MINUTE
 
-        # 1ms before +5s close buffer -> 0 index API calls
-        venue.set_server_time(first_cp + 4_999)
-        coord.run_tick(now_ms=first_cp + 4_999)
+        # Before +120s finalization buffer (including legacy +5s mark) -> 0 index API calls (maturing only)
+        venue.set_server_time(first_cp + 5_000)
+        coord.run_tick(now_ms=first_cp + 5_000)
+        assert adp.chart_calls == 0
+        venue.set_server_time(first_cp + 119_999)
+        coord.run_tick(now_ms=first_cp + 119_999)
         assert adp.chart_calls == 0
 
-        # Populate safe minute bar strictly outside + check public_status m1_status
+        # Populate safe minute bar strictly outside + check public_status m1_status at +120s
         adp.chart_points = [(first_cp, D("59500"))]
-        venue.set_server_time(first_cp + 5_000)
-        status = _step_m1_sync(coord, ep.episode_id, first_cp + 5_000)
+        venue.set_server_time(first_cp + 120_000)
+        status = _step_m1_sync(coord, ep.episode_id, first_cp + 120_000)
         assert adp.chart_calls == 1
         ep_after = st.get_episode(ep.episode_id)
         assert ep_after is not None
@@ -159,8 +162,8 @@ def test_m1_phase_alignment_all_60_seconds_and_zero_calls_off_checkpoint(tmp_pat
         assert status["active_episode"]["m1_status"]["invalidation"] == "new_entry"
 
         # Non-due ticks up to next 5m checkpoint make 0 additional calls & persist across DB restart
-        venue.set_server_time(first_cp + 60_000)
-        coord.run_tick(now_ms=first_cp + 60_000)
+        venue.set_server_time(first_cp + 180_000)
+        coord.run_tick(now_ms=first_cp + 180_000)
         assert adp.chart_calls == 1
     finally:
         st.close()
@@ -179,9 +182,9 @@ def test_m1_phase_alignment_all_60_seconds_and_zero_calls_off_checkpoint(tmp_pat
         config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1")),
     )
     try:
-        coord2.startup_init(now_ms=first_cp + 61_000)
-        venue.set_server_time(first_cp + 62_000)
-        coord2.run_tick(now_ms=first_cp + 62_000)
+        coord2.startup_init(now_ms=first_cp + 181_000)
+        venue.set_server_time(first_cp + 182_000)
+        coord2.run_tick(now_ms=first_cp + 182_000)
         assert adp2.chart_calls == 0
         assert st2.get_active_episode().m1_last_checked_at_ms == first_cp  # type: ignore[union-attr]
     finally:
@@ -254,8 +257,10 @@ def test_m1_rules_exact_touch_non_trigger_and_reversible_vs_new_entry(
             seal.encode({"event_id": "fail_p5", "kind": "HOLD_REVIEW_FAILED", "recorded_at_ms": first_cp + 1_000})
         )
 
-        venue.set_server_time(cp2 + 5_000)
-        _step_m1_sync(coord, ep.episode_id, cp2 + 5_000)
+        # At +120s distinct bars finalize immediately; identical consecutive minute bars (carry-forward
+        # pattern) are safely held until the +180s carry-forward grace elapses.
+        venue.set_server_time(cp2 + 180_000)
+        _step_m1_sync(coord, ep.episode_id, cp2 + 180_000)
         ep_chk = st.get_episode(ep.episode_id)
         assert ep_chk is not None
         if expected_trigger:
@@ -323,8 +328,8 @@ def test_m1_uncheckable_and_slow_index_fetch_never_block_tp_or_naked_short_breac
 
         # Step 1: Gap in index chart at cp2 -> uncheckable, does NOT false trigger!
         adp.chart_points = [(first_cp, D("59000"))]  # missing minutes up to cp2
-        venue.set_server_time(cp2 + 5_000)
-        _step_m1_sync(coord, ep.episode_id, cp2 + 5_000)
+        venue.set_server_time(cp2 + 120_000)
+        _step_m1_sync(coord, ep.episode_id, cp2 + 120_000)
         ep_gap = st.get_episode(ep.episode_id)
         assert ep_gap is not None and ep_gap.m1_triggered_at_ms is None and ep_gap.exit_latched is False
 
@@ -339,7 +344,7 @@ def test_m1_uncheckable_and_slow_index_fetch_never_block_tp_or_naked_short_breac
             mark_price="0.00015",
         )
         t0 = time.monotonic()
-        t_tp = cp2 + 25_000
+        t_tp = cp2 + 140_000
         venue.set_server_time(t_tp)
         coord.run_tick(now_ms=t_tp)
         elapsed_s = time.monotonic() - t0
@@ -449,9 +454,9 @@ def test_m1_slow_jitter_harvested_across_ticks_and_hard_timeout_cooldown_recover
         # Inject 0.25s response latency (> 15ms poll grace, < 3.0s timeout)
         adp.chart_sleep_s = 0.25
         adp.chart_points = [(first_cp, D("59500"))]
-        venue.set_server_time(first_cp + 5_000)
+        venue.set_server_time(first_cp + 120_000)
         t0 = time.monotonic()
-        coord.run_tick(now_ms=first_cp + 5_000)
+        coord.run_tick(now_ms=first_cp + 120_000)
         assert (time.monotonic() - t0) < 0.2
         assert adp.chart_calls == 1
         assert ep.episode_id in coord._m1_inflight_fetch
@@ -459,8 +464,8 @@ def test_m1_slow_jitter_harvested_across_ticks_and_hard_timeout_cooldown_recover
 
         # Wait for in-flight thread to complete, then next tick harvests result with 0 extra HTTP calls!
         time.sleep(0.32)
-        venue.set_server_time(first_cp + 6_000)
-        coord.run_tick(now_ms=first_cp + 6_000)
+        venue.set_server_time(first_cp + 121_000)
+        coord.run_tick(now_ms=first_cp + 121_000)
         assert adp.chart_calls == 1
         ep_after = st.get_episode(ep.episode_id)
         assert ep_after is not None and ep_after.m1_last_checked_at_ms == first_cp
@@ -485,41 +490,42 @@ def test_m1_slow_jitter_harvested_across_ticks_and_hard_timeout_cooldown_recover
 
         adp.get_index_chart_data = _blocked_chart  # type: ignore[method-assign]
         try:
-            venue.set_server_time(cp2 + 5_000)
-            coord.run_tick(now_ms=cp2 + 5_000)
+            venue.set_server_time(cp2 + 120_000)
+            coord.run_tick(now_ms=cp2 + 120_000)
             assert ep.episode_id in coord._m1_inflight_fetch
             assert len(slow_calls) == 1
             coord._m1_inflight_fetch[ep.episode_id]["started_mono"] = time.monotonic() - 3.5
-            venue.set_server_time(cp2 + 9_000)
-            coord.run_tick(now_ms=cp2 + 9_000)
+            venue.set_server_time(cp2 + 124_000)
+            coord.run_tick(now_ms=cp2 + 124_000)
             assert ep.episode_id in coord._m1_inflight_fetch
             assert coord._m1_inflight_fetch[ep.episode_id]["timed_out"] is True
-            assert coord._m1_last_failed_fetch.get(ep.episode_id) == cp2 + 9_000
+            assert coord._m1_last_failed_fetch.get(ep.episode_id) == cp2 + 124_000
             ep_to = st.get_episode(ep.episode_id)
             assert ep_to is not None and ep_to.m1_triggered_at_ms is None and ep_to.exit_latched is False
 
             # During 15s cooldown no new call; even AFTER cooldown expires while slow thread is still alive -> STILL 1 thread!
-            venue.set_server_time(cp2 + 15_000)
-            coord.run_tick(now_ms=cp2 + 15_000)
+            venue.set_server_time(cp2 + 130_000)
+            coord.run_tick(now_ms=cp2 + 130_000)
             assert len(slow_calls) == 1
 
-            venue.set_server_time(cp2 + 25_000)
-            coord.run_tick(now_ms=cp2 + 25_000)
+            venue.set_server_time(cp2 + 140_000)
+            coord.run_tick(now_ms=cp2 + 140_000)
             assert len(slow_calls) == 1
-            assert coord._m1_last_failed_fetch.get(ep.episode_id) == cp2 + 25_000
+            assert coord._m1_last_failed_fetch.get(ep.episode_id) == cp2 + 140_000
 
             # Now release the single slow thread with valid late data covering breach at cp2 -> harvests without new thread!
             adp.chart_points = [
                 (first_cp + i * MINUTE, D(str(px)))
-                for i, px in enumerate((59_500, 57_900, 59_500, 59_500, 59_500, 59_500))
+                for i, px in enumerate((59_500, 57_900, 59_500, 59_400, 59_500, 59_600))
             ]
             slow_release.set()
             coord._m1_inflight_fetch[ep.episode_id]["done"].wait(timeout=2.0)
         finally:
             adp.get_index_chart_data = orig_get_chart  # type: ignore[method-assign]
 
-        venue.set_server_time(cp2 + 41_000)
-        coord.run_tick(now_ms=cp2 + 41_000)
+        # Harvest within 60s staleness threshold (36s after spawn at cp2+120s; distinct final bars finalize at +120s).
+        venue.set_server_time(cp2 + 156_000)
+        coord.run_tick(now_ms=cp2 + 156_000)
         assert len(slow_calls) == 1
         ep_rec = st.get_episode(ep.episode_id)
         assert ep_rec is not None and ep_rec.m1_triggered_at_ms == cp2

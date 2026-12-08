@@ -26,6 +26,46 @@ export function btc(v, digits = 4) {
   return v.toFixed(digits);
 }
 
+export function btcExact(v, maxDigits = 8) {
+  const n = numOrNull(v);
+  if (n === null) return "—";
+  const body = Math.abs(n).toFixed(maxDigits).replace(/\.?0+$/, "") || "0";
+  return `${n < 0 ? "−" : ""}${body} BTC`;
+}
+
+export function signedBtcExact(v, maxDigits = 8) {
+  const n = numOrNull(v);
+  if (n === null) return "—";
+  const body = Math.abs(n).toFixed(maxDigits).replace(/\.?0+$/, "") || "0";
+  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  return `${sign}${body} BTC`;
+}
+
+export function usdtSigned(v, digits = 2) {
+  const n = numOrNull(v);
+  if (n === null) return "—";
+  const sign = n > 0 ? "+" : n < 0 ? "−" : "";
+  return `${sign}${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} USDT`;
+}
+
+export function fmtUsdtFromBtc(btcVal, rate, { digits = 2, btcDigits = 8, includeBtc = true } = {}) {
+  const b = numOrNull(btcVal);
+  if (b === null) return "—";
+  const r = numOrNull(rate);
+  const bStr = signedBtcExact(b, btcDigits);
+  if (r !== null && r > 0) {
+    const uStr = usdtSigned(b * r, digits);
+    return includeBtc ? `${uStr}（${bStr}）` : uStr;
+  }
+  return bStr;
+}
+
+export function isV2PlanId(planId) {
+  if (typeof planId !== "string") return false;
+  const m = /^daily_r16@(\d+)$/.exec(planId.trim());
+  return Boolean(m && Number(m[1]) >= 5);
+}
+
 export function pct(v, digits = 1) {
   if (!isNum(v)) return "—";
   return v.toFixed(digits) + "%";

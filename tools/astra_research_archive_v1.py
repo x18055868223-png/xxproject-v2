@@ -604,12 +604,15 @@ class Deribit:
                 if self._live_transport:
                     req_bucket = deribit_cooldown.bucket_for_method(path)
                     slot_interval = 0.05 if req_bucket == "general" else (0.15 if is_fg else self.min_book_interval_s)
-                    deribit_cooldown.reserve_slot(
-                        min_interval_s=slot_interval,
-                        priority="foreground" if is_fg else "background",
-                        bucket=req_bucket,
-                        sleep=self._sleep,
-                    )
+                    try:
+                        deribit_cooldown.reserve_slot(
+                            min_interval_s=slot_interval,
+                            priority="foreground" if is_fg else "background",
+                            bucket=req_bucket,
+                            sleep=self._sleep,
+                        )
+                    except deribit_cooldown.DeribitBudgetYieldError as exc:
+                        raise ValueError(f"DERIBIT_BUDGET_YIELD:{exc.wait_ms}ms") from exc
                     if deribit_cooldown.remaining_ms(lane=req_lane) > 0:
                         raise ValueError("DERIBIT_HTTP_429 cooldown active")
                 if not is_fg and self._last_book_mono is not None:

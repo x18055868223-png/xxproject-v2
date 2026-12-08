@@ -1,12 +1,13 @@
 # Unified xxproject Server Release Package (`deploy/xxproject_server`)
 
-Single-commit authoritative release builder, verifier, atomic installer (21 unified `systemd` units, plus optional `astra-execution-coordinator.service` when `--with-execution` is enabled), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
+Single-commit authoritative release builder, verifier, atomic installer (19 unified `systemd` units in V2.3.1 after retiring `astra-hold-reviewer.{service,timer}`, plus optional `astra-execution-coordinator.service` when `--with-execution` is enabled), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
 
-## V2.2 Systemd Units & Lifecycle
-- **Unified units (21)**: 3 persistent daemons (`gexmonitorapi.service`, `astra-signal-producer.service`, `astra-workbench-v20.service`) and 9 timer/oneshot pairs (`astra-deal-runner`, `astra-hold-reviewer`, `astra-dossier-maintenance`, `astra-player-settle`, `astra-research-archive`, `astra-map-data`, `astra-kpf-light`, `astra-log-retention`, `signal-audit-materialize`).
+## V2.3.1 Systemd Units & Lifecycle
+- **Unified units (19)**: 3 persistent daemons (`gexmonitorapi.service`, `astra-signal-producer.service`, `astra-workbench-v20.service`) and 8 timer/oneshot pairs (`astra-deal-runner`, `astra-dossier-maintenance`, `astra-player-settle`, `astra-research-archive`, `astra-map-data`, `astra-kpf-light`, `astra-log-retention`, `signal-audit-materialize`).
+- **Retired P5 units**: `astra-hold-reviewer.{service,timer}` are retired in V2.3.1 (AI holds initial underwriting only; M1/TP85 own post-entry management) and are automatically stopped, disabled, and unlinked during forward upgrade from V2.3.0 (and restored on rollback to V2.3.0).
 - **Execution unit (optional `--with-execution`)**: `astra-execution-coordinator.service` + `astra-workbench-v20.service.d/60-exec-control.conf`.
-- **Retired V2.1 units**: `astra-player-{deal,prewarm,sync,check}.{service,timer}` are stopped, disabled, and removed on V2.2 upgrade (and restored only on V2.1 rollback, subject to unsettled-episode / `--force-active-rollback` safety guards).
-- **Window & hotfix guards**: live root switches refuse edits inside `07:50–08:35 UTC` and `15:50–16:35 UTC` or while `astra-deal-runner.service`, `astra-hold-reviewer.service`, `astra-player-deal.service`, or `astra-player-settle.service` is active unless `--allow-window-override` is passed; `--allow-active-episode-hotfix` is limited to same-generation OPEN-TP hotfixes and blocked across `V2.1 <-> V2.2` boundaries.
+- **Retired V2.1 units**: `astra-player-{deal,prewarm,sync,check}.{service,timer}` are stopped, disabled, and removed on upgrade.
+- **Window & hotfix guards**: live root switches refuse edits inside `07:50–08:35 UTC` and `15:50–16:35 UTC` or while `astra-deal-runner.service`, `astra-hold-reviewer.service` (during upgrade from V2.3.0), `astra-player-deal.service`, or `astra-player-settle.service` is active unless `--allow-window-override` is passed.
 
 ## Commands
 

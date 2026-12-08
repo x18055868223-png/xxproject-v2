@@ -66,7 +66,6 @@ OPTIONAL_EXEC_IMPORT_MODULES = (
     "astra_execution_coordinator_v1",
     "astra_decision_seal_v1",
     "astra_deal_runner_v1",
-    "astra_hold_reviewer_v1",
     "astra_dossier_maintenance_v1",
 )
 
@@ -94,7 +93,6 @@ MANAGED_DAEMON_SERVICES = (
 )
 CORE_TIMERS = frozenset({
     "astra-deal-runner.timer",
-    "astra-hold-reviewer.timer",
     "astra-dossier-maintenance.timer",
     "astra-player-settle.timer",
 })
@@ -102,7 +100,6 @@ CORE_TIMERS = frozenset({
 MANAGED_TIMERS = (
     "astra-deal-runner.timer",
     "astra-dossier-maintenance.timer",
-    "astra-hold-reviewer.timer",
     "astra-kpf-light.timer",
     "astra-log-retention.timer",
     "astra-map-data.timer",

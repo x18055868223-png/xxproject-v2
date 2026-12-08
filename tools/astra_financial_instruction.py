@@ -1,4 +1,4 @@
-"""Request-scoped financial instruction for initial deal and P5 hold verdicts."""
+"""Request-scoped financial instruction for initial deal verdicts (hold-instruction@1 retired in V2.3.1)."""
 import json
 
 try:
@@ -52,7 +52,7 @@ def schema(catalog, *, include_cognitive_notes=False):
         ]}
         m1 = dict(_enum(*sorted(condition.RULES)), description=" ".join(
             f"{rule}: {condition.RULES[rule]}" for rule in sorted(condition.RULES)))
-        conditions = dict(text, description="独立持续承保条件 C。C 的容忍范围用于盘中复核，不能豁免已触发的 M1。")
+        conditions = dict(text, description="独立承保条件 C（入场冻结并留痕，供客观证据对照与事后归因；持仓期间由 M1 机械止损与 TP 止盈接管，无 AI 盘中复核或主动退出）。")
         branches.append(_object(action=_enum("Accept"), candidate=_enum(*sorted(catalog)),
                                 m1=m1, ard=ard, conditions=conditions,
                                 strongest_counter=text, rationale=text, **extra))
@@ -95,7 +95,12 @@ def request_body(request):
 
 def post_response(request, key, timeout, idle_timeout=None, on_partial=None, *, receipt_clock=None):
     """One POST. The provider's final snapshot contains the full reasoning and output inventory."""
-    body = hold_request_body(request) if request.get("verdict_interface") == HOLD_INTERFACE else request_body(request)
+    if request.get("verdict_interface") == HOLD_INTERFACE:
+        raise DeliveryError(
+            "HOLD_REVIEW_RETIRED",
+            "P5 active AI hold review (hold-instruction@1) is retired; M1/TP manage open positions.",
+        )
+    body = request_body(request)
     return transport.stream_responses(
         endpoint=request["endpoint"],
         api_key=key,

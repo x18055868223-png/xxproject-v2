@@ -221,12 +221,19 @@ def test_deribit_reserve_slot_foreground_never_queues_behind_background(tmp_path
         cd_file, min_interval_s=0.0, priority="foreground", yield_bg_ms=2_500, now_ms=50_150, sleep=fg_waits.append
     )
     assert w_quote1 == 0.0 and w_quote2 == 0.0 and fg_waits == []
-    # Foreground instrument/discovery calls only enforce 0.08s spacing, never background backlog.
-    w_inst1 = deribit_cooldown.reserve_slot(
+    # Once the 2-token A1 permanent foreground reserve is exhausted in front of 10 queued BG slots,
+    # a 3rd A1 foreground call strictly respects bucket capacity instead of overdrawing!
+    w_overdraft = deribit_cooldown.reserve_slot(
         cd_file, min_interval_s=0.08, priority="foreground", yield_bg_ms=2_000, now_ms=50_200, sleep=fg_waits.append
     )
+    assert w_overdraft > 0.0
+    # When A1 tokens are available, foreground calls only enforce 0.08s spacing (never BG queue).
+    cd_file_fg = tmp_path / "deribit_cooldown_fg.json"
+    w_inst1 = deribit_cooldown.reserve_slot(
+        cd_file_fg, min_interval_s=0.08, priority="foreground", yield_bg_ms=2_000, now_ms=50_200, sleep=fg_waits.append
+    )
     w_inst2 = deribit_cooldown.reserve_slot(
-        cd_file, min_interval_s=0.08, priority="foreground", yield_bg_ms=2_000, now_ms=50_210, sleep=fg_waits.append
+        cd_file_fg, min_interval_s=0.08, priority="foreground", yield_bg_ms=2_000, now_ms=50_210, sleep=fg_waits.append
     )
     assert w_inst1 == 0.0
     assert abs(w_inst2 - 0.07) < 1e-6

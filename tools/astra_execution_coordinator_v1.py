@@ -641,6 +641,68 @@ class DeribitRestAdapter:
         self.last_rpc_rtt_ms: int | None = None
         self._spec_cache: dict[str, InstrumentSpec] = {}
         self._book_cache: dict[str, tuple[int, BookQuote | None, Decimal]] = {}
+        # Subaccount Pool A2 (auth public/get_order_book: 1 req/s, burst 5 -> cap 4.0, refill 0.80/s)
+        # and conservative unauth fallback (SHADOW_ONLY: cap 2.0, refill 0.50/s) + Pool B chart spacing.
+        self._book_bucket_lock = threading.Lock()
+        self._a2_milli: int = 4_000
+        self._a2_ts_ms: int = 0
+        self._shadow_a1_milli: int = 2_000
+        self._shadow_a1_ts_ms: int = 0
+        self._general_last_mono: float = 0.0
+        self._force_book_pacing: bool = False
+        self._sleep_fn: Callable[[float], None] = time.sleep
+        self.last_index_chart_error: str | None = None
+        self.a2_book_wait_count: int = 0
+        self.a2_book_wait_ms_total: int = 0
+
+    def _reserve_book_tokens(self, tokens: int, *, authenticated: bool, max_wait_s: float = 6.0) -> float:
+        """Reserve 1 or 2 order-book tokens atomically so paired legs stay within <1.5s skew."""
+        if self._http_fn is not None and not self._force_book_pacing:
+            return 0.0
+        cost_milli = max(1, int(tokens)) * 1_000
+        cap_milli = 4_000 if authenticated else 2_000
+        refill_per_s = 800 if authenticated else 500
+        if cost_milli > cap_milli:
+            cost_milli = cap_milli
+        cap_wait_ms = int(round(max(0.5, float(max_wait_s)) * 1000.0))
+        with self._book_bucket_lock:
+            now_ms = int(time.monotonic() * 1000)
+            cur_milli = self._a2_milli if authenticated else self._shadow_a1_milli
+            cur_ts = self._a2_ts_ms if authenticated else self._shadow_a1_ts_ms
+            if cur_ts <= 0:
+                cur_milli = cap_milli
+                cur_ts = now_ms
+            elif now_ms > cur_ts:
+                gained = ((now_ms - cur_ts) * refill_per_s) // 1000
+                cur_milli = min(cap_milli, cur_milli + gained)
+                cur_ts = now_ms
+            wait_ms = (
+                ((cost_milli - cur_milli) * 1000 + refill_per_s - 1) // refill_per_s
+                if cur_milli < cost_milli
+                else 0
+            )
+            granted_ms = max(now_ms, cur_ts) + wait_ms
+            eff_wait_ms = max(0, granted_ms - now_ms)
+            if eff_wait_ms > cap_wait_ms:
+                raise VenueTransportError(
+                    "a2_budget_yield" if authenticated else "a1_shadow_budget_yield",
+                    f"book token bucket wait {eff_wait_ms}ms exceeds {cap_wait_ms}ms",
+                )
+            gained_at_grant = ((granted_ms - cur_ts) * refill_per_s) // 1000 if granted_ms > cur_ts else 0
+            new_milli = max(0, min(cap_milli, cur_milli + gained_at_grant) - cost_milli)
+            if authenticated:
+                self._a2_milli = new_milli
+                self._a2_ts_ms = granted_ms
+            else:
+                self._shadow_a1_milli = new_milli
+                self._shadow_a1_ts_ms = granted_ms
+            if eff_wait_ms > 0:
+                self.a2_book_wait_count += 1
+                self.a2_book_wait_ms_total += eff_wait_ms
+        if eff_wait_ms > 0:
+            self._sleep_fn(eff_wait_ms / 1000.0)
+            return eff_wait_ms / 1000.0
+        return 0.0
 
     def set_abort_check(self, fn: Callable[[], bool] | None) -> None:
         self._abort_check = fn
@@ -927,7 +989,23 @@ class DeribitRestAdapter:
         *,
         timeout_s: float = 3.0,
     ) -> tuple[tuple[int, Decimal], ...] | None:
-        """Bounded short-timeout index chart query isolated from private order keepalive socket."""
+        """Bounded short-timeout Pool B index chart query isolated from private keepalive socket."""
+        self.last_index_chart_error = None
+        # Light intra-process Pool B spacing (>=100ms) so retries never burst.
+        wait_g = 0.0
+        with self._book_bucket_lock:
+            now_m = time.monotonic()
+            if self._general_last_mono > 0.0:
+                rem_g = (self._general_last_mono + 0.10) - now_m
+                if rem_g > 0.0:
+                    wait_g = rem_g
+                    self._general_last_mono = now_m + rem_g
+                else:
+                    self._general_last_mono = now_m
+            else:
+                self._general_last_mono = now_m
+        if wait_g > 0.0:
+            self._sleep_fn(wait_g)
         qs = urlencode({"index_name": index_name, "range": range_name})
         path = f"{self._base_path}/api/v2/public/get_index_chart_data?{qs}"
         conn: http.client.HTTPSConnection | None = None
@@ -941,12 +1019,24 @@ class DeribitRestAdapter:
             conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
             resp = conn.getresponse()
             raw_bytes = resp.read()
+            if resp.status == 429:
+                self.last_index_chart_error = "http_429"
+                return None
             if resp.status >= 400:
+                self.last_index_chart_error = f"http_{resp.status}"
                 return None
             payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            if isinstance(payload, Mapping) and isinstance(payload.get("error"), Mapping):
+                err = payload["error"]
+                if err.get("code") == 10028 or "too_many_requests" in str(err.get("message") or "").lower():
+                    self.last_index_chart_error = "rpc_10028"
+                else:
+                    self.last_index_chart_error = f"rpc_{err.get('code') or 'error'}"
+                return None
             result = payload.get("result") if isinstance(payload, Mapping) else None
             rows = result.get("data") if isinstance(result, Mapping) else result
             if not isinstance(rows, list):
+                self.last_index_chart_error = "invalid_payload"
                 return None
             pts: list[tuple[int, Decimal]] = []
             for row in rows:
@@ -957,7 +1047,8 @@ class DeribitRestAdapter:
                 if ts is not None and px is not None and px > ZERO:
                     pts.append((ts, px))
             return tuple(pts)
-        except Exception:
+        except Exception as exc:
+            self.last_index_chart_error = type(exc).__name__
             return None
         finally:
             if conn is not None:
@@ -1128,8 +1219,22 @@ class DeribitRestAdapter:
             self._book_cache[inst] = (fetched_ms, book, idx_px)
             return book
 
+        def _is_book_cached(inst: str, now_check_ms: int) -> bool:
+            if book_max_age_ms <= 0:
+                return False
+            cached = self._book_cache.get(inst)
+            return cached is not None and 0 <= (now_check_ms - cached[0]) <= book_max_age_ms
+
         def _fetch_books() -> None:
             nonlocal short_book, long_book
+            chk_now = int(time.time() * 1000)
+            uncached_n = sum(
+                1
+                for inst in (short_instrument, long_instrument)
+                if inst and not _is_book_cached(inst, chk_now)
+            )
+            if uncached_n > 0:
+                self._reserve_book_tokens(uncached_n, authenticated=book_priv)
             if short_instrument:
                 try:
                     short_book = _fetch_one_book(short_instrument)
@@ -1982,63 +2087,13 @@ def _scan_episode_events(
                 read_error = read_error or f"event_parse_error:{p.name}:{exc}"
                 continue
 
-        rev_candidates: list[tuple[int, str, Mapping[str, Any], str, str, str | None, str | None, dict[str, Any]]] = []
-        unverified_revs: list[tuple[int, str, Mapping[str, Any], dict[str, Any]]] = []
+        # P5 active AI hold review / AI_REVOKE authorization retired in V2.3.1.
+        # Record historical review metadata for audit visibility only; never grant live revoke authority.
         for ev_ts, fname, ev in ai_revoke_rows:
-            ok_auth, norm_act, auth_scope, auth_exec_ep, auth_csha, auth_meta = _authorize_revoke_event_for_hand_detailed(
-                ev,
-                dossier_id=dossier_id,
-                hand_id=hand_id,
-                p5_episode_id=p5_episode_id,
-                condition_sha256=condition_sha256,
-                cond_triggered=any(recorded <= ev_ts for _, _, recorded in mechanical_checks),
-                side=side,
-                short_strike_usd=short_strike_usd,
-                expiry_ms=expiry_ms,
-                frozen_c_ids=frozen_c_ids,
-                hand_dir=hand_dir,
-                direct_sealed=direct_sealed,
-            )
-            rbody = ev.get("body") if isinstance(ev.get("body"), Mapping) else {}
-            if ok_auth:
-                rev_candidates.append((ev_ts, fname, ev, norm_act, auth_scope, auth_exec_ep, auth_csha, auth_meta))
-                latest_valid_review_ts = max(latest_valid_review_ts, ev_ts)
-                latest_ev_ok_key = max(latest_ev_ok_key, (ev_ts, fname))
-                latest_p5_review = max(latest_p5_review, (ev_ts, fname, "AI_REVOKE", None))
-            else:
-                unverified_revs.append((ev_ts, fname, ev, auth_meta))
-                if (
-                    rbody.get("new_qualified_data_present") is False
-                    or rbody.get("evidence_status") == "EVIDENCE_UNAVAILABLE"
-                ):
-                    latest_ev_unavail_key = max(latest_ev_unavail_key, (ev_ts, fname))
-                fail_st = str(auth_meta.get("fail_reason") or rbody.get("unverified_reason") or "unverified_revoke")
-                latest_p5_review = max(latest_p5_review, (ev_ts, fname, "AI_REVOKE", fail_st))
+            latest_p5_review = max(latest_p5_review, (ev_ts, fname, "AI_REVOKE", "retired_no_live_authority"))
 
-        if rev_candidates:
-            _, _, last_rev, norm_act, auth_scope, auth_exec_ep, auth_csha, auth_meta = max(
-                rev_candidates, key=lambda item: (item[0], item[1])
-            )
-            rbody = last_rev.get("body") if isinstance(last_rev.get("body"), Mapping) else {}
-            revoked = True
-            rev_id = str(rbody.get("review_id") or "")
-            rev_act = norm_act
-            rev_auth_scope = auth_scope
-            rev_exec_ep_id = auth_exec_ep
-            rev_cond_sha = auth_csha
-            rev_es_fill_ms = auth_meta.get("es_fill_at_ms")
-            rev_touch_ts_ms = auth_meta.get("touch_ts_ms")
-            rev_touch_px = auth_meta.get("touch_price_usd")
-            rev_ev_verified = bool(auth_meta.get("evidence_verified", False))
-            rev_at = _opt_int_ms(last_rev.get("decided_at_ms")) or _opt_int_ms(last_rev.get("recorded_at_ms")) or 0
-        elif unverified_revs:
-            revoked = True
-            unverified_rev_act = "REVOKE_UNVERIFIED_ATTRIBUTION"
-            rev_auth_scope = "UNVERIFIED"
-
-    is_verified_revoke = bool(revoked and rev_act in {"REVOKE_ALIGNED", "REVOKE_DISCRETIONARY"})
-    hold_llm_unavail = bool(not is_verified_revoke and latest_fail_ts > latest_valid_review_ts)
-    hold_ev_unavail = bool(not is_verified_revoke and latest_ev_unavail_key > latest_ev_ok_key)
+    hold_llm_unavail = False
+    hold_ev_unavail = False
     last_rev_ts, _, last_rev_kind, last_fail_stage = latest_p5_review
     return {
         "revoked": revoked,
@@ -3014,16 +3069,96 @@ def _merge_m1_alerts(ep: EpisodeState, uncheckable_state: Mapping[str, Any] | No
     return alerts
 
 
+def _compute_m1_grid_stats(
+    grid_log: Mapping[str, Any] | None,
+    *,
+    ep: EpisodeState | None = None,
+    uncheckable_state: Mapping[str, Any] | None = None,
+    awaiting_finalization: Sequence[int] = (),
+) -> dict[str, Any]:
+    checks_map = grid_log.get("checks") if isinstance(grid_log, Mapping) and isinstance(grid_log.get("checks"), Mapping) else {}
+    checked_ok = 0
+    triggered = 0
+    uncheckable_logged = 0
+    awaiting_logged = 0
+    for row in checks_map.values():
+        if not isinstance(row, Mapping):
+            continue
+        st = str(row.get("status") or "")
+        if st == "not_triggered":
+            checked_ok += 1
+        elif st == "triggered":
+            triggered += 1
+        elif st == "uncheckable":
+            uncheckable_logged += 1
+        elif st == "awaiting_finalization":
+            awaiting_logged += 1
+    active_uncheckable = (
+        len(list(uncheckable_state.get("due_checkpoints") or ()))
+        if (uncheckable_state and (ep is None or (not ep.short_liability_cleared and not ep.cashflow_settled and ep.m1_triggered_at_ms is None)))
+        else 0
+    )
+    eff_uncheckable = max(active_uncheckable, uncheckable_logged if (ep is None or not ep.short_liability_cleared) else 0)
+    eff_awaiting = max(len(awaiting_finalization), awaiting_logged if (ep is None or not ep.short_liability_cleared) else 0)
+    hist_cps = set(grid_log.get("historical_uncheckable_cps") or ()) if isinstance(grid_log, Mapping) else set()
+    if uncheckable_state:
+        for cp in (uncheckable_state.get("due_checkpoints") or ()):
+            if isinstance(cp, int):
+                hist_cps.add(cp)
+    stopped_reason = grid_log.get("stopped_reason") if isinstance(grid_log, Mapping) else None
+    stopped_at_ms = grid_log.get("stopped_at_ms") if isinstance(grid_log, Mapping) else None
+    if not stopped_reason and ep is not None:
+        if ep.m1_triggered_at_ms is not None:
+            stopped_reason = "m1_triggered"
+        elif ep.cashflow_settled:
+            stopped_reason = "cashflow_settled"
+        elif ep.short_liability_cleared:
+            stopped_reason = "short_liability_cleared"
+        elif ep.exit_latched:
+            stopped_reason = "exit_latched"
+    due_total = len(checks_map)
+    if ep is not None and ep.m1_entry_at_ms is not None and ep.m1_last_checked_at_ms is not None:
+        iv = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
+        first_cp = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000
+        if ep.m1_last_checked_at_ms >= first_cp:
+            inferred_checked = ((ep.m1_last_checked_at_ms - first_cp) // iv) + 1
+            if ep.m1_triggered_at_ms is not None:
+                triggered = max(triggered, 1)
+                checked_ok = max(checked_ok, max(0, inferred_checked - 1))
+            else:
+                checked_ok = max(checked_ok, inferred_checked)
+    due_total = max(due_total, checked_ok + triggered + eff_uncheckable + eff_awaiting)
+    return {
+        "due_total": int(due_total),
+        "checked_ok": int(checked_ok),
+        "triggered": int(triggered),
+        "uncheckable": int(eff_uncheckable),
+        "awaiting_finalization": int(eff_awaiting),
+        "poll_attempts": int((grid_log or {}).get("poll_attempts") or 0),
+        "retry_polls": int((grid_log or {}).get("retry_polls") or 0),
+        "historical_uncheckable_count": len(hist_cps),
+        "stopped_reason": stopped_reason,
+        "stopped_at_ms": stopped_at_ms,
+    }
+
+
 def _build_m1_status_block(
     ep: EpisodeState,
     uncheckable_state: Mapping[str, Any] | None,
     *,
     spot_usd: Decimal | None = None,
+    grid_log: Mapping[str, Any] | None = None,
+    maturing_checkpoints: Sequence[int] = (),
+    awaiting_finalization: Sequence[int] = (),
+    finalize_buffer_ms: int = 120_000,
+    carry_forward_grace_ms: int = 180_000,
+    history_file: str | None = None,
 ) -> dict[str, Any]:
     if ep.m1_triggered_at_ms is not None:
         m1_health = "TRIGGERED"
     elif (
         ep.short_liability_cleared
+        or ep.cashflow_settled
         or ep.m1_invalidation not in {"new_entry", "entry_not_returned"}
         or ep.m1_entry_at_ms is None
     ):
@@ -3032,22 +3167,38 @@ def _build_m1_status_block(
         m1_health = "UNCHECKABLE_PERSISTENT"
     elif uncheckable_state:
         m1_health = "UNCHECKABLE_TRANSIENT"
+    elif awaiting_finalization:
+        m1_health = "AWAITING_FINALIZATION"
     else:
         m1_health = "OK"
+    stats = _compute_m1_grid_stats(
+        grid_log,
+        ep=ep,
+        uncheckable_state=uncheckable_state,
+        awaiting_finalization=awaiting_finalization if m1_health != "INACTIVE" else (),
+    )
     block: dict[str, Any] = {
         "invalidation": ep.m1_invalidation,
         "check_interval_ms": ep.m1_check_interval_ms,
+        "finalize_buffer_ms": int(finalize_buffer_ms),
+        "carry_forward_grace_ms": int(carry_forward_grace_ms),
         "entry_at_ms": ep.m1_entry_at_ms,
         "entry_index_usd": dec_str(ep.m1_entry_index_usd),
         "last_checked_at_ms": ep.m1_last_checked_at_ms,
         "triggered_at_ms": ep.m1_triggered_at_ms,
         "health": m1_health,
+        "grid_stats": stats,
+        "had_historical_uncheckable": bool(stats["historical_uncheckable_count"] > 0),
+        "maturing_checkpoints": list(maturing_checkpoints) if m1_health not in {"INACTIVE", "TRIGGERED"} else [],
+        "awaiting_finalization_checkpoints": list(awaiting_finalization) if m1_health not in {"INACTIVE", "TRIGGERED"} else [],
     }
+    if history_file:
+        block["history_file"] = history_file
     if spot_usd is not None and spot_usd > ZERO and ep.short_strike_usd > ZERO:
         outside = (spot_usd > ep.short_strike_usd) if ep.side == "put" else (spot_usd < ep.short_strike_usd)
         block["auxiliary_spot_usd"] = dec_str(spot_usd)
         block["auxiliary_spot_outside_short"] = bool(outside)
-    if uncheckable_state and ep.m1_triggered_at_ms is None and not ep.short_liability_cleared:
+    if uncheckable_state and ep.m1_triggered_at_ms is None and not ep.short_liability_cleared and not ep.cashflow_settled:
         block["uncheckable"] = {
             "since_ms": uncheckable_state.get("since_ms"),
             "last_at_ms": uncheckable_state.get("last_at_ms"),
@@ -3068,6 +3219,7 @@ def _build_settled_summary(
     updated_at_ms: int,
     orders_submitted: int = 0,
     entry_diag: Mapping[str, Any] | None = None,
+    m1_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry_blk = hist_ledger["entry"]
     acct_blk = hist_ledger["accounting"]
@@ -3120,6 +3272,7 @@ def _build_settled_summary(
         "inventory_cleared": ep_hist.inventory_cleared,
         "cashflow_settled": ep_hist.cashflow_settled,
         "entry_spot_usd": dec_str(ep_hist.entry_spot_usd),
+        "m1_summary": dict(m1_summary) if isinstance(m1_summary, Mapping) else None,
     }
 
 
@@ -3198,17 +3351,27 @@ class ExecutionCoordinator:
         self._idle_fast_scan_interval_ms: int = 2_000
         self._m1_fetch_timeout_s: float = 3.0
         self._m1_retry_cooldown_ms: int = 15_000
-        self._m1_bar_finalize_ms: int = 65_000
+        # Deribit public/get_index_chart_data has no published finalization SLA; live R16 probe
+        # reached 74s before settling. Wait 120s before adjudicating any minute bar, and keep
+        # exact carry-forward bars (px == prev_minute) provisional up to 180s to prevent poisoning.
+        self._m1_bar_finalize_ms: int = 120_000
+        self._m1_carry_forward_grace_ms: int = 180_000
         self._m1_last_failed_fetch: dict[str, int] = {}
         self._m1_consecutive_failures: dict[str, int] = {}
         self._m1_force_range_2d: dict[str, bool] = {}
         self._m1_last_evidence_sig: dict[str, tuple[Any, ...]] = {}
         self._m1_last_evidence_at_ms: dict[str, int] = {}
+        self._m1_last_pending_sig: dict[str, tuple[Any, ...]] = {}
+        self._m1_last_pending_at_ms: dict[str, int] = {}
         self._m1_inflight_fetch: dict[str, dict[str, Any]] = {}
         self._m1_point_cache: dict[str, dict[int, Decimal]] = {}
         self._m1_provisional_ts: dict[str, set[int]] = {}
         self._m1_point_conflicts: dict[str, list[tuple[int, Decimal]]] = {}
         self._m1_uncheckable_state: dict[str, dict[str, Any]] = {}
+        self._m1_grid_logs: dict[str, dict[str, Any]] = {}
+        self._m1_maturing_checkpoints: dict[str, list[int]] = {}
+        self._m1_awaiting_finalization: dict[str, list[int]] = {}
+        self._m1_exported_history_files: set[str] = set()
         self._m1_persistent_gap_ms: int = 60_000
         self._events_dir_fast_cache: dict[tuple[Any, ...], tuple[tuple[Any, ...], bool]] = {}
         self._evidence = CriticalEventEvidenceRecorder(self.status_path.parent / "evidence")
@@ -3303,19 +3466,191 @@ class ExecutionCoordinator:
             self._m1_uncheckable_state[episode_id] = persisted
         return persisted
 
-    def _clear_ep_m1_runtime(self, episode_id: str, *, clear_persisted: bool = False) -> None:
+    def _get_m1_grid_log(self, episode_id: str) -> dict[str, Any]:
+        cached = self._m1_grid_logs.get(episode_id)
+        if cached is not None:
+            return cached
+        loaded = self.store.load_m1_grid_log(episode_id)
+        self._m1_grid_logs[episode_id] = loaded
+        return loaded
+
+    def _record_m1_grid_checkpoint(
+        self,
+        ep: EpisodeState,
+        check_at_ms: int,
+        *,
+        status: str,
+        now_ms: int,
+        index_price_usd: float | None = None,
+        gap_kind: str | None = None,
+        reason: str | None = None,
+        chart_range: str | None = None,
+    ) -> None:
+        log = self._get_m1_grid_log(ep.episode_id)
+        key = str(int(check_at_ms))
+        prev = log["checks"].get(key)
+        is_retry = prev is not None and prev.get("status") in {"uncheckable", "awaiting_finalization"}
+        first_at = int(prev["first_attempt_ms"]) if (prev and isinstance(prev.get("first_attempt_ms"), int)) else int(now_ms)
+        retry_cnt = int(prev.get("retry_count") or 0) + (1 if is_retry else 0) if prev else 0
+        dist_usd: float | None = None
+        if index_price_usd is not None and ep.short_strike_usd > ZERO:
+            short_f = float(ep.short_strike_usd)
+            dist_usd = round((index_price_usd - short_f) if ep.side == "put" else (short_f - index_price_usd), 4)
+        row: dict[str, Any] = {
+            "check_at_ms": int(check_at_ms),
+            "status": status,
+            "first_attempt_ms": first_at,
+            "last_attempt_ms": int(now_ms),
+            "resolved_at_ms": int(now_ms) if status in {"not_triggered", "triggered"} else None,
+            "retry_count": retry_cnt,
+            "index_price_usd": round(float(index_price_usd), 6) if index_price_usd is not None else (prev.get("index_price_usd") if prev else None),
+            "short_strike_usd": float(ep.short_strike_usd),
+            "distance_usd": dist_usd if dist_usd is not None else (prev.get("distance_usd") if prev else None),
+            "gap_kind": gap_kind if status in {"uncheckable", "awaiting_finalization"} else None,
+            "reason": reason if status in {"uncheckable", "awaiting_finalization"} else None,
+            "chart_range": chart_range or (prev.get("chart_range") if prev else None),
+            "had_uncheckable": bool((prev or {}).get("had_uncheckable")) or status == "uncheckable",
+        }
+        log["checks"][key] = row
+        if status == "uncheckable" and int(check_at_ms) not in log["historical_uncheckable_cps"]:
+            log["historical_uncheckable_cps"].append(int(check_at_ms))
+            log["historical_uncheckable_cps"].sort()
+
+    def _export_m1_history_snapshot(
+        self,
+        ep: EpisodeState,
+        *,
+        now_ms: int,
+        stopped_reason: str | None = None,
+    ) -> str | None:
+        """Write compact 0o644 M1 grid-check & finalized bar history readable by dossier maintenance and Workbench."""
+        ep_id = ep.episode_id
+        dst = self.status_path.parent / "m1_history" / f"{ep_id}.json"
+        log = self._get_m1_grid_log(ep_id)
+        if (
+            log.get("stopped_reason")
+            and (stopped_reason or ep.short_liability_cleared)
+            and not ep.cashflow_settled
+            and dst.is_file()
+        ):
+            self._m1_exported_history_files.add(ep_id)
+            return f"m1_history/{ep_id}.json"
+        if stopped_reason and not log.get("stopped_reason"):
+            log["stopped_reason"] = stopped_reason
+            log["stopped_at_ms"] = int(now_ms)
+            self.store.save_m1_grid_log(ep_id, log)
+        bars_map = self._m1_point_cache.get(ep_id)
+        conflicts_list = self._m1_point_conflicts.get(ep_id)
+        prov_set = self._m1_provisional_ts.get(ep_id)
+        if bars_map is None:
+            bars_map, conflicts_list, prov_set = self.store.load_m1_bar_state_with_provisional(ep_id)
+        uncheck = self._get_m1_uncheckable_state(ep_id)
+        stats = _compute_m1_grid_stats(
+            log,
+            ep=ep,
+            uncheckable_state=uncheck,
+            awaiting_finalization=self._m1_awaiting_finalization.get(ep_id, ()),
+        )
+        checks_sorted = [
+            log["checks"][k]
+            for k in sorted(log["checks"], key=lambda x: int(x) if str(x).isdigit() else 0)
+        ]
+        if not checks_sorted and not bars_map and not stopped_reason:
+            return None
+        payload = {
+            "schema": "astra_m1_grid_history@1.0.0",
+            "episode_id": ep_id,
+            "hand_id": ep.hand_id,
+            "dossier_id": ep.dossier_id,
+            "side": ep.side,
+            "short_instrument": ep.short_instrument,
+            "long_instrument": ep.long_instrument,
+            "short_strike_usd": dec_str(ep.short_strike_usd),
+            "long_strike_usd": dec_str(ep.long_strike_usd),
+            "expiry_ms": ep.expiry_ms,
+            "invalidation": ep.m1_invalidation,
+            "check_interval_ms": ep.m1_check_interval_ms,
+            "finalize_buffer_ms": int(self._m1_bar_finalize_ms),
+            "carry_forward_grace_ms": int(self._m1_carry_forward_grace_ms),
+            "entry_at_ms": ep.m1_entry_at_ms,
+            "entry_index_usd": dec_str(ep.m1_entry_index_usd),
+            "last_checked_at_ms": ep.m1_last_checked_at_ms,
+            "triggered_at_ms": ep.m1_triggered_at_ms,
+            "short_liability_cleared": bool(ep.short_liability_cleared),
+            "cashflow_settled": bool(ep.cashflow_settled),
+            "updated_at_ms": int(now_ms),
+            "grid_stats": stats,
+            "had_historical_uncheckable": bool(stats["historical_uncheckable_count"] > 0),
+            "checks": checks_sorted,
+            "bar_count": len(bars_map or {}),
+            "provisional_count": len(prov_set or ()),
+            "conflict_count": len(conflicts_list or ()),
+            "bars": [
+                [int(ts), dec_str(px)]
+                for ts, px in sorted((bars_map or {}).items())
+                if ts not in (prov_set or set())
+            ],
+            "conflicts": [
+                [int(ts), dec_str(px)]
+                for ts, px in sorted((conflicts_list or ()), key=lambda p: (int(p[0]), str(p[1])))
+            ],
+        }
+        try:
+            hist_dir = self.status_path.parent / "m1_history"
+            hist_dir.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                try:
+                    os.chmod(hist_dir, 0o755)
+                except OSError:
+                    pass
+            dst = hist_dir / f"{ep_id}.json"
+            tmp = hist_dir / f".{ep_id}.json.tmp"
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            tmp.write_bytes(raw)
+            if os.name != "nt":
+                try:
+                    os.chmod(tmp, 0o644)
+                except OSError:
+                    pass
+            os.replace(tmp, dst)
+            self._m1_exported_history_files.add(ep_id)
+            return f"m1_history/{ep_id}.json"
+        except OSError:
+            return None
+
+    def _clear_ep_m1_runtime(
+        self,
+        episode_id: str,
+        *,
+        clear_persisted: bool = False,
+        ep: EpisodeState | None = None,
+        now_ms: int | None = None,
+        stopped_reason: str | None = None,
+    ) -> None:
+        if ep is not None and stopped_reason:
+            self._export_m1_history_snapshot(
+                ep,
+                now_ms=int(now_ms if now_ms is not None else time.time() * 1000),
+                stopped_reason=stopped_reason,
+            )
         self._m1_inflight_fetch.pop(episode_id, None)
         self._m1_last_failed_fetch.pop(episode_id, None)
         self._m1_consecutive_failures.pop(episode_id, None)
         self._m1_force_range_2d.pop(episode_id, None)
         self._m1_last_evidence_sig.pop(episode_id, None)
         self._m1_last_evidence_at_ms.pop(episode_id, None)
+        self._m1_last_pending_sig.pop(episode_id, None)
+        self._m1_last_pending_at_ms.pop(episode_id, None)
+        self._m1_maturing_checkpoints.pop(episode_id, None)
+        self._m1_awaiting_finalization.pop(episode_id, None)
         self._m1_point_cache.pop(episode_id, None)
         self._m1_provisional_ts.pop(episode_id, None)
         self._m1_point_conflicts.pop(episode_id, None)
         self._m1_uncheckable_state.pop(episode_id, None)
         if clear_persisted:
+            # Keep m1_grid_log:<ep> persisted for settled ledger audit; clear transient uncheckable & raw cache.
             self.store.clear_m1_bar_cache(episode_id)
+            self._m1_grid_logs.pop(episode_id, None)
 
     def _mark_m1_uncheckable(
         self,
@@ -3330,7 +3665,9 @@ class ExecutionCoordinator:
         prev = self._get_m1_uncheckable_state(ep.episode_id)
         first_at = int(prev["first_at_ms"]) if (prev and isinstance(prev.get("first_at_ms"), int)) else t_now
         count = (int(prev["consecutive_failures"]) + 1) if prev else 1
-        due_age = (t_now - int(due[0])) if due else 0
+        # Measure overdue age past the bar's finalization eligibility boundary, not raw minute close,
+        # so the very first transient miss at due[0] + _m1_bar_finalize_ms stays UNCHECKABLE_TRANSIENT.
+        due_age = max(0, t_now - (int(due[0]) + self._m1_bar_finalize_ms)) if due else 0
         persistent = bool(
             (count >= 2 and (t_now - first_at) >= self._m1_persistent_gap_ms)
             or due_age >= (2 * self._m1_persistent_gap_ms)
@@ -3414,6 +3751,13 @@ class ExecutionCoordinator:
             else:
                 disk_pruned = True
 
+        # Pre-index all valid 60s bars in raw_points (including t <= m1_entry_at_ms, e.g. bar before first_cp)
+        # so exact carry-forward (px[t] == px[t - 60s]) is detected on bar #0 as well.
+        raw_minute_px: dict[int, Decimal] = {}
+        for ts, px in raw_points:
+            if ts % 60_000 == 0 and (ts + 5_000) <= obs_server_ms and px.is_finite() and px > ZERO:
+                raw_minute_px.setdefault(ts, px)
+
         off_grid: list[tuple[int, Decimal]] = []
         dirty = disk_pruned
         seen_in_batch: dict[int, Decimal] = {}
@@ -3426,14 +3770,25 @@ class ExecutionCoordinator:
                 continue
             if ts <= ep.m1_entry_at_ms or ts >= ep.expiry_ms or (ts + 5_000) > obs_server_ms:
                 continue
-            finalized_now = (ts + self._m1_bar_finalize_ms) <= obs_server_ms
+            age_ms = obs_server_ms - ts
+            prev_min_px = raw_minute_px.get(ts - 60_000)
+            if prev_min_px is None:
+                prev_min_px = staged_bars.get(ts - 60_000)
+            is_carry_forward = prev_min_px is not None and float(px) == float(prev_min_px)
+            finalized_now = (age_ms >= self._m1_bar_finalize_ms) and (
+                (not is_carry_forward) or age_ms >= self._m1_carry_forward_grace_ms
+            )
             batch_first = seen_in_batch.get(ts)
             if batch_first is not None:
                 if float(batch_first) != float(px):
-                    k = (ts, float(px))
-                    if k not in conflict_keys:
-                        conflict_keys.add(k)
-                        staged_conflicts.append((ts, px))
+                    for c_px in (batch_first, px):
+                        k = (ts, float(c_px))
+                        if k not in conflict_keys:
+                            conflict_keys.add(k)
+                            staged_conflicts.append((ts, c_px))
+                            dirty = True
+                    if ts in staged_prov:
+                        staged_prov.discard(ts)
                         dirty = True
                 continue
             seen_in_batch[ts] = px
@@ -3463,8 +3818,22 @@ class ExecutionCoordinator:
         self._m1_provisional_ts[ep_id] = staged_prov
         self._m1_point_conflicts[ep_id] = staged_conflicts
 
-        merged = [(ts, float(px)) for ts, px in sorted(staged_bars.items()) if (ts + 5_000) <= obs_server_ms]
-        merged.extend((ts, float(px)) for ts, px in staged_conflicts if (ts + 5_000) <= obs_server_ms)
+        # Strictly exclude provisional minute bars from mechanical M1 adjudication & clock advancement.
+        # Conflicting timestamps expose every distinct observed price so duplicate detection fails closed.
+        conflict_ts = {c_ts for c_ts, _ in staged_conflicts}
+        merged: list[tuple[int, float]] = [
+            (ts, float(px))
+            for ts, px in sorted(staged_bars.items())
+            if (ts not in staged_prov and (ts + self._m1_bar_finalize_ms) <= obs_server_ms)
+            or (ts in conflict_ts and (ts + 5_000) <= obs_server_ms)
+        ]
+        merged_keys = set(merged)
+        for ts, px in staged_conflicts:
+            if (ts + 5_000) <= obs_server_ms:
+                pair = (ts, float(px))
+                if pair not in merged_keys:
+                    merged_keys.add(pair)
+                    merged.append(pair)
         merged.extend((ts, float(px)) for ts, px in off_grid)
         merged.sort(key=lambda pair: pair[0])
         return merged
@@ -3487,10 +3856,31 @@ class ExecutionCoordinator:
             or ep.m1_entry_index_usd is None
             or ep.m1_entry_index_usd <= ZERO
         ):
-            self._clear_ep_m1_runtime(
-                ep.episode_id,
-                clear_persisted=bool(ep.cashflow_settled or ep.short_liability_cleared),
+            stop_why = (
+                "m1_triggered" if ep.m1_triggered_at_ms is not None
+                else "cashflow_settled" if ep.cashflow_settled
+                else "short_liability_cleared" if ep.short_liability_cleared
+                else "exit_latched" if ep.exit_latched
+                else None
             )
+            if ep.short_liability_cleared and not ep.cashflow_settled:
+                # Stop active polling & clear transient uncheckable, but keep finalized bars & grid log until settlement.
+                self.store.clear_m1_uncheckable_state(ep.episode_id)
+                self._clear_ep_m1_runtime(
+                    ep.episode_id,
+                    clear_persisted=False,
+                    ep=ep,
+                    now_ms=t_now,
+                    stopped_reason=stop_why,
+                )
+            else:
+                self._clear_ep_m1_runtime(
+                    ep.episode_id,
+                    clear_persisted=bool(ep.cashflow_settled),
+                    ep=ep,
+                    now_ms=t_now,
+                    stopped_reason=stop_why,
+                )
             return ep
 
         eff_srv_ms = (
@@ -3502,12 +3892,18 @@ class ExecutionCoordinator:
         first_at_ms = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000
         last_checked = ep.m1_last_checked_at_ms
         due: list[int] = []
+        maturing: list[int] = []
         cp = first_at_ms
         while cp < ep.expiry_ms and (cp + 5_000) <= eff_srv_ms:
             if last_checked is None or cp > last_checked:
-                due.append(cp)
+                if (cp + self._m1_bar_finalize_ms) <= eff_srv_ms:
+                    due.append(cp)
+                else:
+                    maturing.append(cp)
             cp += interval_ms
+        self._m1_maturing_checkpoints[ep.episode_id] = maturing
         if not due:
+            self._m1_awaiting_finalization.pop(ep.episode_id, None)
             return ep
 
         prev_fail = self._m1_last_failed_fetch.get(ep.episode_id)
@@ -3533,23 +3929,44 @@ class ExecutionCoordinator:
             rec = self._m1_inflight_fetch.get(ep.episode_id)
             if rec is not None and not rec.get("logged_pending"):
                 rec["logged_pending"] = True
-                self._emit_critical_evidence(
-                    "M1_CHECK",
-                    now_ms=t_now,
-                    episode_id=ep.episode_id,
-                    hand_id=ep.hand_id,
-                    dossier_id=ep.dossier_id,
-                    detail={
-                        "status": "uncheckable",
-                        "reason": "index_chart_fetch_pending",
-                        "due_checkpoints": due,
-                    },
-                )
+                # Dedupe pending fetch evidence over 5m window (prevents 2000+ poll rows during outages).
+                psig = (int(due[0]), len(due), chart_range)
+                prev_psig = self._m1_last_pending_sig.get(ep.episode_id)
+                prev_pat = self._m1_last_pending_at_ms.get(ep.episode_id, 0)
+                if psig != prev_psig or (t_now - prev_pat) >= 300_000:
+                    self._m1_last_pending_sig[ep.episode_id] = psig
+                    self._m1_last_pending_at_ms[ep.episode_id] = t_now
+                    self._emit_critical_evidence(
+                        "M1_CHECK",
+                        now_ms=t_now,
+                        episode_id=ep.episode_id,
+                        hand_id=ep.hand_id,
+                        dossier_id=ep.dossier_id,
+                        detail={
+                            "status": "uncheckable",
+                            "reason": "index_chart_fetch_pending",
+                            "due_checkpoints": due,
+                        },
+                    )
             return ep
+
+        grid_log = self._get_m1_grid_log(ep.episode_id)
+        grid_log["poll_attempts"] = int(grid_log.get("poll_attempts") or 0) + 1
+        if prev_fail is not None or self._m1_uncheckable_state.get(ep.episode_id) or self._m1_awaiting_finalization.get(ep.episode_id):
+            grid_log["retry_polls"] = int(grid_log.get("retry_polls") or 0) + 1
+
         if fetch_state != "ready" or raw_points is None:
             self._m1_last_failed_fetch[ep.episode_id] = t_now
             self._m1_consecutive_failures[ep.episode_id] = self._m1_consecutive_failures.get(ep.episode_id, 0) + 1
-            self._mark_m1_uncheckable(ep, t_now, due=due, reason="index_chart_data_unavailable", gap_kind="index_chart_data_unavailable")
+            adp_err = getattr(self.adapter, "last_index_chart_error", None)
+            fail_reason = f"index_chart_data_unavailable:{adp_err}" if adp_err else "index_chart_data_unavailable"
+            self._record_m1_grid_checkpoint(
+                ep, due[0], status="uncheckable", now_ms=t_now,
+                gap_kind="index_chart_data_unavailable", reason=fail_reason, chart_range=chart_range,
+            )
+            self.store.save_m1_grid_log(ep.episode_id, grid_log)
+            self._export_m1_history_snapshot(ep, now_ms=t_now)
+            self._mark_m1_uncheckable(ep, t_now, due=due, reason=fail_reason, gap_kind="index_chart_data_unavailable")
             return ep
 
         record = {
@@ -3575,31 +3992,78 @@ class ExecutionCoordinator:
             "sampling": player_condition.SAMPLING,
         }
         merge_obs_srv = min(eff_srv_ms, fetch_obs_srv) if fetch_obs_srv is not None else eff_srv_ms
+        merged_pts = self._merge_m1_authoritative_points(ep, raw_points, obs_server_ms=merge_obs_srv)
         index_path = {
             "index_name": "btc_usd",
             "expiry_ms": ep.expiry_ms,
-            "points": self._merge_m1_authoritative_points(ep, raw_points, obs_server_ms=merge_obs_srv),
+            "points": merged_pts,
         }
+        prov_set = self._m1_provisional_ts.get(ep.episode_id, set())
+        conflicts_now = self._m1_point_conflicts.get(ep.episode_id, ())
+        bars_now = self._m1_point_cache.get(ep.episode_id, {})
 
         last_ok_cp: int | None = None
         last_ok_res: dict[str, Any] | None = None
         for check_at_ms in due:
+            has_conflict = any(first_at_ms <= cts <= check_at_ms for cts, _ in conflicts_now)
+            has_provisional = (not has_conflict) and any(
+                first_at_ms <= pts_ts <= check_at_ms for pts_ts in prov_set
+            )
+            if has_provisional:
+                # Hold carry-forward/provisional checkpoint without triggering false exit or advancing clock.
+                if last_ok_cp is not None:
+                    self.store.update_episode_m1_state(
+                        ep.episode_id,
+                        m1_last_checked_at_ms=last_ok_cp,
+                        now_ms=t_now,
+                    )
+                    self._m1_uncheckable_state.pop(ep.episode_id, None)
+                    self.store.clear_m1_uncheckable_state(ep.episode_id)
+                awaiting = [c for c in due if c >= check_at_ms]
+                self._m1_awaiting_finalization[ep.episode_id] = awaiting
+                self._m1_last_failed_fetch[ep.episode_id] = t_now
+                self._m1_consecutive_failures[ep.episode_id] = 1
+                self._record_m1_grid_checkpoint(
+                    ep,
+                    check_at_ms,
+                    status="awaiting_finalization",
+                    now_ms=t_now,
+                    gap_kind="provisional_bar_awaiting_finalization",
+                    reason="carry_forward_or_unfinalized_minute_bar",
+                    chart_range=chart_range,
+                )
+                self.store.save_m1_grid_log(ep.episode_id, grid_log)
+                self._export_m1_history_snapshot(ep, now_ms=t_now)
+                return self.store.get_episode(ep.episode_id) or ep
+
             res = player_condition.check_condition_record(record, index_path, check_at_ms)
             st = res.get("status")
+            cp_px_dec = bars_now.get(check_at_ms)
+            cp_px_f = float(cp_px_dec) if cp_px_dec is not None else None
             if st == "triggered":
                 self._m1_last_failed_fetch.pop(ep.episode_id, None)
                 self._m1_consecutive_failures.pop(ep.episode_id, None)
                 self._m1_force_range_2d.pop(ep.episode_id, None)
                 self._m1_last_evidence_sig.pop(ep.episode_id, None)
                 self._m1_last_evidence_at_ms.pop(ep.episode_id, None)
+                self._m1_awaiting_finalization.pop(ep.episode_id, None)
                 self._m1_uncheckable_state.pop(ep.episode_id, None)
                 self.store.clear_m1_uncheckable_state(ep.episode_id)
+                self._record_m1_grid_checkpoint(
+                    ep, check_at_ms, status="triggered", now_ms=t_now,
+                    index_price_usd=cp_px_f, chart_range=chart_range,
+                )
+                grid_log["stopped_reason"] = "m1_triggered"
+                grid_log["stopped_at_ms"] = int(t_now)
+                self.store.save_m1_grid_log(ep.episode_id, grid_log)
                 self.store.update_episode_m1_state(
                     ep.episode_id,
                     m1_last_checked_at_ms=check_at_ms,
                     m1_triggered_at_ms=check_at_ms,
                     now_ms=t_now,
                 )
+                ep_updated = self.store.get_episode(ep.episode_id) or ep
+                self._export_m1_history_snapshot(ep_updated, now_ms=t_now, stopped_reason="m1_triggered")
                 self._emit_critical_evidence(
                     "M1_CHECK",
                     now_ms=t_now,
@@ -3608,11 +4072,16 @@ class ExecutionCoordinator:
                     dossier_id=ep.dossier_id,
                     detail={"invalidation": ep.m1_invalidation, **res},
                 )
-                return self.store.get_episode(ep.episode_id) or ep
+                return ep_updated
             if st == "not_triggered":
                 last_ok_cp = check_at_ms
                 last_ok_res = res
+                self._record_m1_grid_checkpoint(
+                    ep, check_at_ms, status="not_triggered", now_ms=t_now,
+                    index_price_usd=cp_px_f, chart_range=chart_range,
+                )
             else:
+                self._m1_awaiting_finalization.pop(ep.episode_id, None)
                 self._m1_last_failed_fetch[ep.episode_id] = t_now
                 self._m1_consecutive_failures[ep.episode_id] = self._m1_consecutive_failures.get(ep.episode_id, 0) + 1
                 gap_k = str(res.get("gap_kind") or "uncheckable")
@@ -3625,6 +4094,13 @@ class ExecutionCoordinator:
                         now_ms=t_now,
                     )
                 remaining_due = [c for c in due if c >= check_at_ms]
+                for rem_cp in remaining_due:
+                    self._record_m1_grid_checkpoint(
+                        ep, rem_cp, status="uncheckable", now_ms=t_now,
+                        gap_kind=gap_k, reason=str(res.get("reason") or "uncheckable"), chart_range=chart_range,
+                    )
+                self.store.save_m1_grid_log(ep.episode_id, grid_log)
+                self._export_m1_history_snapshot(self.store.get_episode(ep.episode_id) or ep, now_ms=t_now)
                 self._mark_m1_uncheckable(
                     ep,
                     t_now,
@@ -3641,22 +4117,26 @@ class ExecutionCoordinator:
             self._m1_force_range_2d.pop(ep.episode_id, None)
             self._m1_last_evidence_sig.pop(ep.episode_id, None)
             self._m1_last_evidence_at_ms.pop(ep.episode_id, None)
+            self._m1_awaiting_finalization.pop(ep.episode_id, None)
             self._m1_uncheckable_state.pop(ep.episode_id, None)
             self.store.clear_m1_uncheckable_state(ep.episode_id)
+            self.store.save_m1_grid_log(ep.episode_id, grid_log)
             self.store.update_episode_m1_state(
                 ep.episode_id,
                 m1_last_checked_at_ms=last_ok_cp,
                 now_ms=t_now,
             )
+            ep_updated = self.store.get_episode(ep.episode_id) or ep
+            self._export_m1_history_snapshot(ep_updated, now_ms=t_now)
             self._emit_critical_evidence(
                 "M1_CHECK",
                 now_ms=t_now,
                 episode_id=ep.episode_id,
                 hand_id=ep.hand_id,
                 dossier_id=ep.dossier_id,
-                detail={"invalidation": ep.m1_invalidation, **last_ok_res},
+                detail={"invalidation": ep.m1_invalidation, "resolved_checkpoints": list(due), **last_ok_res},
             )
-            return self.store.get_episode(ep.episode_id) or ep
+            return ep_updated
         return ep
 
     def _terminal_reject_revalidated_open(self, p5c: P5DecisionContract, prev_rej: Mapping[str, Any], now_ms: int) -> bool:
@@ -5116,7 +5596,7 @@ class ExecutionCoordinator:
                         and not ep.exit_latched
                         and not any(c.is_blocking_unknown for c in cmds_pre)
                     )
-                    else 0
+                    else (1_200 if pass_idx > 0 else 0)
                 )
                 facts = self._fetch_facts_safe(
                     ep.short_instrument,
@@ -5336,9 +5816,18 @@ class ExecutionCoordinator:
             if res.episode_patch.short_liability_cleared and not res.episode_patch.cashflow_settled:
                 self._m1_uncheckable_state.pop(ep.episode_id, None)
                 self.store.clear_m1_uncheckable_state(ep.episode_id)
+                ep_slc = self.store.get_episode(ep.episode_id) or ep
+                self._export_m1_history_snapshot(ep_slc, now_ms=t_now, stopped_reason="short_liability_cleared")
             if res.episode_patch.cashflow_settled:
                 self._tx_log_synced_episodes.discard(ep.episode_id)
-                self._clear_ep_m1_runtime(ep.episode_id, clear_persisted=True)
+                ep_set = self.store.get_episode(ep.episode_id) or ep
+                self._clear_ep_m1_runtime(
+                    ep.episode_id,
+                    clear_persisted=True,
+                    ep=ep_set,
+                    now_ms=t_now,
+                    stopped_reason="cashflow_settled",
+                )
                 self._entry_diag_by_ep.pop(ep.episode_id, None)
                 self._last_entry_wait_diag = None
                 self._post_settle_tx_checked_ms[ep.episode_id] = t_now
@@ -5657,6 +6146,16 @@ class ExecutionCoordinator:
                     ep,
                     self._get_m1_uncheckable_state(ep.episode_id),
                     spot_usd=facts.spot_usd if facts else None,
+                    grid_log=self._get_m1_grid_log(ep.episode_id),
+                    maturing_checkpoints=self._m1_maturing_checkpoints.get(ep.episode_id, ()),
+                    awaiting_finalization=self._m1_awaiting_finalization.get(ep.episode_id, ()),
+                    finalize_buffer_ms=self._m1_bar_finalize_ms,
+                    carry_forward_grace_ms=self._m1_carry_forward_grace_ms,
+                    history_file=(
+                        f"m1_history/{ep.episode_id}.json"
+                        if (ep.episode_id in self._m1_exported_history_files or (self.status_path.parent / "m1_history" / f"{ep.episode_id}.json").is_file())
+                        else None
+                    ),
                 ),
                 "p5_status": p5_status_block,
                 "ledger": ledger,
@@ -5890,6 +6389,27 @@ class ExecutionCoordinator:
                 except Exception:
                     diag = None
                 self._settled_entry_diag_cache[ep_hist.episode_id] = dict(diag) if diag is not None else None
+        m1_hist_log = self.store.load_m1_grid_log(ep_hist.episode_id)
+        m1_hist_stats = _compute_m1_grid_stats(m1_hist_log, ep=ep_hist)
+        m1_hist_file = (
+            f"m1_history/{ep_hist.episode_id}.json"
+            if (self.status_path.parent / "m1_history" / f"{ep_hist.episode_id}.json").is_file()
+            else None
+        )
+        m1_sum_doc = (
+            {
+                "invalidation": ep_hist.m1_invalidation,
+                "check_interval_ms": ep_hist.m1_check_interval_ms,
+                "entry_at_ms": ep_hist.m1_entry_at_ms,
+                "last_checked_at_ms": ep_hist.m1_last_checked_at_ms,
+                "triggered_at_ms": ep_hist.m1_triggered_at_ms,
+                "grid_stats": m1_hist_stats,
+                "had_historical_uncheckable": bool(m1_hist_stats["historical_uncheckable_count"] > 0),
+                "history_file": m1_hist_file,
+            }
+            if (ep_hist.m1_entry_at_ms is not None or m1_hist_stats["due_total"] > 0 or m1_hist_file)
+            else None
+        )
         return _build_settled_summary(
             ep_hist,
             hist_ledger,
@@ -5897,6 +6417,7 @@ class ExecutionCoordinator:
             updated_at_ms=updated_at_ms,
             orders_submitted=orders_sub,
             entry_diag=diag,
+            m1_summary=m1_sum_doc,
         )
 
     def _emit_settled_ledger_if_needed(
@@ -6377,24 +6898,21 @@ class ExecutionCoordinator:
         )
         triggered = False
         if p5c is not None:
-            revoke_kind, _ = classify_p5_revoke_for_episode(p5c, active)
-            verified_revoke = revoke_kind == "EXIT"
             if (not active.exit_latched and active.entry_halt_reason != "M1_MECHANICAL"
                     and mechanical_condition_active(active, p5c, now_ms)):
                 triggered = True
-            elif (verified_revoke and not active.exit_latched) or (
-                (p5c.condition_triggered or p5c.revoked or not p5c.facts_readable)
+            elif (
+                (p5c.condition_triggered or not p5c.facts_readable)
                 and not active.entry_closed
                 and not active.entry_halted
             ):
                 triggered = True
-        # Never negative-cache if any trigger/revoke/readability signal is present (e.g. slight clock skew).
+        # Never negative-cache if any mechanical trigger/readability signal is present.
         can_cache_false = (
             not triggered
             and p5c is not None
             and p5c.facts_readable
             and not p5c.condition_triggered
-            and not p5c.revoked
         )
         if ev_cache_key is not None and ev_dir_sig is not None:
             if len(self._events_dir_fast_cache) > 16:

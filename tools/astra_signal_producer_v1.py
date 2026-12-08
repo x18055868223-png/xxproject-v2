@@ -671,12 +671,19 @@ class NativeSignalRuntime:
                 if is_live_http and self._deribit_ticker_interval_ms > 0:
                     req_bucket = deribit_cooldown.bucket_for_method(method_norm)
                     if self.cooldown_file:
-                        deribit_cooldown.reserve_slot(
-                            self.cooldown_file,
-                            min_interval_s=0.05 if req_bucket == "general" else (self._deribit_ticker_interval_ms / 1000.0),
-                            bucket=req_bucket,
-                            sleep=lambda sec: self._sleep_interruptible(sec * 1000.0),
-                        )
+                        try:
+                            deribit_cooldown.reserve_slot(
+                                self.cooldown_file,
+                                min_interval_s=0.05 if req_bucket == "general" else (self._deribit_ticker_interval_ms / 1000.0),
+                                bucket=req_bucket,
+                                sleep=lambda sec: self._sleep_interruptible(sec * 1000.0),
+                            )
+                        except deribit_cooldown.DeribitBudgetYieldError:
+                            return core.add_schema(
+                                {"quality": core.QUALITY_ERROR, "data": None, "error": "deribit_budget_yield"},
+                                core.SCHEMA_HTTP_RESULT,
+                                self.config,
+                            )
                         if self.stop_event.is_set():
                             return core.add_schema(
                                 {"quality": core.QUALITY_ERROR, "data": None, "error": "shutdown_requested"},

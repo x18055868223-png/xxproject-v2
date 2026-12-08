@@ -128,32 +128,80 @@ def collect(config: dict, *, now_ms: int | None = None, transport=None) -> dict:
         bg_cd = (deribit_cooldown.remaining_ms(now_ms=idx_now, lane="background") > 0) if transport is None else False
         fg_busy = (
             deribit_cooldown.foreground_active(now_ms=idx_now)
-            or deribit_cooldown.bucket_available(now_ms=idx_now) < 3.0
         ) if transport is None else False
         if not bg_cd and not fg_busy:
             try:
                 def load_index():
                     if transport is None:
                         deribit_cooldown.reserve_slot(
-                            bucket="book_ticker",
-                            min_interval_s=1.25,
+                            bucket="general",
+                            min_interval_s=0.10,
                             priority="background",
+                            max_wait_s=5.0,
                             now_ms=max(began, int(time.time() * 1000)) if now_ms is None else began,
                         )
-                    body = sources._get_json("https://www.deribit.com/api/v2/public/ticker", {"instrument_name": "BTC-PERPETUAL"}, transport=transport)
+                    # Use Pool B public/get_index_price instead of strict Pool A1 public/ticker.
+                    body = sources._get_json(
+                        "https://www.deribit.com/api/v2/public/get_index_price",
+                        {"index_name": "btc_usd"},
+                        transport=transport,
+                    )
+                    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                        err = body["error"]
+                        if err.get("code") == 10028 or "too_many_requests" in str(err.get("message") or "").lower():
+                            if transport is None:
+                                cd_now = int(time.time() * 1000) if now_ms is None else began
+                                deribit_cooldown.record_cooldown(
+                                    cooldown_until_ms=cd_now + 30_000,
+                                    source="astra_map_data",
+                                    reason="DERIBIT_HTTP_429",
+                                    now_ms=cd_now,
+                                    lane="background",
+                                )
+                            raise ValueError("DERIBIT_RPC_10028")
                     result = body.get("result") or {}
                     price = projection._number(result.get("index_price"))
-                    stamp = result.get("timestamp")
-                    if price is None or price <= 0 or not isinstance(stamp, int) or isinstance(stamp, bool):
+                    retrieved = int(time.time() * 1000) if now_ms is None else began
+                    us_out = body.get("usOut") if isinstance(body, dict) else None
+                    raw_ts = result.get("timestamp")
+                    if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0:
+                        stamp = raw_ts
+                    elif isinstance(us_out, int) and not isinstance(us_out, bool) and us_out > 10**12:
+                        stamp = us_out // 1000
+                    else:
+                        stamp = retrieved
+                    if price is None or price <= 0:
                         raise ValueError("MAP_INDEX_PRICE_OR_CLOCK_MISSING")
-                    retrieved = int(time.time()*1000) if now_ms is None else began
                     return {"values": {"price_usd": price, "price_basis": "DERIBIT_BTC_USD_INDEX",
-                                       "source": "deribit_public_ticker_index", "timestamp": stamp},
+                                       "source": "deribit_public_index_price", "timestamp": stamp},
                             "observation_end_ms": stamp, "retrieved_at_ms": retrieved,
-                            "source_revision": str(stamp), "data_state": "OK", "source_ref": "Deribit public/ticker BTC-PERPETUAL"}
+                            "source_revision": str(stamp), "data_state": "OK", "source_ref": "Deribit public/get_index_price btc_usd"}
                 price_record = engine.fetch(INDEX, load_index, now_ms=max(began,int(time.time()*1000) if now_ms is None else began))
                 captured.append(price_record)
-            except (data.DataEngineError, ValueError, OSError):
+            except (data.DataEngineError, deribit_cooldown.DeribitBudgetYieldError, ValueError, OSError) as exc:
+                msg = str(exc)
+                if (
+                    transport is None
+                    and not isinstance(exc, deribit_cooldown.DeribitBudgetYieldError)
+                    and not isinstance(getattr(exc, "__cause__", None), deribit_cooldown.DeribitBudgetYieldError)
+                    and "deribit_budget_yield" not in msg
+                    and "DERIBIT_RPC_10028" not in msg
+                    and (
+                        getattr(exc, "code", None) == 429
+                        or "DERIBIT_HTTP_429" in msg
+                        or "HTTP Error 429" in msg
+                        or "too_many_requests" in msg.lower()
+                        or "10028" in msg
+                    )
+                ):
+                    cd_now = int(time.time() * 1000) if now_ms is None else began
+                    deribit_cooldown.record_cooldown(
+                        cooldown_until_ms=cd_now + 30_000,
+                        source="astra_map_data",
+                        reason="DERIBIT_HTTP_429",
+                        now_ms=cd_now,
+                        lane="background",
+                    )
                 pass
     # The freeze cutoff follows completed actual retrieval; starting the network
     # request does not make a subsequently obtained record available earlier.

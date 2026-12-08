@@ -466,11 +466,19 @@ def test_v3_real_coordinator_entry_tp_rx0_revoke_expiry_and_zero_fill(
             st_hold.get("capital_policy"),
         )
 
-        # Latch AI_REVOKE while book prevents RX fill (ask_size=0) -> active REVOKE exit
+        # V2.3.1: Live AI_REVOKE is retired (does NOT latch). Verify ignored, then seed a pre-existing
+        # persisted historical AI_REVOKE latch in SQLite to verify read-only UI backward compatibility!
         coord_ep = st.get_episode(ep_hold["episode_id"])
         assert coord_ep is not None
         p2._write_p5_event(dos_root, ep_id=coord_ep.p5_episode_id, position=coord_ep, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0001", bid_size="0", ask="0.05", ask_size="0.0", mark_price="0.0045", min_price="0.0001", max_price="0.05")
+        st_ignored = p2._drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=1, dt_ms=100)
+        assert st_ignored["active_episode"]["revoke"]["exit_latched"] is False
+        st.conn.execute(
+            "UPDATE episodes SET exit_latched=1, exit_latch_reason='AI_REVOKE', exit_started_at_ms=? WHERE episode_id=?",
+            (venue.server_time_ms, coord_ep.episode_id),
+        )
+        st.conn.commit()
         st_active_revoke = p2._drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=2, dt_ms=200)
         assert st_active_revoke["active_episode"]["revoke"]["exit_latched"] is True
 

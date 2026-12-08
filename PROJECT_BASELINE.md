@@ -2,7 +2,7 @@
 
 ## Historical Milestone: V2.1.0 Qualification Status
 
-*(Historical note — superseded as active architecture by V2.2 `daily_r16@8` / `financial-instruction@2` / `hold-instruction@1` direct sealed admission; see [ARCHITECTURE.md](ARCHITECTURE.md), [RULEBOOK.md](RULEBOOK.md), and [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md) for current active baselines and verified live `xx-eu` host pointers.)*
+*(Historical note — superseded as active architecture by V2.3 `daily_r16@8` / `financial-instruction@2` direct sealed admission with mechanical `M1` + `TP85` hold management; `hold-instruction@1` active AI hold review retired in V2.3.1. See [ARCHITECTURE.md](ARCHITECTURE.md), [RULEBOOK.md](RULEBOOK.md), and [PRODUCTION_BASELINE.md](PRODUCTION_BASELINE.md).)*
 
 At the V2.1.0 qualification boundary, prior production V2.0.5 used `daily_r16@7`, while V2.1 introduced `daily_r16@8`, `financial-instruction@2`, and `player_initial_system@1.6-underwriting`, moving initial financial selection out of free-text JSON extraction into one request-bound typed tool and deterministic local admission. [VALIDATION.md](VALIDATION.md) retains the independently reviewed comparison, prospective real calls, and isolated migration record. Host pointers and deployment receipts always establish actual cutover.
 
@@ -30,7 +30,7 @@ Future FHS and Bayesian updates belong in the research-to-cognition path. Evalua
 ## 3. Three Structural Asymmetries & Objective Criteria
 
 1. **Objective Function Asymmetry**: Market makers supply two-sided liquidity under inventory constraints; underwriters crossing executable spreads pay explicit entry friction (`spread + fees`) up front.
-2. **Participation Optionality (`Reject` as First-Class Action)**: Unlike market makers bound by continuous quoting obligations, the system resets daily, chooses Put vs. Call symmetrically, can abstain (`Reject`), or exit early (`AI_REVOKE` / `M1` / `TP`) when conditions deteriorate. Abstaining (`Reject`) is an active economic choice, not missing data.
+2. **Participation Optionality (`Reject` as First-Class Action)**: Unlike market makers bound by continuous quoting obligations, the system resets daily, chooses Put vs. Call symmetrically, can abstain (`Reject`), or exit early mechanically (`M1` stop-loss / `TP85` take-profit / `NAKED_SHORT_BREACH`). Abstaining (`Reject`) is an active economic choice, not missing data. *(Historical `AI_REVOKE` early exits prior to V2.3.1 remain auditable read-only.)*
 3. **Capacity & Inverse Geometry Asymmetry**: Small-lot vertical spreads avoid market impact, while protective wings cap **USD** loss. Because Deribit settles in **BTC** ($q \times W / S_T$), Put liability grows nonlinearly as $S_T \to 0$ whereas Call BTC liability peaks at the long strike $K_l$.
 
 Empirical evaluation of any decision-layer intervention must satisfy asymmetric economic utility under real friction and capital constraints:
@@ -41,10 +41,10 @@ $$\Delta V_f = E[U(\pi_f)] - E[U(\pi_0)] > 0, \qquad E_P[\Pi_{\text{net}} \mid \
 | Role | Subject | Core Responsibility | Hard Prohibition |
 | :--- | :--- | :--- | :--- |
 | **Game Designer / Capital Owner** | Human Operator | Defines game rules, lot size (`max_qty_btc`), account funding, and live authorization (`entry_armed`) | Must not override individual trades via ad-hoc PnL reactions |
-| **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, independent `M1` mechanical invalidation, gated `P5` revoke authorization, and naked-short emergency exits, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
-| **AI Player** | Frozen Production LLM (`A_BASE` / active `daily_r16@8`; historical `daily_r16@7`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically, outputs `Accept / Reject / Unknown`, freezes acceptance conditions, and re-evaluates `Hold / Revoke` using the same standard | Must not predict direction, invent pricing models, emit numeric scores, or abstain defensively out of risk aversion |
+| **Game Environment** | Workbench, Dossier Store & Execution Coordinator | Captures frozen observations, computes exact inverse BTC economics, enforces `180s` decision TTL, `85%` TP, independent `M1` mechanical invalidation (`120s` finalization), and naked-short emergency exits, archives objective grid/evidence records, and settles ledgers | Must not fabricate missing data, inject conclusions into phenomena, or bypass capital/safety gates |
+| **AI Player** | Frozen Production LLM (`A_BASE` / active `daily_r16@8`; historical `daily_r16@7`) | Synthesizes heterogeneous structural evidence on Put vs. Call symmetrically for **initial underwriting only**, outputs `Accept / Reject / Unknown`, and freezes underwriting conditions `C` for objective comparison & attribution (zero intraday LLM hold reviews in V2.3.1) | Must not predict direction, invent pricing models, emit numeric scores, abstain defensively, or assert active exit authority |
 
-Deterministic code—never LLM text—owns lot sizing, real funds/margin enforcement, TTL expiry, TP calculation, independent `M1` mechanical invalidation, `P5` post-ES touch/evidence authorization gating, and naked-short emergency protection (`NAKED_SHORT_BREACH`).
+Deterministic code—never LLM text—owns lot sizing, real funds/margin enforcement, TTL expiry, TP calculation, independent `M1` mechanical invalidation, and naked-short emergency protection (`NAKED_SHORT_BREACH`).
 
 ## 5. Three-Layer Experience Base
 

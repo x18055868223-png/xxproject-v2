@@ -7262,6 +7262,68 @@ def _episode_management_data(ep, frozen, sorted_events, *, contract=None, includ
     )
 
 
+def _is_v2_plan_id(plan_id):
+    if not isinstance(plan_id, str):
+        return False
+    m = re.fullmatch(r'daily_r16@(\d+)', plan_id.strip())
+    return bool(m and int(m.group(1)) >= 5)
+
+
+def _read_objective_evidence_rows(hand_dir, *, limit=256):
+    p = hand_dir / 'tracking' / 'objective_evidence.jsonl'
+    if not p.is_file():
+        return []
+    rows = []
+    try:
+        for line in p.read_bytes().decode('utf-8', errors='replace').splitlines():
+            txt = line.strip()
+            if not txt:
+                continue
+            doc = json.loads(txt)
+            if isinstance(doc, dict):
+                rows.append(doc)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    return rows[-limit:] if len(rows) > limit else rows
+
+
+def _m1_grid_checks_to_history(m1_doc, revoke_cutoff_ms=None):
+    if not isinstance(m1_doc, dict):
+        return []
+    out = []
+    rule = m1_doc.get('invalidation')
+    for row in m1_doc.get('checks') or ():
+        if not isinstance(row, dict):
+            continue
+        tick_ms = row.get('check_at_ms')
+        if not isinstance(tick_ms, int):
+            continue
+        st = str(row.get('status') or '')
+        kind = (
+            'CONDITION_TRIGGERED' if st == 'triggered'
+            else 'CONDITION_NOT_TRIGGERED' if st == 'not_triggered'
+            else 'CONDITION_UNKNOWN'
+        )
+        out.append(dict(
+            tick_ms=tick_ms,
+            event_id=f'm1_{tick_ms}',
+            kind=kind,
+            status=st,
+            rule=rule,
+            index_price_usd=row.get('index_price_usd'),
+            short_strike_usd=row.get('short_strike_usd'),
+            distance_usd=row.get('distance_usd'),
+            retry_count=int(row.get('retry_count') or 0),
+            gap_kind=row.get('gap_kind'),
+            reason=row.get('reason'),
+            had_uncheckable=bool(row.get('had_uncheckable')),
+            source='coordinator_m1_grid',
+            post_revoke=bool(isinstance(revoke_cutoff_ms, int) and tick_ms > revoke_cutoff_ms),
+        ))
+    out.sort(key=lambda r: r['tick_ms'])
+    return out
+
+
 def episode_management_summary(root, dossier_id, hand_id, dossier_episode_id=None, *, include_reply=False):
     """Lightweight read-only projection of dossier condition checks, AI hold reviews & shadow exit for locks view."""
     if not dossier_id or not hand_id:
@@ -7288,7 +7350,9 @@ def episode_management_summary(root, dossier_id, hand_id, dossier_episode_id=Non
                 sorted_events.append(ev_doc)
     sorted_events.sort(key=lambda e: (e['recorded_at_ms'], e['event_id']))
     has_hand_reviews = (hand / 'reviews').is_dir() and any((hand / 'reviews').glob('rev_*'))
-    if not ep_exists and not sorted_events and not has_hand_reviews:
+    m1_grid_doc = optional(hand / 'tracking' / 'm1_grid_checks.json')
+    obj_ev_rows = _read_objective_evidence_rows(hand, limit=64)
+    if not ep_exists and not sorted_events and not has_hand_reviews and not isinstance(m1_grid_doc, dict) and not obj_ev_rows:
         return None
     frozen = optional(ep / 'condition.json') if ep_exists else None
     mgmt = _episode_management_data(
@@ -7337,6 +7401,15 @@ def episode_management_summary(root, dossier_id, hand_id, dossier_episode_id=Non
             out['latest_review'] = latest_view
     live_arch = _effective_live_settlement(hand)
     out['live_execution_archive'] = live_arch if isinstance(live_arch, dict) else None
+    if isinstance(m1_grid_doc, dict):
+        gs = m1_grid_doc.get('grid_stats') if isinstance(m1_grid_doc.get('grid_stats'), dict) else {}
+        out['m1_grid_stats'] = dict(gs)
+        out['had_historical_uncheckable'] = bool(m1_grid_doc.get('had_historical_uncheckable') or int(gs.get('historical_uncheckable_count') or 0) > 0)
+        if out.get('frozen_check_count', 0) == 0:
+            out['frozen_check_count'] = int(gs.get('checked_ok') or 0) + int(gs.get('triggered') or 0)
+    if obj_ev_rows:
+        out['objective_evidence_count'] = len(obj_ev_rows)
+        out['latest_objective_evidence'] = obj_ev_rows[-1]
     return out
 
 
@@ -7473,7 +7546,7 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
     sched_ms = exp.get('scheduled_at_ms') if type(exp.get('scheduled_at_ms')) is int else None
     era = (
         'v2'
-        if (plan_id == 'daily_r16@5' or (sched_ms is not None and sched_ms >= 1796227200000))
+        if (_is_v2_plan_id(plan_id) or (sched_ms is not None and sched_ms >= 1796227200000))
         else 'v1'
     )
     initial_usage = _normalize_usage(((attempt or {}).get('configuration') or {}).get('usage'))
@@ -7742,6 +7815,10 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
             post_revoke=bool(isinstance(revoke_cutoff_ms, int) and tick_ms > revoke_cutoff_ms),
         )
     grid_check_history = [ticks_by_ms[t] for t in sorted(ticks_by_ms)]
+    m1_grid_doc = optional(hand / 'tracking' / 'm1_grid_checks.json')
+    if not grid_check_history and isinstance(m1_grid_doc, dict):
+        grid_check_history = _m1_grid_checks_to_history(m1_grid_doc, revoke_cutoff_ms=revoke_cutoff_ms)
+    obj_ev_rows = _read_objective_evidence_rows(hand, limit=256)
     post_revoke_grid_check_count = sum(1 for row in grid_check_history if row['post_revoke'])
     entry_basis = optional(ep / 'entry_basis.json') if ep else None
     if entry_basis is None and decision and frozen_cond:
@@ -7769,6 +7846,9 @@ def audit_record(hand, now, tracker_status, *, detail=False, exec_status_path=No
                   notes=notes[-8:],
                   lock_reason=(blocked or {}).get('reason') or note_lock_reason or (pending_lock or {}).get('last_failure_reason') or tracking_err_reason,
                   grid_check_history=grid_check_history,
+                  m1_grid_stats=(m1_grid_doc.get('grid_stats') if isinstance(m1_grid_doc, dict) else None),
+                  objective_evidence=obj_ev_rows,
+                  objective_evidence_count=len(obj_ev_rows),
                   post_revoke_grid_check_count=post_revoke_grid_check_count)
     if mgmt is not None:
         result['hold_reviews'] = mgmt['hold_reviews']

@@ -1,6 +1,6 @@
 {
   "plugin": "default_v1",
-  "version": "v2.2.8-cce-r2",
+  "version": "v2.3.1-initial-only",
   "include_cognitive_notes": true,
   "prompt_file": "deploy/player_dossier/initial_prompt.json"
 }

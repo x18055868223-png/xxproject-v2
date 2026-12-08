@@ -34,7 +34,6 @@ EXEC_CLOSURE = frozenset({
 
 DEAL_AND_HOLD_CLOSURE = frozenset({
     "astra_deal_runner_v1",
-    "astra_hold_reviewer_v1",
     "astra_market_snapshot_v1",
     "astra_deribit_public_v1",
     "astra_deribit_cooldown_v1",
@@ -192,8 +191,8 @@ def test_invariant_2_single_authority_seal_and_sse_transport() -> None:
 
 
 def test_invariant_3_workbench_isolation_and_frontend_untouched() -> None:
-    """Formal V2.2 modules have zero code refs to Workbench/LockedCandidateStore, and Workbench v3 UI is untouched."""
-    for mod in (*EXEC_CLOSURE, "astra_deal_runner_v1", "astra_hold_reviewer_v1"):
+    """Formal V2.3.1 modules have zero code refs to Workbench/LockedCandidateStore; only authorized Workbench v3 recovery files changed."""
+    for mod in (*EXEC_CLOSURE, "astra_deal_runner_v1"):
         tree = ast.parse((TOOLS_DIR / f"{mod}.py").read_text(encoding="utf-8"))
         names = {
             n.id for n in ast.walk(tree) if isinstance(n, ast.Name)
@@ -203,7 +202,19 @@ def test_invariant_3_workbench_isolation_and_frontend_untouched() -> None:
         assert "LockedCandidateStore" not in names, f"{mod} uses LockedCandidateStore"
         assert "astra_workbench_v20" not in names, f"{mod} uses astra_workbench_v20"
 
-    # Workbench v3 static frontend remains untouched except explicitly authorized execution.js window/diagnostic updates (V2.2.8)
+    # V2.3.1 explicitly authorizes read-only Workbench v3 tracking & USDT PnL recovery files
+    authorized_ui = {
+        "deploy/astra_workbench_v3/README.md",
+        "deploy/astra_workbench_v3/api.js",
+        "deploy/astra_workbench_v3/app.js",
+        "deploy/astra_workbench_v3/execution.js",
+        "deploy/astra_workbench_v3/format.js",
+        "deploy/astra_workbench_v3/glossary.js",
+        "deploy/astra_workbench_v3/index.html",
+        "deploy/astra_workbench_v3/locks.js",
+        "deploy/astra_workbench_v3/player-audit.js",
+        "deploy/astra_workbench_v3/styles.css",
+    }
     diff_res = subprocess.run(
         ["git", "-C", str(ROOT), "diff", "--name-only", "origin/main", "--", "deploy/astra_workbench_v3"],
         capture_output=True,
@@ -211,7 +222,7 @@ def test_invariant_3_workbench_isolation_and_frontend_untouched() -> None:
     )
     assert diff_res.returncode == 0
     changed_ui = {line.strip() for line in diff_res.stdout.splitlines() if line.strip()}
-    unexpected_ui = changed_ui - {"deploy/astra_workbench_v3/execution.js"}
+    unexpected_ui = changed_ui - authorized_ui
     assert not unexpected_ui, f"Unexpected frontend files modified: {sorted(unexpected_ui)}"
 
 
@@ -231,8 +242,8 @@ def test_invariant_4_cooldown_lane_isolation_and_unified_continuation(tmp_path: 
 
 
 def test_invariant_5_cognitive_boundary_zero_input_profile_branching() -> None:
-    """Formal V2.2 execution, seal, transport, deal, and hold code contains zero `input_profile` branching."""
-    for mod in (*EXEC_CLOSURE, "astra_deal_runner_v1", "astra_hold_reviewer_v1", "astra_llm_transport_v1", "astra_financial_instruction"):
+    """Formal V2.3.1 execution, seal, transport, and deal code contains zero `input_profile` branching."""
+    for mod in (*EXEC_CLOSURE, "astra_deal_runner_v1", "astra_llm_transport_v1", "astra_financial_instruction"):
         src = (TOOLS_DIR / f"{mod}.py").read_text(encoding="utf-8")
         assert "input_profile" not in src, f"{mod}.py re-introduced cross-cutting input_profile branching"
 
@@ -258,13 +269,22 @@ def test_invariant_6_single_deal_authority_retired_v21_units_and_shared_hand_loc
     shipped = {p.name for p in units_dir.iterdir() if p.is_file()}
     for retired in deployer.V21_RETIRED_UNITS:
         assert retired not in shipped, f"retired V2.1 unit still shipped in V2.2 topology: {retired}"
+    p5_retired = {"astra-hold-reviewer.service", "astra-hold-reviewer.timer"}
     for v22_u in deployer.V22_ONLY_UNITS:
-        assert v22_u in shipped, f"missing V2.2 unit in topology: {v22_u}"
+        if v22_u in p5_retired:
+            assert v22_u not in shipped, f"retired P5 hold reviewer unit still shipped: {v22_u}"
+        else:
+            assert v22_u in shipped, f"missing V2.2 unit in topology: {v22_u}"
+    assert not (TOOLS_DIR / "astra_hold_reviewer_v1.py").exists()
+    from tools import astra_exec_policy_v1 as exec_policy
+    assert exec_policy.classify_p5_revoke_for_episode(object(), object()) == ("NONE", None)
     assert "astra-player-settle.timer" in shipped and "astra-player-settle.service" in shipped
 
     assert set(health_v1.V21_RETIRED_TIMERS).isdisjoint(health_v1.MANAGED_TIMERS)
     assert set(health_v1.V21_RETIRED_TIMERS).isdisjoint(deployer.MANAGED_TIMERS)
-    assert {"astra-deal-runner.timer", "astra-hold-reviewer.timer", "astra-dossier-maintenance.timer"}.issubset(
+    assert "astra-hold-reviewer.timer" not in health_v1.MANAGED_TIMERS
+    assert "astra-hold-reviewer.timer" not in deployer.MANAGED_TIMERS
+    assert {"astra-deal-runner.timer", "astra-dossier-maintenance.timer"}.issubset(
         health_v1.MANAGED_TIMERS
     )
 
@@ -298,7 +318,6 @@ def test_invariant_6_single_deal_authority_retired_v21_units_and_shared_hand_loc
     assert seal.HAND_LOCK_FILENAME == ".writer.lock"
     assert ".deal_runner.lock" not in (TOOLS_DIR / "astra_deal_runner_v1.py").read_text(encoding="utf-8")
     assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_deal_runner_v1.py").read_text(encoding="utf-8")
-    assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_hold_reviewer_v1.py").read_text(encoding="utf-8")
     assert "seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_dossier_maintenance_v1.py").read_text(encoding="utf-8")
     assert "_seal.hand_exclusive_lock" in (TOOLS_DIR / "astra_player_dossier_v1.py").read_text(encoding="utf-8")
 
@@ -420,7 +439,6 @@ def test_invariant_7_runtime_isolation_no_workbench_http_cooldown_lanes_and_syst
     }
     core_runners = (
         "astra-deal-runner.service",
-        "astra-hold-reviewer.service",
         "astra-signal-producer.service",
         "astra-player-settle.service",
         "astra-dossier-maintenance.service",
@@ -437,7 +455,7 @@ def test_invariant_7_runtime_isolation_no_workbench_http_cooldown_lanes_and_syst
             assert "astra-signal-producer.service" not in deps_joined
         exec_start = " ".join(svc_sec.get("ExecStart", []))
         assert "--workbench-url" not in exec_start
-        if uname in {"astra-deal-runner.service", "astra-hold-reviewer.service"}:
+        if uname == "astra-deal-runner.service":
             env_files = " ".join(svc_sec.get("EnvironmentFile", []))
             assert "workbench-v20.env" not in env_files, f"{uname} must not source workbench-v20.env"
         nice_v = int(svc_sec["Nice"][0])
@@ -449,7 +467,6 @@ def test_invariant_7_runtime_isolation_no_workbench_http_cooldown_lanes_and_syst
         assert io_w >= 100 and oom_adj <= 150
 
     assert core_weights["astra-deal-runner.service"] >= 300
-    assert core_weights["astra-hold-reviewer.service"] >= 300
     assert core_weights["astra-signal-producer.service"] >= 200
     assert core_weights["astra-player-settle.service"] >= 150
     assert core_weights["astra-dossier-maintenance.service"] >= 100
@@ -485,7 +502,7 @@ def test_invariant_7_runtime_isolation_no_workbench_http_cooldown_lanes_and_syst
     spec.loader.exec_module(deployer)
     assert "astra-signal-producer.service" in deployer.CORE_DAEMON_SERVICES
     assert "astra-workbench-v20.service" in deployer.OBSERVATION_DAEMON_SERVICES
-    assert {"astra-deal-runner.timer", "astra-hold-reviewer.timer", "astra-player-settle.timer", "astra-dossier-maintenance.timer"} == set(deployer.CORE_TIMERS)
+    assert {"astra-deal-runner.timer", "astra-player-settle.timer", "astra-dossier-maintenance.timer"} == set(deployer.CORE_TIMERS)
 
     # astra-map-data.service exports shared ASTRA_DERIBIT_COOLDOWN_FILE so foreground_active() guard is live in production
     map_svc_txt = (units_dir / "astra-map-data.service").read_text(encoding="utf-8")

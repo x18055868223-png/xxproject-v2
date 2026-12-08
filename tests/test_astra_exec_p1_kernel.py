@@ -951,14 +951,18 @@ def test_rx_boolean_complement_mark_guard_and_10009_locked_protection(tmp_path: 
             revoke_exec_episode_id=ep.episode_id,
         )
 
-        # Stage 1 cancels TP first, then with missing mark -> MUST NOT fire blind IOC! Emits QUOTE_UNAVAILABLE_AT_REVOKE
+        # V2.3.1: Retired AI_REVOKE must NOT latch; drive RX guard test via M1_MECHANICAL (m1_triggered_at_ms).
         venue.set_book(ep.short_instrument, bid="0.0080", bid_size="5.0", ask="0.0450", ask_size="5.0", mark_price=None, max_price="0.0500")
         venue.advance_time(500)
         _refresh_books(venue, ep)
-        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev)  # cancels TP
+        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev)
+        assert st.get_episode(ep.episode_id).exit_latched is False
+        st.conn.execute("UPDATE episodes SET m1_triggered_at_ms=? WHERE episode_id=?", (venue.server_time_ms, ep.episode_id))
+        st.conn.commit()
+        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev, p5_condition_triggered=True)  # cancels TP via M1
         venue.advance_time(100)
         _refresh_books(venue, ep)
-        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev)  # observes missing mark after TP cancelled
+        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev, p5_condition_triggered=True)  # observes missing mark after TP cancelled
         assert not [c for c in st.get_commands(ep.episode_id) if c.purpose == "RX"]
         assert "QUOTE_UNAVAILABLE_AT_REVOKE" in st.get_episode(ep.episode_id).alerts
 
@@ -966,7 +970,7 @@ def test_rx_boolean_complement_mark_guard_and_10009_locked_protection(tmp_path: 
         venue.set_book(ep.short_instrument, bid="0.0090", bid_size="5.0", ask="0.0450", ask_size="5.0", mark_price="0.0100", max_price="0.0500")
         venue.advance_time(1500)
         _refresh_books(venue, ep)
-        res_s1 = _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev)
+        res_s1 = _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev, p5_condition_triggered=True)
         assert not [c for c in st.get_commands(ep.episode_id) if c.purpose == "RX"]
         assert "RX_STAGE1_GUARD_WAIT" in res_s1.notes
 
@@ -974,7 +978,7 @@ def test_rx_boolean_complement_mark_guard_and_10009_locked_protection(tmp_path: 
         venue.advance_time(2000)
         venue.inject_10009(1)
         _refresh_books(venue, ep)
-        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev)
+        _step_once(st, venue, ep.episode_id, cfg, p5_contract=p5_rev, p5_condition_triggered=True)
         rx_cmds = [c for c in st.get_commands(ep.episode_id) if c.purpose == "RX"]
         assert len(rx_cmds) == 1 and rx_cmds[0].status == contracts.CommandStatus.REJECTED
         assert st.get_episode(ep.episode_id).rx_cash_wall_10009 is True
@@ -1170,6 +1174,10 @@ def test_mandatory_multi_fault_combined_trajectory(tmp_path: Path):
         revoke_exec_episode_id=ep.episode_id,
     )
     _step_once(st1, venue, ep.episode_id, cfg, p5_contract=p5_rev)
+    assert st1.get_episode(ep.episode_id).exit_latched is False  # AI_REVOKE retired in V2.3.1
+    st1.conn.execute("UPDATE episodes SET m1_triggered_at_ms=? WHERE episode_id=?", (rev_at, ep.episode_id))
+    st1.conn.commit()
+    _step_once(st1, venue, ep.episode_id, cfg, p5_contract=p5_rev, p5_condition_triggered=True)
     assert st1.get_episode(ep.episode_id).exit_latched is True
 
     store._release_os_lock(st1._lock_fd)

@@ -456,6 +456,13 @@ def test_direct_admission_rejects_tampered_seal_and_clears_sticky_hold_alert(
         ep = st.get_active_episode()
         assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
 
+        # V2.3.1: P5 active AI hold review is retired -> HOLD_REVIEW_FAILED never raises sticky alert,
+        # and any legacy persisted HOLD_REVIEW_* alert is unconditionally cleared on tick.
+        st.conn.execute(
+            "UPDATE episodes SET alerts_json = ? WHERE episode_id = ?",
+            (json.dumps(["HOLD_REVIEW_LLM_UNAVAILABLE", "HOLD_REVIEW_EVIDENCE_UNAVAILABLE"]), ep.episode_id),
+        )
+        st.conn.commit()
         ev_dir = hand_ok / "events"
         ev_dir.mkdir(parents=True, exist_ok=True)
         fail_ev = {
@@ -465,18 +472,9 @@ def test_direct_admission_rejects_tampered_seal_and_clears_sticky_hold_alert(
         }
         (ev_dir / "ev_fail_1.json").write_bytes(seal.encode(fail_ev))
         exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=2_000)
-        ep_mid = st.get_active_episode()
-        assert ep_mid is not None and "HOLD_REVIEW_LLM_UNAVAILABLE" in ep_mid.alerts
-
-        ok_ev = {
-            "event_id": "ev_hold_2",
-            "kind": "AI_HOLD",
-            "recorded_at_ms": venue.server_time_ms + 1_000,
-            "body": {"action": "HOLD", "exec_episode_id": ep.episode_id},
-        }
-        (ev_dir / "ev_hold_2.json").write_bytes(seal.encode(ok_ev))
-        exec_p2._drive(coord, venue, "BTC-TEST-58000-P", "BTC-TEST-56000-P", n=1, dt_ms=2_000)
-        ep_recovered = st.get_active_episode()
-        assert ep_recovered is not None and "HOLD_REVIEW_LLM_UNAVAILABLE" not in ep_recovered.alerts
+        ep_cleared = st.get_episode(ep.episode_id)
+        assert ep_cleared is not None
+        assert "HOLD_REVIEW_LLM_UNAVAILABLE" not in ep_cleared.alerts
+        assert "HOLD_REVIEW_EVIDENCE_UNAVAILABLE" not in ep_cleared.alerts
     finally:
         st.close()

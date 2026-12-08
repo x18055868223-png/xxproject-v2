@@ -55,12 +55,30 @@ class DeribitPublicClient:
         self._min_interval_s = max(0.0, float(min_interval_s))
         self._instruments_cache: dict[tuple[str, str, bool], tuple[float, list[dict[str, Any]]]] = {}
 
+    def reserve_book_pair(self, *, max_wait_s: float = 10.0, yield_bg_ms: int = 5_000) -> float:
+        """Atomically reserve 2 foreground Pool A1 tokens so paired leg quotes stay within <1.5s skew."""
+        now_ms = int(time.time() * 1000)
+        rem_ms = cooldown.remaining_ms(self._cooldown_path, now_ms=now_ms, lane="foreground")
+        if rem_ms > 0:
+            raise PublicRateLimitError(f"foreground_cooldown_active:{rem_ms}ms", retry_after_ms=rem_ms)
+        return cooldown.reserve_slot(
+            self._cooldown_path,
+            min_interval_s=0.0,
+            max_wait_s=max_wait_s,
+            priority="foreground",
+            yield_bg_ms=yield_bg_ms,
+            bucket="book_ticker",
+            tokens=2,
+        )
+
     def _raw_get(
         self,
         method: str,
         params: Mapping[str, Any] | None = None,
         *,
         min_interval_s: float | None = None,
+        pre_reserved: bool = False,
+        max_wait_s: float = 10.0,
     ) -> Any:
         now_ms = int(time.time() * 1000)
         rem_ms = cooldown.remaining_ms(self._cooldown_path, now_ms=now_ms, lane="foreground")
@@ -68,16 +86,15 @@ class DeribitPublicClient:
             raise PublicRateLimitError(f"foreground_cooldown_active:{rem_ms}ms", retry_after_ms=rem_ms)
         bucket = cooldown.bucket_for_method(method)
         eff_interval = self._min_interval_s if min_interval_s is None else max(0.0, float(min_interval_s))
-        if bucket == "general":
-            eff_interval = min(eff_interval, 0.05)
-        cooldown.reserve_slot(
-            self._cooldown_path,
-            min_interval_s=eff_interval,
-            max_wait_s=5.0,
-            priority="foreground",
-            yield_bg_ms=2_500,
-            bucket=bucket,
-        )
+        if not pre_reserved:
+            cooldown.reserve_slot(
+                self._cooldown_path,
+                min_interval_s=eff_interval,
+                max_wait_s=max_wait_s,
+                priority="foreground",
+                yield_bg_ms=4_000 if bucket == "book_ticker" else 2_500,
+                bucket=bucket,
+            )
 
         qs = urlencode(
             {

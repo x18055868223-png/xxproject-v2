@@ -78,15 +78,17 @@ function signatureOf(view) {
     eps.map((e) => [e.episode_id, e.status, e.point_count]), !!view.collector_failure]);
 }
 
-async function load(force = false) {
+async function load(force = false, { bust = false } = {}) {
   if (needsLogin()) { renderBanners(); renderExec(); return; }
   while (force && state.busy) await new Promise((r) => setTimeout(r, 200));
   if (state.busy) return;
   state.busy = true;
+  const rbtn = $("refresh-btn");
+  if (rbtn && force) { rbtn.setAttribute("aria-busy", "true"); rbtn.textContent = "刷新中…"; }
   const execPromise = loadExec(force);
   let changed = true;
   try {
-    const view = FIXTURE ? await fetchFixture() : await (initialView() || api.view());
+    const view = FIXTURE ? await fetchFixture() : await (bust ? api.view(true) : (initialView() || api.view()));
     const sig = signatureOf(view);
     changed = force || sig !== state.signature || !!state.error;
     state.signature = sig;
@@ -104,6 +106,7 @@ async function load(force = false) {
     }
   } finally {
     state.busy = false;
+    if (rbtn) { rbtn.removeAttribute("aria-busy"); rbtn.textContent = "↻ 刷新"; }
   }
   await execPromise;
   if (needsLogin()) { renderBanners(); renderExec(); openLogin("会话已过期，请重新输入工作台令牌。"); return; }
@@ -283,7 +286,11 @@ function renderStrip() {
   const worst = health.some((p) => p.level === "bad") ? "bad" : health.some((p) => p.level === "warn") ? "warn" : health.length ? "ok" : "off";
   const src = $("sources");
   setLamp(src, worst, health.length ? `持续来源 ${okCount}/${health.length} 正常` : "来源未知");
-  src.title = health.filter((p) => p.level !== "ok").map((p) => `${p.id}：${sourceStatusCn(p.status)}`).join("；") || "持续采集的来源全部正常";
+  const db = v.deribit_budget || null;
+  const budgetHint = db
+    ? ` · Deribit 配额 A1 ${db.a1_available ?? "—"}/${db.a1_cap ?? 4} · B ${db.b_available ?? "—"}/${db.b_cap ?? 80}${db.background_cooldown_remaining_ms > 0 ? ` · 共享冷却 ${Math.ceil(db.background_cooldown_remaining_ms / 1000)}s` : ""}`
+    : "";
+  src.title = (health.filter((p) => p.level !== "ok").map((p) => `${p.id}：${sourceStatusCn(p.status)}`).join("；") || "持续采集的来源全部正常") + budgetHint;
   const activeLocks = liveTrackerList().filter(isLiveEpisodeActive).length;
   const lk = $("lock-state");
   lk.hidden = !activeLocks;
@@ -505,8 +512,25 @@ function deck(m, side, blockers) {
     onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === card) { e.preventDefault(); select(side); } } });
   const name = side === "put" ? "Put 价差" : "Call 价差";
   if (!m || !m.snap) {
-    card.append(h("div", { class: "deck-head" }, h("h3", { text: name }), h("span", { class: "seal none", text: "无实时候选" })));
-    card.append(h("p", { class: "empty", text: blockers.length ? `本轮没有合格实时候选：${blockers.join("、")}。` : "本轮没有合格实时候选。" }));
+    const upCode = String(m?.candidate?.upstream || m?.candidate?.discovery_status?.upstream_code || "");
+    const discSt = m?.candidate?.discovery?.status || m?.candidate?.status || "";
+    const dpComplete = m?.candidate?.discovery?.delta_population?.complete === true;
+    const isYield = upCode === "deribit_budget_yield";
+    const isSharedCd = upCode === "deribit_shared_cooldown";
+    const isReal429 = upCode === "deribit_rate_limited";
+    const isConfirmedNone = dpComplete && (discSt === "no_eligible_candidate" || discSt === "no_candidate" || m?.candidate?.discovery?.delta_population?.verified_eligible === 0);
+    const badgeTxt = isYield ? "预算让行" : isSharedCd ? "共享冷却" : isReal429 ? "429 限流" : isConfirmedNone ? "无合格候选" : "数据暂缺";
+    const explain = isYield
+      ? "本地配额预算让行（优先保障核心发牌/执行额度，非交易所 429）。"
+      : isSharedCd
+        ? "共享冷却避让（其他后台进程触发冷却窗口，非本页新发 429）。"
+        : isReal429
+          ? "Deribit 公共接口真实限流（HTTP 429），正在退避恢复。"
+          : isConfirmedNone
+            ? "已完成本期完整采集，市场当前无符合 0.24Δ / 2,000 USD 腿宽的合格候选。"
+            : (blockers.length ? `数据缺失或采集未完成：${blockers.join("、")}。` : "本轮暂无可用实时候选（采集未完成或数据缺失）。");
+    card.append(h("div", { class: "deck-head" }, h("h3", { text: name }), h("span", { class: `seal ${isReal429 ? "bad" : isYield || isSharedCd ? "warn" : "none"}`, text: badgeTxt })));
+    card.append(h("p", { class: "empty", text: explain }));
     const hist = m?.lastValid;
     if (hist) {
       const token = String(hist.short_instrument || "").split("-")[1] || "";
@@ -1457,6 +1481,9 @@ function overlayLiveExecution(ep, status) {
     has_real_fill: "has_real_fill" in ae ? ae.has_real_fill : le.has_real_fill,
     entry_closure_reason: "entry_closure_reason" in ae ? ae.entry_closure_reason : le.entry_closure_reason,
     alerts: Array.isArray(ae.alerts) ? ae.alerts : le.alerts,
+    m1_status: ae.m1_status ?? le.m1_status,
+    m1_summary: ae.m1_summary ?? le.m1_summary,
+    observations: ae.observations ?? ae.ledger?.observations ?? le.observations,
     step_notes: ae.step_notes ?? le.step_notes,
     updated_at_ms: ae.updated_at_ms ?? le.updated_at_ms,
   };
@@ -1465,7 +1492,23 @@ function overlayLiveExecution(ep, status) {
     const uMark = nextLe.unrealized_mark_pnl_btc != null ? Number(nextLe.unrealized_mark_pnl_btc) : null;
     const uExec = nextLe.unrealized_executable_pnl_btc != null ? Number(nextLe.unrealized_executable_pnl_btc) : null;
     const realized = nextLe.realized_pnl_btc != null ? Number(nextLe.realized_pnl_btc) : null;
+    const rClosedRaw = nextLe.realized_closed_pnl_btc != null ? Number(nextLe.realized_closed_pnl_btc)
+      : (nextLe.short_liability_cleared === true && Number.isFinite(realized) ? realized : null);
+    const rClosed = Number.isFinite(rClosedRaw) ? rClosedRaw : null;
+    const hasRealizedClosed = rClosed !== null && Math.abs(rClosed) > 1e-12;
+    const tMarkRaw = nextLe.total_mtm_mark_pnl_btc != null ? Number(nextLe.total_mtm_mark_pnl_btc)
+      : (rClosed !== null && Number.isFinite(uMark) ? rClosed + uMark : null);
+    const tExecRaw = nextLe.total_mtm_executable_pnl_btc != null ? Number(nextLe.total_mtm_executable_pnl_btc)
+      : (rClosed !== null && Number.isFinite(uExec) ? rClosed + uExec : null);
+    const tMark = Number.isFinite(tMarkRaw) ? tMarkRaw : null;
+    const tExec = Number.isFinite(tExecRaw) ? tExecRaw : null;
     const stale = Boolean(val?.stale);
+    const protQ = Number(nextLe.prot_pos_btc || 0);
+    const longBidEmpty = val?.long_bid_empty === true || (protQ > 0 && val?.long_bid_btc == null && val?.long_mark_btc != null);
+    const conv = status.usdt_conversion || ep.outcome.usdt_conversion || null;
+    const convRate = conv && Number.isFinite(Number(conv.rate)) && Number(conv.rate) > 0
+      ? Number(conv.rate)
+      : (val?.spot_usd != null && Number.isFinite(Number(val.spot_usd)) ? Number(val.spot_usd) : null);
     let basis = ep.outcome.basis;
     let pnl = null;
     if (nextLe.cashflow_settled === true) {
@@ -1474,14 +1517,17 @@ function overlayLiveExecution(ep, status) {
     } else if (stale) {
       basis = "live_valuation_stale";
     } else if (String(val?.preferred_basis || "").toUpperCase().startsWith("EXECUTABLE") && Number.isFinite(uExec)) {
-      basis = "live_unrealized_executable";
-      pnl = uExec;
+      basis = (hasRealizedClosed && tExec !== null) ? "live_total_mtm_executable" : "live_unrealized_executable";
+      pnl = (hasRealizedClosed && tExec !== null) ? tExec : uExec;
     } else if (Number.isFinite(uMark)) {
-      basis = "live_unrealized_mark";
-      pnl = uMark;
+      basis = (hasRealizedClosed && tMark !== null) ? "live_total_mtm_mark" : "live_unrealized_mark";
+      pnl = (hasRealizedClosed && tMark !== null) ? tMark : uMark;
     } else if (Number.isFinite(uExec)) {
-      basis = "live_unrealized_executable";
-      pnl = uExec;
+      basis = (hasRealizedClosed && tExec !== null) ? "live_total_mtm_executable" : "live_unrealized_executable";
+      pnl = (hasRealizedClosed && tExec !== null) ? tExec : uExec;
+    } else if (hasRealizedClosed) {
+      basis = "live_realized_partial";
+      pnl = rClosed;
     } else {
       basis = "live_valuation_missing";
     }
@@ -1489,9 +1535,15 @@ function overlayLiveExecution(ep, status) {
       ...ep.outcome,
       basis,
       pnl_btc: pnl,
+      pnl_usdt: (pnl !== null && convRate) ? Math.round(pnl * convRate * 10000) / 10000 : null,
       realized_pnl_btc: Number.isFinite(realized) ? realized : null,
+      realized_closed_pnl_btc: rClosed,
       unrealized_mark_pnl_btc: Number.isFinite(uMark) ? uMark : null,
       unrealized_executable_pnl_btc: Number.isFinite(uExec) ? uExec : null,
+      total_mtm_mark_pnl_btc: tMark,
+      total_mtm_executable_pnl_btc: tExec,
+      long_bid_empty: longBidEmpty,
+      usdt_conversion: conv,
       valuation_asof_ms: val?.valuation_asof_ms ?? nextLe.updated_at_ms ?? ep.outcome.valuation_asof_ms,
       valuation_stale: stale,
       missing_reasons: Array.isArray(val?.missing_reasons) ? val.missing_reasons : [],
@@ -1584,7 +1636,7 @@ function renderLocks() {
     renderDetail: (e) => {
       const detail = L.details[e.episode_id];
       const mergedDetail = detail && e.live_execution
-        ? { ...detail, live_execution: e.live_execution, episode: { ...(detail.episode || {}), live_execution: e.live_execution } }
+        ? { ...detail, live_execution: e.live_execution, usdt_conversion: e.outcome?.usdt_conversion || detail.usdt_conversion, episode: { ...(detail.episode || {}), live_execution: e.live_execution, outcome: e.outcome || detail.episode?.outcome } }
         : detail;
       return lockDetail(mergedDetail, {
         loading: L.loading === e.episode_id, error: L.errors[e.episode_id], session: state.session.authenticated && !FIXTURE,
@@ -1912,7 +1964,7 @@ function versionsView(v) {
   }
   dl.append(h("dt", { text: "FMZ 运行中" }), h("dd", { text: observed || "未知" }));
   dl.append(h("dt", { text: "读视图" }), h("dd", { title: `${v.schema || "—"} / ${v.display_projection || "—"}`,
-    text: v.display_projection === "workbench_page" ? "工作台页面投影（精简读视图）" : "工作台完整读视图" }));
+    text: String(v.display_projection || "").startsWith("workbench_page") ? "工作台页面投影（精简读视图）" : "工作台完整读视图" }));
   if (observed && manifestFmz && observed !== manifestFmz) dl.append(h("dt", { text: "注意" }),
     h("dd", { class: "warn-text", text: `发布清单记的 FMZ 是 ${manifestFmz}，与运行中的 ${observed} 不一致；清单需要更新。` }));
   box.append(dl);
@@ -2036,5 +2088,18 @@ if (SESSION_GATED) {
 setInterval(() => { if (!document.hidden) { loadCurrent(); load(); } }, POLL_MS);
 setInterval(() => { renderStrip(); renderEvents(); renderSessionClock(); }, 10_000);  // countdowns move between data refreshes
 setInterval(() => { if (!document.hidden) loadSession(); }, 5 * 60_000);
-// a tab coming back re-reads execution at once instead of waiting for the next page poll
-document.addEventListener("visibilitychange", () => { if (!document.hidden && !EXEC_SIMULATED) loadExec(true); });
+$("refresh-btn")?.addEventListener("click", () => {
+  if (FIXTURE) { load(true); return; }
+  loadCurrent();
+  load(true, { bust: true });
+});
+// a tab coming back re-reads execution, current hand and page projection without waiting for the next poll
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !EXEC_SIMULATED) {
+    loadExec(true);
+    if (!state.loadedAt || (Date.now() - state.loadedAt) > 15_000) {
+      loadCurrent();
+      load();
+    }
+  }
+});

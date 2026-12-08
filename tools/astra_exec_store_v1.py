@@ -828,6 +828,47 @@ class ExecutionStore:
             self.conn.execute("ROLLBACK;")
             raise
 
+    def load_m1_grid_log(self, episode_id: str) -> dict[str, Any]:
+        raw = self.get_meta(f"m1_grid_log:{episode_id}")
+        if raw:
+            try:
+                doc = json.loads(raw)
+                if isinstance(doc, Mapping) and isinstance(doc.get("checks"), Mapping):
+                    return {
+                        "checks": {str(k): dict(v) for k, v in doc["checks"].items() if isinstance(v, Mapping)},
+                        "poll_attempts": int(doc.get("poll_attempts") or 0),
+                        "retry_polls": int(doc.get("retry_polls") or 0),
+                        "stopped_reason": doc.get("stopped_reason"),
+                        "stopped_at_ms": doc.get("stopped_at_ms"),
+                        "historical_uncheckable_cps": [
+                            int(x) for x in (doc.get("historical_uncheckable_cps") or ()) if isinstance(x, int) and not isinstance(x, bool)
+                        ],
+                    }
+            except (ValueError, TypeError):
+                pass
+        return {
+            "checks": {},
+            "poll_attempts": 0,
+            "retry_polls": 0,
+            "stopped_reason": None,
+            "stopped_at_ms": None,
+            "historical_uncheckable_cps": [],
+        }
+
+    def save_m1_grid_log(self, episode_id: str, doc: Mapping[str, Any]) -> None:
+        payload = json.dumps(dict(doc), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        self._begin_write()
+        try:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (f"m1_grid_log:{episode_id}", payload),
+            )
+            self.conn.execute("COMMIT;")
+            self._after_store_commit()
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+
     def clear_m1_bar_cache(self, episode_id: str) -> None:
         keys = (f"m1_bar_cache:{episode_id}", f"m1_uncheckable:{episode_id}")
         if all(self.get_meta(k) is None for k in keys):
@@ -2347,6 +2388,26 @@ class ExecutionStore:
             if open_book_timestamps
             else (int(facts.asof_ms) if facts is not None and facts.asof_ms > 0 else None)
         )
+        long_bid_empty = bool(
+            open_prot_qty > ZERO
+            and lb_val is not None
+            and (lb_val.status == BookStatus.EMPTY_SIDE or lb_val.bid_price is None)
+            and lb_val.status != BookStatus.DATA_GAP
+        )
+        short_ask_empty = bool(
+            open_short_qty > ZERO
+            and sb_val is not None
+            and (sb_val.status == BookStatus.EMPTY_SIDE or sb_val.ask_price is None)
+            and sb_val.status != BookStatus.DATA_GAP
+        )
+        if unrealized_exec_pnl is None:
+            exec_quote_state = "NO_EXECUTABLE_ASK" if short_ask_empty else ("FLAT" if (open_short_qty <= ZERO and open_prot_qty <= ZERO) else "UNAVAILABLE")
+        elif long_bid_empty:
+            exec_quote_state = "NO_EXECUTABLE_BID"
+        elif open_short_qty <= ZERO and open_prot_qty <= ZERO:
+            exec_quote_state = "FLAT"
+        else:
+            exec_quote_state = "QUOTED"
         valuation = {
             "preferred_basis": (
                 "mark_price"
@@ -2355,6 +2416,9 @@ class ExecutionStore:
             ),
             "mark_available": unrealized_mark_pnl is not None,
             "executable_available": unrealized_exec_pnl is not None,
+            "long_bid_empty": long_bid_empty,
+            "short_ask_empty": short_ask_empty,
+            "executable_quote_state": exec_quote_state,
             "valuation_asof_ms": valuation_asof_ms,
             "short_mark_btc": dec_str(sb_val.mark_price) if (sb_val is not None and sb_val.mark_price is not None) else None,
             "short_bid_btc": dec_str(sb_val.bid_price) if (sb_val is not None and sb_val.bid_price is not None) else None,

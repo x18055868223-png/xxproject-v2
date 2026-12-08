@@ -196,15 +196,21 @@ class UpstreamUnavailable(ValueError):
 
 
 def _upstream_code(exc: BaseException | None) -> str | None:
-    """deribit_maintenance / deribit_rate_limited / deribit_unavailable from an exception chain, else None."""
+    """Classify upstream/local reason: maintenance / budget_yield / shared_cooldown / rate_limited / unavailable."""
     texts, seen = [], set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
+        if getattr(exc, "is_budget_yield", False):
+            return "deribit_budget_yield"
         texts.append(f"{getattr(exc, 'code', '')} {type(exc).__name__} {exc}")
         exc = exc.__cause__ or exc.__context__
     text = " ".join(texts)
     if "DERIBIT_MAINTENANCE" in text or "system_maintenance" in text:
         return "deribit_maintenance"
+    if "DERIBIT_BUDGET_YIELD" in text or "deribit_budget_yield" in text or "quote paused (" in text:
+        return "deribit_budget_yield"
+    if "DERIBIT_SHARED_COOLDOWN" in text or "deribit shared cooldown active" in text:
+        return "deribit_shared_cooldown"
     if "DERIBIT_HTTP_429" in text or "too_many_requests" in text or "10028" in text:
         return "deribit_rate_limited"
     if any(k in text for k in ("DERIBIT_HTTP_5", "URLError", "timed out", "TimeoutError", "ConnectionError")):
@@ -2148,11 +2154,21 @@ class AstraWorkbench:
                 # DataEngine JSON rewrites; _with_public_greeks handles pacing/retry.
                 self.data_engine.reserve_request("deribit.btc.option.order_book.v1", now_ms=self.clock_ms(), count=1)
                 if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
-                    deribit_cooldown.reserve_slot(
-                        min_interval_s=1.05,
-                        priority="background",
-                        bucket="book_ticker",
-                    )
+                    try:
+                        deribit_cooldown.reserve_slot(
+                            min_interval_s=1.05,
+                            priority="background",
+                            bucket="book_ticker",
+                        )
+                    except deribit_cooldown.DeribitBudgetYieldError as exc_y:
+                        exc_by = discovery.DeribitPublicError(
+                            "DERIBIT_BUDGET_YIELD",
+                            f"deribit_budget_yield ({exc_y.wait_ms}ms)",
+                            retry_after_ms=exc_y.wait_ms,
+                        )
+                        exc_by.is_budget_yield = True  # type: ignore[attr-defined]
+                        last_transport_error["exc"] = exc_by
+                        raise exc_by from exc_y
                 try:
                     body = discovery._public_get(base, path, params, timeout)
                 except discovery.DeribitPublicError as exc:
@@ -2192,15 +2208,22 @@ class AstraWorkbench:
                 if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
                     shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=self.clock_ms(), lane="background")
                     if shared_cd_ms > 0:
-                        exc_cd = discovery.DeribitPublicError("DERIBIT_HTTP_429", f"deribit shared cooldown active ({shared_cd_ms}ms)", status=429, retry_after_ms=shared_cd_ms)
+                        exc_cd = discovery.DeribitPublicError("DERIBIT_SHARED_COOLDOWN", f"deribit shared cooldown active ({shared_cd_ms}ms)", retry_after_ms=shared_cd_ms)
                         last_inner_exc["exc"] = exc_cd
                         last_transport_error["exc"] = exc_cd
                         raise exc_cd
-                    deribit_cooldown.reserve_slot(
-                        min_interval_s=0.10,
-                        priority="background",
-                        bucket="general",
-                    )
+                    try:
+                        deribit_cooldown.reserve_slot(
+                            min_interval_s=0.10,
+                            priority="background",
+                            bucket="general",
+                        )
+                    except deribit_cooldown.DeribitBudgetYieldError as exc_y:
+                        exc_by = discovery.DeribitPublicError("DERIBIT_BUDGET_YIELD", f"deribit_budget_yield ({exc_y.wait_ms}ms)", retry_after_ms=exc_y.wait_ms)
+                        exc_by.is_budget_yield = True  # type: ignore[attr-defined]
+                        last_inner_exc["exc"] = exc_by
+                        last_transport_error["exc"] = exc_by
+                        raise exc_by from exc_y
                 try:
                     body = discovery._public_get(base, path, params, timeout)
                 except discovery.DeribitPublicError as exc:
@@ -2213,8 +2236,15 @@ class AstraWorkbench:
                     last_transport_error["exc"] = exc
                     raise
                 except Exception:
-                    # One retry for a transient network error inside the loader.
+                    # One paced retry for a transient network error inside the loader.
                     try:
+                        if discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET:
+                            deribit_cooldown.reserve_slot(
+                                min_interval_s=0.10,
+                                priority="background",
+                                bucket="general",
+                                max_wait_s=5.0,
+                            )
                         body = discovery._public_get(base, path, params, timeout)
                     except Exception as exc2:
                         last_inner_exc["exc"] = exc2
@@ -2451,8 +2481,11 @@ class AstraWorkbench:
         upstream = _upstream_code(exc) if exc is not None else None
         if upstream:
             self._discovery_upstream = (upstream, now_ms)
-        elif self._discovery_upstream and now_ms - self._discovery_upstream[1] < 30 * 60_000:
+        elif exc is None and self._discovery_upstream and now_ms - self._discovery_upstream[1] < 120_000:
+            # Keep last known upstream code only briefly (2m) when no fresh exception arrived; never mask a new error with a 30m-old 429.
             upstream = self._discovery_upstream[0]
+        elif self._discovery_upstream and now_ms - self._discovery_upstream[1] >= 120_000:
+            self._discovery_upstream = None
         if record is None:
             try:
                 record = self.data_engine.read(data_projection.DISCOVERY, now_ms=now_ms, usage="health", scope=scope)
@@ -2481,9 +2514,8 @@ class AstraWorkbench:
         shared_cd_ms = deribit_cooldown.remaining_ms(now_ms=now_ms, lane="background")
         if shared_cd_ms > 0:
             raise discovery.DeribitPublicError(
-                "DERIBIT_HTTP_429",
+                "DERIBIT_SHARED_COOLDOWN",
                 f"deribit shared cooldown active ({shared_cd_ms}ms)",
-                status=429,
                 retry_after_ms=shared_cd_ms,
             )
         metadata_clocks = {}
@@ -2511,25 +2543,39 @@ class AstraWorkbench:
                     raise budget_error
                 if quote_pacing:
                     if pair_credits[0] <= 0:
-                        deribit_cooldown.reserve_slot(
-                            min_interval_s=0.15,
-                            priority="background",
-                            bucket="book_ticker",
-                        )
+                        try:
+                            deribit_cooldown.reserve_slot(
+                                min_interval_s=0.15,
+                                priority="background",
+                                bucket="book_ticker",
+                                tokens=2,
+                            )
+                        except deribit_cooldown.DeribitBudgetYieldError as exc_y:
+                            exc_by = discovery.DeribitPublicError(
+                                "DERIBIT_BUDGET_YIELD",
+                                f"quote yielded to shared budget ({exc_y.wait_ms}ms)",
+                                retry_after_ms=exc_y.wait_ms,
+                            )
+                            exc_by.is_budget_yield = True  # type: ignore[attr-defined]
+                            raise exc_by from exc_y
                     mono_now = self._deribit_pacer._monotonic()
                     if pair_credits[0] <= 0:
                         ok, why = self._deribit_pacer.acquire(
                             priority="quote", cost=2.0, deadline_mono=mono_now + 8.0,
                         )
                         if not ok:
-                            raise discovery.DeribitPublicError("DERIBIT_HTTP_429", f"quote paused ({why})", status=429)
+                            exc_by = discovery.DeribitPublicError("DERIBIT_BUDGET_YIELD", f"quote paused ({why})")
+                            exc_by.is_budget_yield = True  # type: ignore[attr-defined]
+                            raise exc_by
                         pair_credits[0] = 2
                     else:
                         ok, why = self._deribit_pacer.acquire(
                             priority="quote", cost=0.0, deadline_mono=mono_now + 5.0,
                         )
                         if not ok:
-                            raise discovery.DeribitPublicError("DERIBIT_HTTP_429", f"quote paused ({why})", status=429)
+                            exc_by = discovery.DeribitPublicError("DERIBIT_BUDGET_YIELD", f"quote paused ({why})")
+                            exc_by.is_budget_yield = True  # type: ignore[attr-defined]
+                            raise exc_by
                     pair_credits[0] = max(0, pair_credits[0] - 1)
                 book_requests[0] += 1
                 try:
@@ -2583,15 +2629,20 @@ class AstraWorkbench:
                         self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
                         deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                         raise
+                    if quote_pacing:
+                        deribit_cooldown.reserve_slot(min_interval_s=0.10, priority="background", bucket="general", max_wait_s=5.0)
                     values = public_quote.public_transport(path, params)
                 except Exception as exc:
+                    if getattr(exc, "is_budget_yield", False):
+                        raise
                     if getattr(exc, "is_rate_limit", False) or getattr(exc, "code", None) in {429, "DERIBIT_HTTP_429"} or "429" in str(exc):
                         now_cd = self.clock_ms()
                         self.data_engine.set_provider_cooldown("deribit", until_ms=now_cd + 30_000, reason="DERIBIT_HTTP_429", now_ms=now_cd)
                         deribit_cooldown.record_cooldown(cooldown_until_ms=now_cd + 30_000, source="astra_workbench_instrument", reason="DERIBIT_HTTP_429", now_ms=now_cd, lane="background")
                         raise
-                    # One retry for a transient network error, inside the loader: once the
-                    # engine records the failure, its backoff refuses an immediate re-fetch.
+                    # One paced retry for a transient network error, inside the loader.
+                    if quote_pacing:
+                        deribit_cooldown.reserve_slot(min_interval_s=0.10, priority="background", bucket="general", max_wait_s=5.0)
                     values = public_quote.public_transport(path, params)
                 received = self.clock_ms()
                 return {"values": values, "observation_end_ms": received,
@@ -3435,7 +3486,14 @@ class AstraWorkbench:
                             except map_projection.SourceConsumerError as exc:
                                 proj_use = self._producer_failure_projection(val_ms, fmz_fact, exc)
                                 map_engine = None
-                            item["snapshot"] = map_projection.attach_candidate_map(map_engine, proj_use, snap)
+                            old_sid = snap.get("snapshot_id")
+                            attached_snap = map_projection.attach_candidate_map(map_engine, proj_use, snap)
+                            item["snapshot"] = attached_snap
+                            new_sid = attached_snap.get("snapshot_id") if isinstance(attached_snap, Mapping) else None
+                            if old_sid and new_sid and new_sid != old_sid:
+                                for _store in (self._locked_payloads, self._wpem_pending_payloads, self._research_pending_payloads):
+                                    if old_sid in _store and new_sid not in _store:
+                                        _store[new_sid] = _store.pop(old_sid)
                         except Exception:
                             item["capture_gaps"] = sorted(set(list(item.get("capture_gaps") or []) + ["btc_map_attach_failed"]))
             mark("fact_gate_map")
@@ -4695,6 +4753,11 @@ class AstraWorkbench:
             "expiry_ms": cls._exec_int(raw_ep.get("expiry_ms")),
             "decided_at_ms": decided_at,
             "target_qty_btc": cls._exec_float(raw_ep.get("target_qty_btc")),
+            "m1_status": deepcopy(dict(raw_ep["m1_status"])) if isinstance(raw_ep.get("m1_status"), Mapping) else None,
+            "m1_summary": deepcopy(dict(raw_ep["m1_summary"])) if isinstance(raw_ep.get("m1_summary"), Mapping) else None,
+            "alerts": list(raw_ep.get("alerts") or []) if isinstance(raw_ep.get("alerts"), list) else [],
+            "observations": deepcopy(dict(raw_ep["observations"])) if isinstance(raw_ep.get("observations"), Mapping) else (deepcopy(dict(ledger["observations"])) if isinstance(ledger.get("observations"), Mapping) else None),
+            "p5_status": deepcopy(dict(raw_ep["p5_status"])) if isinstance(raw_ep.get("p5_status"), Mapping) else None,
         }
 
     def _live_execution_index(
@@ -4798,26 +4861,164 @@ class AstraWorkbench:
         )
         return status, by_hand_id, mainnet_filled_episodes, by_exec_id, raw_by_exec_id, all_live_by_hand
 
+    @staticmethod
+    def _is_v2_plan_id(plan_id: Any) -> bool:
+        if not isinstance(plan_id, str):
+            return False
+        m = re.fullmatch(r"daily_r16@(\d+)", plan_id.strip())
+        return bool(m and int(m.group(1)) >= 5)
+
+    @staticmethod
+    def _inverse_breakeven_usd(side: Any, short_strike: float | None, credit_per_btc: float | None) -> float | None:
+        if short_strike is None or short_strike <= 0 or credit_per_btc is None or credit_per_btc <= 0:
+            return None
+        s = str(side or "").strip().lower()
+        if s == "call":
+            denom = 1.0 - credit_per_btc
+            return round(short_strike / denom, 2) if denom > 0 else None
+        if s == "put":
+            return round(short_strike / (1.0 + credit_per_btc), 2)
+        return None
+
+    def _resolve_usdt_conversion_rate(
+        self,
+        exec_status: Mapping[str, Any] | None = None,
+        *,
+        val: Mapping[str, Any] | None = None,
+        fallback_spot: float | None = None,
+    ) -> dict[str, Any]:
+        """Resolve verifiable BTC->USDT rate with explicit source & timestamp (prefers fresh Binance BTCUSDT)."""
+        now_ms = int(self.clock_ms())
+        try:
+            fact = self.latest_fact(now_ms)
+        except Exception:
+            fact = None
+        if isinstance(fact, Mapping):
+            f_px = self._exec_float(fact.get("current_price_usd"))
+            f_ts = self._exec_int(fact.get("observation_end_ms") or fact.get("snapshot_ts_ms") or fact.get("asof_ms"))
+            f_src = str(fact.get("price_source") or fact.get("source") or "").lower()
+            is_fresh = f_ts is not None and 0 <= (now_ms - f_ts) <= 600_000
+            if f_px is not None and f_px > 0 and is_fresh and ("deribit" not in f_src):
+                return {
+                    "rate": round(f_px, 4),
+                    "rate_asof_ms": f_ts,
+                    "rate_source": "binance_btcusdt",
+                    "rate_label": "BTC/USDT",
+                    "quote_ccy": "USDT",
+                    "is_proxy": False,
+                    "rate_stale": False,
+                }
+        val_m = val if isinstance(val, Mapping) else {}
+        acct_m = (exec_status or {}).get("account") if isinstance((exec_status or {}).get("account"), Mapping) else {}
+        idx_px = self._exec_float(val_m.get("spot_usd")) or self._exec_float(acct_m.get("spot_usd"))
+        idx_ts = (
+            self._exec_int(val_m.get("valuation_asof_ms"))
+            or self._exec_int((exec_status or {}).get("updated_at_ms"))
+            or self._exec_int(acct_m.get("asof_ms"))
+        )
+        if idx_px is not None and idx_px > 0:
+            return {
+                "rate": round(idx_px, 4),
+                "rate_asof_ms": idx_ts,
+                "rate_source": "deribit_btc_usd_index_proxy",
+                "rate_label": "Deribit BTC/USD 指数（≈USDT）",
+                "quote_ccy": "USDT",
+                "is_proxy": True,
+                "rate_stale": bool(idx_ts is not None and (now_ms - idx_ts) > 600_000),
+            }
+        if fallback_spot is not None and fallback_spot > 0:
+            return {
+                "rate": round(fallback_spot, 4),
+                "rate_asof_ms": idx_ts,
+                "rate_source": "entry_spot_fallback",
+                "rate_label": "入场参考指数（≈USDT）",
+                "quote_ccy": "USDT",
+                "is_proxy": True,
+                "rate_stale": True,
+            }
+        return {
+            "rate": None,
+            "rate_asof_ms": None,
+            "rate_source": "unavailable",
+            "rate_label": "换算价缺失",
+            "quote_ccy": "USDT",
+            "is_proxy": True,
+            "rate_stale": True,
+        }
+
     def _live_outcome(self, live_summary: Mapping[str, Any], exec_status: Mapping[str, Any]) -> dict[str, Any]:
         val = live_summary.get("valuation") if isinstance(live_summary.get("valuation"), Mapping) else {}
+        conv = self._resolve_usdt_conversion_rate(
+            exec_status,
+            val=val,
+            fallback_spot=self._exec_float(live_summary.get("entry_spot_usd")),
+        )
         spot = self._exec_float(val.get("spot_usd")) or self._exec_float(live_summary.get("entry_spot_usd"))
+        conv_rate = self._exec_float(conv.get("rate"))
         realized = self._exec_float(live_summary.get("realized_pnl_btc"))
+        realized_closed = self._exec_float(live_summary.get("realized_closed_pnl_btc"))
+        if realized_closed is None and realized is not None and live_summary.get("short_liability_cleared") is True:
+            realized_closed = realized
         u_mark = self._exec_float(live_summary.get("unrealized_mark_pnl_btc"))
         u_exec = self._exec_float(live_summary.get("unrealized_executable_pnl_btc"))
+        # Authoritative BTC ledger already deducts matched EP cost & all fees inside realized_closed_pnl_btc;
+        # total_mtm = realized_closed + unrealized (NEVER add matched_net_credit_btc or subtract fees again).
+        t_mark = self._exec_float(live_summary.get("total_mtm_mark_pnl_btc"))
+        if t_mark is None and realized_closed is not None and u_mark is not None:
+            t_mark = round(realized_closed + u_mark, 8)
+        t_exec = self._exec_float(live_summary.get("total_mtm_executable_pnl_btc"))
+        if t_exec is None and realized_closed is not None and u_exec is not None:
+            t_exec = round(realized_closed + u_exec, 8)
         stale = bool(val.get("stale")) or bool(exec_status.get("stale"))
         missing_reasons = list(val.get("missing_reasons") or []) if isinstance(val.get("missing_reasons"), list) else []
+        prot_pos = self._exec_float(live_summary.get("prot_pos_btc")) or 0.0
+        short_pos = self._exec_float(live_summary.get("short_pos_btc")) or 0.0
+        long_bid_empty = (
+            bool(val["long_bid_empty"])
+            if "long_bid_empty" in val
+            else bool(prot_pos > 0 and val.get("long_bid_btc") is None and val.get("long_mark_btc") is not None)
+        )
+        short_ask_empty = (
+            bool(val["short_ask_empty"])
+            if "short_ask_empty" in val
+            else bool(short_pos > 0 and val.get("short_ask_btc") is None and val.get("short_mark_btc") is not None)
+        )
+        exec_quote_state = val.get("executable_quote_state") or (
+            "NO_EXECUTABLE_BID" if long_bid_empty
+            else "NO_EXECUTABLE_ASK" if short_ask_empty
+            else "QUOTED" if u_exec is not None
+            else "UNAVAILABLE"
+        )
+        def _to_usdt(v: float | None) -> float | None:
+            return round(v * conv_rate, 4) if (v is not None and conv_rate is not None and conv_rate > 0) else None
+
         out: dict[str, Any] = {
             "verdict": None,
             "basis": None,
             "flat_band_usd": self.LOCK_FLAT_USD,
             "pnl_btc": None,
+            "pnl_usdt": None,
             "realized_pnl_btc": realized,
+            "realized_pnl_usdt": _to_usdt(realized),
+            "realized_closed_pnl_btc": realized_closed,
+            "realized_closed_pnl_usdt": _to_usdt(realized_closed),
             "unrealized_mark_pnl_btc": u_mark,
+            "unrealized_mark_pnl_usdt": _to_usdt(u_mark),
             "unrealized_executable_pnl_btc": u_exec,
+            "unrealized_executable_pnl_usdt": _to_usdt(u_exec),
+            "total_mtm_mark_pnl_btc": t_mark,
+            "total_mtm_mark_pnl_usdt": _to_usdt(t_mark),
+            "total_mtm_executable_pnl_btc": t_exec,
+            "total_mtm_executable_pnl_usdt": _to_usdt(t_exec),
+            "long_bid_empty": long_bid_empty,
+            "short_ask_empty": short_ask_empty,
+            "executable_quote_state": exec_quote_state,
+            "usdt_conversion": conv,
             "valuation_asof_ms": self._exec_int(val.get("valuation_asof_ms")) or live_summary.get("updated_at_ms"),
             "valuation_stale": stale,
             "missing_reasons": missing_reasons,
         }
+        has_realized_closed = realized_closed is not None and abs(realized_closed) > 1e-12
         pnl_btc: float | None = None
         if live_summary.get("cashflow_settled") is True:
             if realized is not None:
@@ -4830,25 +5031,222 @@ class AstraWorkbench:
         else:
             pref = str(val.get("preferred_basis") or "").upper()
             if pref.startswith("EXECUTABLE") and u_exec is not None:
-                out["basis"] = "live_unrealized_executable"
-                pnl_btc = u_exec
+                if has_realized_closed and t_exec is not None:
+                    out["basis"] = "live_total_mtm_executable"
+                    pnl_btc = t_exec
+                else:
+                    out["basis"] = "live_unrealized_executable"
+                    pnl_btc = u_exec
             elif u_mark is not None:
-                out["basis"] = "live_unrealized_mark"
-                pnl_btc = u_mark
+                if has_realized_closed and t_mark is not None:
+                    out["basis"] = "live_total_mtm_mark"
+                    pnl_btc = t_mark
+                else:
+                    out["basis"] = "live_unrealized_mark"
+                    pnl_btc = u_mark
             elif u_exec is not None:
-                out["basis"] = "live_unrealized_executable"
-                pnl_btc = u_exec
+                if has_realized_closed and t_exec is not None:
+                    out["basis"] = "live_total_mtm_executable"
+                    pnl_btc = t_exec
+                else:
+                    out["basis"] = "live_unrealized_executable"
+                    pnl_btc = u_exec
+            elif has_realized_closed:
+                out["basis"] = "live_realized_partial"
+                pnl_btc = realized_closed
             else:
                 out["basis"] = "live_valuation_missing"
         out["pnl_btc"] = pnl_btc
+        out["pnl_usdt"] = _to_usdt(pnl_btc)
         if pnl_btc is not None:
-            if spot is not None and spot > 0:
-                usd_val = pnl_btc * spot
+            ref_px = conv_rate if (conv_rate is not None and conv_rate > 0) else spot
+            if ref_px is not None and ref_px > 0:
+                usd_val = pnl_btc * ref_px
                 out["verdict"] = ("flat" if abs(usd_val) <= self.LOCK_FLAT_USD
                                   else "profit" if usd_val > 0 else "loss")
             else:
                 out["verdict"] = "flat" if pnl_btc == 0 else ("profit" if pnl_btc > 0 else "loss")
         return out
+
+    def _load_exec_hand_enrichment(
+        self,
+        summary: Mapping[str, Any],
+        *,
+        include_series: bool = False,
+    ) -> dict[str, Any]:
+        """Read-only enrichment for V2.2+ direct-sealed exec_* episodes from frozen dossier & m1_history."""
+        out: dict[str, Any] = {
+            "ai_shadow_extra": {},
+            "frozen": {},
+            "m1_history": None,
+            "objective_evidence": [],
+            "historical_reviews": [],
+        }
+        exec_id = str(summary.get("exec_episode_id") or "").strip()
+        did = summary.get("dossier_id")
+        hid = summary.get("hand_id")
+        side = str(summary.get("side") or "").strip().lower()
+        root = self.config.shadow_dossier_root
+        hand_dir: Path | None = None
+        if root is not None and isinstance(did, str) and did and isinstance(hid, str) and hid:
+            cand = Path(root) / "dossiers" / did / "hands" / hid
+            if cand.is_dir():
+                hand_dir = cand
+
+        def _read_j(p: Path | None) -> dict[str, Any] | None:
+            if p is None or not p.is_file():
+                return None
+            try:
+                d = json.loads(p.read_bytes().decode("utf-8"))
+                return d if isinstance(d, dict) else None
+            except Exception:
+                return None
+
+        if hand_dir is not None:
+            exp_doc = _read_j(hand_dir / "expected.json") or {}
+            dec_doc = _read_j(hand_dir / "decision.json") or {}
+            plan_obj = exp_doc.get("plan") if isinstance(exp_doc.get("plan"), Mapping) else {}
+            plan_id = plan_obj.get("plan_id") or exp_doc.get("plan_id") or dec_doc.get("plan_id")
+            jdg = dec_doc.get("judgment") if isinstance(dec_doc.get("judgment"), Mapping) else {}
+            cplan = dec_doc.get("condition_plan") if isinstance(dec_doc.get("condition_plan"), Mapping) else {}
+            extra: dict[str, Any] = {}
+            if dec_doc.get("model"):
+                extra["model"] = dec_doc.get("model")
+            if plan_id:
+                extra["plan_id"] = plan_id
+            if isinstance(exp_doc.get("scheduled_at_ms"), int):
+                extra["scheduled_at_ms"] = exp_doc["scheduled_at_ms"]
+            if isinstance(exp_doc.get("frozen_at_ms") or dec_doc.get("hand_frozen_at_ms"), int):
+                extra["hand_frozen_at_ms"] = exp_doc.get("frozen_at_ms") or dec_doc.get("hand_frozen_at_ms")
+            if isinstance(dec_doc.get("decided_at_ms"), int):
+                extra["decided_at_ms"] = dec_doc["decided_at_ms"]
+            if jdg.get("strongest_counter") or jdg.get("counter"):
+                extra["counter_excerpt"] = str(jdg.get("strongest_counter") or jdg.get("counter"))[:360]
+            if jdg.get("rationale"):
+                extra["rationale_excerpt"] = str(jdg.get("rationale"))[:360]
+            if cplan.get("accepted_conditions"):
+                extra["conditions_excerpt"] = str(cplan.get("accepted_conditions"))[:600]
+            if cplan.get("invalidation"):
+                extra["m1_rule"] = cplan.get("invalidation")
+            if summary.get("p5_episode_id"):
+                extra["dossier_episode_id"] = summary.get("p5_episode_id")
+            out["ai_shadow_extra"] = extra
+
+            if include_series:
+                src_doc = _read_j(hand_dir / "evidence" / "source.json") or {}
+                frozen: dict[str, Any] = {}
+                if isinstance(exp_doc.get("frozen_at_ms"), int):
+                    frozen["frozen_at_ms"] = exp_doc["frozen_at_ms"]
+                cases = src_doc.get("cases") if isinstance(src_doc.get("cases"), list) else []
+                chosen = None
+                for c in cases:
+                    if isinstance(c, Mapping):
+                        cs = str(c.get("side") or (c.get("contract") or {}).get("side") or "").strip().lower()
+                        if side and cs == side:
+                            chosen = c
+                            break
+                if chosen is None and cases and isinstance(cases[0], Mapping):
+                    chosen = cases[0]
+                if isinstance(chosen, Mapping):
+                    mkt = chosen.get("market") if isinstance(chosen.get("market"), Mapping) else {}
+                    frozen["index_usd"] = self._exec_float(mkt.get("index_usd") or mkt.get("spot_usd"))
+                    frozen["obs_at_ms"] = self._exec_int(mkt.get("valuation_ts_ms") or chosen.get("asof_ms"))
+                    for ent in chosen.get("entries") or ():
+                        if not isinstance(ent, Mapping):
+                            continue
+                        eid = str(ent.get("id") or "")
+                        vals = ent.get("values") if isinstance(ent.get("values"), Mapping) else {}
+                        if eid in {"L0.market", "L0.clock"} and frozen.get("index_usd") is None:
+                            frozen["index_usd"] = self._exec_float(vals.get("index_usd") or vals.get("spot_usd") or vals.get("price_usd"))
+                        elif eid == "L2.scale":
+                            frozen["expected_move_usd"] = self._exec_float(vals.get("expected_move_usd"))
+                        elif eid == "L2.quote":
+                            frozen["credit_btc"] = self._exec_float(vals.get("credit_btc") or vals.get("net_credit_btc"))
+                            frozen["short_delta"] = self._exec_float(vals.get("short_delta"))
+                        elif eid == "L2.selection":
+                            frozen["short_delta_target_abs"] = self._exec_float(vals.get("short_delta_target_abs"))
+                        elif eid in {"L3.pin", "L4.pin"}:
+                            frozen["pin_strike_usd"] = self._exec_float(vals.get("pin_strike_usd") or vals.get("strike_usd"))
+                        elif eid == "L4.realized_vol":
+                            frozen["rv_24h"] = self._exec_float(vals.get("rv_24h") or vals.get("realized_vol_24h"))
+                band = src_doc.get("band_snapshot") if isinstance(src_doc.get("band_snapshot"), Mapping) else {}
+                fs = band.get("factor_snapshot") if isinstance(band.get("factor_snapshot"), Mapping) else {}
+                flow = fs.get("flow") if isinstance(fs.get("flow"), Mapping) else {}
+                if flow:
+                    frozen["flow_4h"] = self._exec_float(flow.get("spot_delta_4h") or flow.get("delta_4h_usd"))
+                    frozen["flow_12h"] = self._exec_float(flow.get("spot_delta_12h") or flow.get("delta_12h_usd"))
+                out["frozen"] = {k: v for k, v in frozen.items() if v is not None}
+
+                ev_p = hand_dir / "tracking" / "objective_evidence.jsonl"
+                if ev_p.is_file():
+                    rows: list[dict[str, Any]] = []
+                    try:
+                        for line in ev_p.read_bytes().decode("utf-8", errors="replace").splitlines():
+                            t = line.strip()
+                            if not t:
+                                continue
+                            d = json.loads(t)
+                            if isinstance(d, dict):
+                                rows.append(d)
+                    except Exception:
+                        pass
+                    out["objective_evidence"] = rows
+
+                rev_dir = hand_dir / "reviews"
+                if rev_dir.is_dir():
+                    revs: list[dict[str, Any]] = []
+                    for rsub in sorted(rev_dir.glob("rev_*")):
+                        rdoc = _read_j(rsub / "evidence.json")
+                        if isinstance(rdoc, dict):
+                            revs.append(rdoc)
+                    revs.sort(key=lambda r: int(r.get("observed_at_ms") or r.get("recorded_at_ms") or r.get("decided_at_ms") or 0))
+                    out["historical_reviews"] = revs
+
+        m1_doc = None
+        if include_series:
+            status_path = self.config.exec_status_path
+            if status_path is not None and exec_id:
+                m1_doc = _read_j(status_path.parent / "m1_history" / f"{exec_id}.json")
+            if m1_doc is None and hand_dir is not None:
+                m1_doc = _read_j(hand_dir / "tracking" / "m1_grid_checks.json")
+            out["m1_history"] = m1_doc
+        return out
+
+    @classmethod
+    def _compute_fill_averages(cls, trades: Sequence[Mapping[str, Any]], entry: Mapping[str, Any], tp: Mapping[str, Any] | None) -> dict[str, Any]:
+        sums: dict[str, list[float]] = {}
+        fees: dict[str, float] = {}
+        for tr in trades:
+            if not isinstance(tr, Mapping):
+                continue
+            purpose = str(tr.get("purpose") or "").upper()
+            if not purpose:
+                lbl = str(tr.get("label") or "")
+                for tag in ("EP", "ES", "TP", "RX", "LX"):
+                    if f"_{tag}_" in lbl or lbl.endswith(f"_{tag}"):
+                        purpose = tag
+                        break
+            amt = cls._exec_float(tr.get("amount") or tr.get("qty_btc") or tr.get("filled_amount"))
+            px = cls._exec_float(tr.get("price") or tr.get("price_btc"))
+            fee = cls._exec_float(tr.get("fee") or tr.get("fee_btc")) or 0.0
+            if purpose and amt and amt > 0 and px is not None:
+                acc = sums.setdefault(purpose, [0.0, 0.0])
+                acc[0] += px * amt
+                acc[1] += amt
+                fees[purpose] = fees.get(purpose, 0.0) + fee
+        def _avg(p: str, fallback_key: str | None = None) -> float | None:
+            if p in sums and sums[p][1] > 0:
+                return round(sums[p][0] / sums[p][1], 8)
+            return cls._exec_float(entry.get(fallback_key)) if fallback_key else None
+        return {
+            "avg_ep_btc": _avg("EP", "avg_ep_price_btc"),
+            "avg_es_btc": _avg("ES", "avg_es_price_btc"),
+            "avg_tp_btc": _avg("TP") or (cls._exec_float((tp or {}).get("avg_fill_price_btc"))),
+            "avg_rx_btc": _avg("RX"),
+            "avg_lx_btc": _avg("LX"),
+            "qty_by_purpose": {k: round(v[1], 8) for k, v in sums.items()},
+            "fees_by_purpose": {k: round(v, 8) for k, v in fees.items()},
+        }
 
     @classmethod
     def _synthesize_exec_episode(
@@ -4856,6 +5254,7 @@ class AstraWorkbench:
         summary: Mapping[str, Any],
         outcome: Mapping[str, Any],
         ai_mgmt: dict[str, Any] | None = None,
+        ai_shadow_extra: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         exec_id = str(summary.get("exec_episode_id") or "")
         settled = summary.get("cashflow_settled") is True
@@ -4869,24 +5268,32 @@ class AstraWorkbench:
             "expiry_ms": summary.get("expiry_ms"),
             "quantity_btc": summary.get("matched_qty_btc") or summary.get("target_qty_btc") or summary.get("ep_filled_btc"),
         }
+        m1_st = summary.get("m1_status") if isinstance(summary.get("m1_status"), Mapping) else {}
+        m1_gs = m1_st.get("grid_stats") if isinstance(m1_st.get("grid_stats"), Mapping) else {}
+        pt_cnt = int((ai_mgmt or {}).get("objective_evidence_count") or m1_gs.get("due_total") or 0)
         ep: dict[str, Any] = {
             "episode_id": f"exec_{exec_id}",
             "synthesized": True,
             "status": "expired" if settled else "active",
             "created_at_ms": summary.get("entry_started_at_ms") or summary.get("decided_at_ms") or summary.get("updated_at_ms") or 0,
             "latest_decision_asof_ms": outcome.get("valuation_asof_ms") or summary.get("updated_at_ms"),
-            "point_count": 0,
-            "gap_count": 0,
+            "point_count": pt_cnt,
+            "gap_count": int(m1_gs.get("uncheckable") or 0),
             "contract": contract,
             "live_execution": deepcopy(dict(summary)),
             "outcome": dict(outcome),
         }
         if did and hid:
-            ep["ai_shadow"] = {
+            shadow_doc: dict[str, Any] = {
                 "dossier_id": did,
                 "hand_id": hid,
                 "decided_at_ms": summary.get("decided_at_ms"),
             }
+            if isinstance(ai_shadow_extra, Mapping):
+                for k, v in ai_shadow_extra.items():
+                    if v is not None:
+                        shadow_doc[k] = v
+            ep["ai_shadow"] = shadow_doc
             if ai_mgmt is not None:
                 ep["ai_dossier_management"] = ai_mgmt
         return ep
@@ -5077,7 +5484,7 @@ class AstraWorkbench:
             return "v2"
         ai_sh = episode.get("ai_shadow")
         if isinstance(ai_sh, Mapping):
-            if ai_sh.get("plan_id") == "daily_r16@5":
+            if AstraWorkbench._is_v2_plan_id(ai_sh.get("plan_id")):
                 return "v2"
             sched = ai_sh.get("scheduled_at_ms")
             if isinstance(sched, int) and not isinstance(sched, bool) and sched >= 1796227200000:
@@ -5089,12 +5496,19 @@ class AstraWorkbench:
 
     def locked_candidate_list(self) -> dict[str, Any]:
         status_path = self.config.exec_status_path
+        exec_stale: bool | None = None
+        if status_path is not None:
+            try:
+                exec_stale = bool(self.execution_live_status().get("stale"))
+            except Exception:
+                exec_stale = None
         list_sig = (
             self._stat_sig(self.locked_candidates.index_path),
             self._stat_sig(self.config.state_dir / "locked_settlements.json"),
             self._stat_sig(self.config.state_dir / "decision_path" / "episode_links.json"),
             self._stat_sig(status_path),
             self._stat_sig(status_path.parent / "settled_ledger.json") if status_path is not None else (),
+            exec_stale,
             self._locked_refresh_error,
         )
         with self._locked_list_cache_lock:
@@ -5163,7 +5577,10 @@ class AstraWorkbench:
             stub_shadow = ({"ai_shadow": {"dossier_id": summary.get("dossier_id"), "hand_id": summary.get("hand_id")}}
                            if summary.get("dossier_id") and summary.get("hand_id") else None)
             ai_mgmt = self._ai_dossier_management(stub_shadow, detail=False) if stub_shadow else None
-            synth = self._synthesize_exec_episode(summary, outcome, ai_mgmt=ai_mgmt)
+            enrich_min = self._load_exec_hand_enrichment(summary, include_series=False)
+            synth = self._synthesize_exec_episode(
+                summary, outcome, ai_mgmt=ai_mgmt, ai_shadow_extra=enrich_min.get("ai_shadow_extra"),
+            )
             synth["era"] = self._episode_era(synth)
             episodes.append(synth)
 
@@ -5402,12 +5819,171 @@ class AstraWorkbench:
             if summary is None or not self._is_mainnet_filled_exec(summary):
                 raise WorkbenchError(404, "episode_not_found", "locked policy not found")
             outcome = self._live_outcome(summary, exec_status)
-            synth = self._synthesize_exec_episode(summary, outcome)
+            enrich = self._load_exec_hand_enrichment(summary, include_series=True)
+            synth = self._synthesize_exec_episode(summary, outcome, ai_shadow_extra=enrich.get("ai_shadow_extra"))
+            side = str(summary.get("side") or "").strip().lower()
+            ks = self._exec_float(summary.get("short_strike_usd"))
+            m_qty = self._exec_float(summary.get("matched_qty_btc"))
+            m_cred = self._exec_float(summary.get("matched_net_credit_btc"))
+            cred_unit = (m_cred / m_qty) if (m_qty and m_qty > 0 and m_cred is not None) else None
+            be_usd = self._inverse_breakeven_usd(side, ks, cred_unit)
+            pts_by_ts: dict[int, dict[str, Any]] = {}
+            series_sources: list[str] = []
+            m1_hist = enrich.get("m1_history") if isinstance(enrich.get("m1_history"), Mapping) else None
+            bars = m1_hist.get("bars") if (m1_hist and isinstance(m1_hist.get("bars"), list)) else []
+            if bars:
+                series_sources.append("m1_index_bars")
+                for b in bars:
+                    if isinstance(b, (list, tuple)) and len(b) >= 2:
+                        bts = self._exec_int(b[0])
+                        bpx = self._exec_float(b[1])
+                        if bts is not None and bpx is not None and bpx > 0:
+                            dist = round(((bpx - ks) if side == "put" else (ks - bpx)), 2) if ks is not None else None
+                            pts_by_ts[bts] = {
+                                "point_id": f"m1bar_{bts}",
+                                "recorded_at_ms": bts,
+                                "decision_asof_ms": bts,
+                                "source": "m1_index_bar",
+                                "metrics": {
+                                    "index_usd": bpx,
+                                    "short_buffer_usd": dist,
+                                    "breakeven_usd": be_usd,
+                                    "float_pnl_btc": None,
+                                    "realized_closed_pnl_btc": None,
+                                    "total_mtm_mark_pnl_btc": None,
+                                },
+                            }
+            hist_revs = enrich.get("historical_reviews") or []
+            if hist_revs:
+                series_sources.append("historical_review_evidence")
+                for rv in hist_revs:
+                    rts = self._exec_int(rv.get("observed_at_ms") or rv.get("recorded_at_ms") or rv.get("decided_at_ms"))
+                    diag = rv.get("evidence_diag") if isinstance(rv.get("evidence_diag"), Mapping) else {}
+                    rpx = self._exec_float(rv.get("spot_usd") or rv.get("index_usd") or diag.get("spot_usd") or diag.get("index_usd"))
+                    if rts is not None and rpx is not None and rpx > 0:
+                        dist = round(((rpx - ks) if side == "put" else (ks - rpx)), 2) if ks is not None else None
+                        pts_by_ts[rts] = {
+                            "point_id": f"rev_{rts}",
+                            "recorded_at_ms": rts,
+                            "decision_asof_ms": rts,
+                            "source": "historical_review_evidence",
+                            "metrics": {
+                                "index_usd": rpx,
+                                "short_buffer_usd": dist,
+                                "breakeven_usd": be_usd,
+                                "float_pnl_btc": None,
+                                "realized_closed_pnl_btc": None,
+                                "total_mtm_mark_pnl_btc": None,
+                            },
+                        }
+            obj_rows = enrich.get("objective_evidence") or []
+            if obj_rows:
+                series_sources.append("objective_evidence")
+                for o in obj_rows:
+                    ots = self._exec_int(o.get("ts_ms") or o.get("recorded_at_ms"))
+                    if ots is None:
+                        continue
+                    opx = self._exec_float(o.get("spot_usd"))
+                    dist = self._exec_float(o.get("buffer_usd"))
+                    if dist is None and opx is not None and ks is not None:
+                        dist = round(((opx - ks) if side == "put" else (ks - opx)), 2)
+                    pts_by_ts[ots] = {
+                        "point_id": f"obj_{ots}",
+                        "recorded_at_ms": ots,
+                        "decision_asof_ms": ots,
+                        "source": "objective_evidence",
+                        "trigger_kind": o.get("trigger_kind"),
+                        "metrics": {
+                            "index_usd": opx,
+                            "short_buffer_usd": dist,
+                            "breakeven_usd": self._exec_float(o.get("breakeven_usd")) or be_usd,
+                            "short_mark_btc": self._exec_float(o.get("short_mark_btc")),
+                            "long_mark_btc": self._exec_float(o.get("long_mark_btc")),
+                            "realized_closed_pnl_btc": self._exec_float(o.get("realized_closed_pnl_btc")),
+                            "unrealized_mark_pnl_btc": self._exec_float(o.get("unrealized_mark_pnl_btc")),
+                            "float_pnl_btc": (
+                                self._exec_float(o.get("total_mtm_mark_pnl_btc"))
+                                if self._exec_float(o.get("total_mtm_mark_pnl_btc")) is not None
+                                else self._exec_float(o.get("unrealized_mark_pnl_btc"))
+                            ),
+                            "total_mtm_mark_pnl_btc": self._exec_float(o.get("total_mtm_mark_pnl_btc")),
+                        },
+                    }
+            e_ts = self._exec_int(summary.get("entry_started_at_ms"))
+            e_px = self._exec_float(summary.get("entry_spot_usd"))
+            if e_ts is not None and e_px is not None and e_px > 0 and e_ts not in pts_by_ts:
+                pts_by_ts[e_ts] = {
+                    "point_id": f"entry_{e_ts}",
+                    "recorded_at_ms": e_ts,
+                    "decision_asof_ms": e_ts,
+                    "source": "entry_anchor",
+                    "metrics": {
+                        "index_usd": e_px,
+                        "short_buffer_usd": round(((e_px - ks) if side == "put" else (ks - e_px)), 2) if ks is not None else None,
+                        "breakeven_usd": be_usd,
+                        "float_pnl_btc": 0.0,
+                        "realized_closed_pnl_btc": 0.0,
+                        "total_mtm_mark_pnl_btc": 0.0,
+                    },
+                }
+            val_m = summary.get("valuation") if isinstance(summary.get("valuation"), Mapping) else {}
+            l_ts = self._exec_int(val_m.get("valuation_asof_ms") or summary.get("updated_at_ms"))
+            l_px = self._exec_float(val_m.get("spot_usd"))
+            if l_ts is not None and l_px is not None and l_px > 0 and l_ts not in pts_by_ts:
+                pts_by_ts[l_ts] = {
+                    "point_id": f"latest_{l_ts}",
+                    "recorded_at_ms": l_ts,
+                    "decision_asof_ms": l_ts,
+                    "source": "latest_valuation",
+                    "metrics": {
+                        "index_usd": l_px,
+                        "short_buffer_usd": round(((l_px - ks) if side == "put" else (ks - l_px)), 2) if ks is not None else None,
+                        "breakeven_usd": be_usd,
+                        "short_mark_btc": self._exec_float(val_m.get("short_mark_btc")),
+                        "long_mark_btc": self._exec_float(val_m.get("long_mark_btc")),
+                        "realized_closed_pnl_btc": outcome.get("realized_closed_pnl_btc"),
+                        "unrealized_mark_pnl_btc": outcome.get("unrealized_mark_pnl_btc"),
+                        "float_pnl_btc": outcome.get("pnl_btc"),
+                        "total_mtm_mark_pnl_btc": outcome.get("total_mtm_mark_pnl_btc"),
+                    },
+                }
+            ordered_pts = [pts_by_ts[t] for t in sorted(pts_by_ts)]
+            thinned = False
+            cap_n = max(16, int(max_points))
+            if len(ordered_pts) > cap_n:
+                step = max(1, len(ordered_pts) // cap_n)
+                ordered_pts = [p for i, p in enumerate(ordered_pts) if i == 0 or i == len(ordered_pts) - 1 or p.get("source") == "objective_evidence" or (i % step == 0)]
+                thinned = True
+            for _p in ordered_pts:
+                _m = _p.get("metrics") or {}
+                _px = _m.get("index_usd")
+                _p.setdefault("asof_ms", _p.get("recorded_at_ms"))
+                _p["spot_usd"] = _px
+                if _px is not None and _px > 0 and ks is not None:
+                    _p["short_distance_pct"] = round((((_px - ks) if side == "put" else (ks - _px)) / _px) * 100.0, 4)
+                if m_cred is not None:
+                    _p["max_profit_btc"] = m_cred
+                for _k in (
+                    "float_pnl_btc", "realized_closed_pnl_btc", "unrealized_mark_pnl_btc",
+                    "total_mtm_mark_pnl_btc", "short_mark_btc", "long_mark_btc",
+                    "short_buffer_usd", "breakeven_usd",
+                ):
+                    if _k in _m:
+                        _p[_k] = _m[_k]
+            has_mark_series = any(p["metrics"].get("total_mtm_mark_pnl_btc") is not None for p in ordered_pts)
+            note_cn = (
+                "已从 M1 指数分钟序列与客观证据档案还原真实路径；未采集逐分钟期权标记价的区间保留为空，不伪造插值。"
+                if ordered_pts and not has_mark_series
+                else ("已从客观证据档案与 M1 指数序列还原持仓路径。" if ordered_pts else "暂无持久化持仓采样点。")
+            )
             return {"schema": locked_compare.SERIES_SCHEMA, "episode": synth,
                     "live_execution": deepcopy(summary), "real_pnl_aligned": True,
                     "settlement": None,
+                    "series_sources": series_sources,
+                    "series_note_cn": note_cn,
+                    "m1_checks": list((m1_hist or {}).get("checks") or []),
                     "thesis_ledger": {"schema": thesis_ledger.SCHEMA, "status": "NO_SAMPLES", "theses": [], "llm_call_count": 0},
-                    "hold_review": None, "points": [], "gaps": [], "thinned": False,
+                    "hold_review": None, "points": ordered_pts, "gaps": [], "thinned": thinned,
                     "retention": self.locked_retention_policy(),
                     "unreadable_points": 0, "llm_call_count": 0, "execution_allowed": False}
         if not re.fullmatch(r"lce_[0-9a-f]{24}", ep_id):
@@ -5689,26 +6265,261 @@ class AstraWorkbench:
 
         if episode.get("synthesized") and live_exec is not None:
             c = episode.get("contract") if isinstance(episode.get("contract"), Mapping) else {}
-            ks, kl = c.get("short_strike_usd"), c.get("long_strike_usd")
-            width = abs(float(ks) - float(kl)) if isinstance(ks, (int, float)) and isinstance(kl, (int, float)) else None
+            side = str(c.get("side") or live_exec.get("side") or "").strip().lower()
+            ks = self._exec_float(c.get("short_strike_usd"))
+            kl = self._exec_float(c.get("long_strike_usd"))
+            width = abs(ks - kl) if (ks is not None and kl is not None) else None
             expiry = c.get("expiry_ms")
             now_ms = self.clock_ms()
             val = live_exec.get("valuation") if isinstance(live_exec.get("valuation"), Mapping) else {}
+            entry_m = live_exec.get("entry") if isinstance(live_exec.get("entry"), Mapping) else {}
+            tp_m = live_exec.get("tp") if isinstance(live_exec.get("tp"), Mapping) else None
+            trades_list = deepcopy(((raw_exec or {}).get("ledger") or {}).get("trades") or (raw_exec or {}).get("trades") or [])
+            cmds_list = deepcopy((raw_exec or {}).get("commands") or (raw_exec or {}).get("open_or_unknown_commands") or [])
+            obs_m = deepcopy(live_exec.get("observations") or ((raw_exec or {}).get("ledger") or {}).get("observations") or (raw_exec or {}).get("observations"))
+            fill_avgs = self._compute_fill_averages(trades_list, entry_m, tp_m)
+            enrich = self._load_exec_hand_enrichment(live_exec, include_series=True)
+            frozen = enrich.get("frozen") or {}
+            m1_hist = enrich.get("m1_history")
+            obj_rows = enrich.get("objective_evidence") or []
+            hist_revs = enrich.get("historical_reviews") or []
+
+            ep_copy = deepcopy(episode)
+            if isinstance(ep_copy.get("ai_shadow"), dict) and isinstance(enrich.get("ai_shadow_extra"), Mapping):
+                for ek, ev in enrich["ai_shadow_extra"].items():
+                    if ev is not None:
+                        ep_copy["ai_shadow"].setdefault(ek, ev)
+
+            m_qty = self._exec_float(live_exec.get("matched_qty_btc"))
+            m_cred = self._exec_float(live_exec.get("matched_net_credit_btc"))
+            cred_unit = (m_cred / m_qty) if (m_qty and m_qty > 0 and m_cred is not None) else None
+            be_usd = self._inverse_breakeven_usd(side, ks, cred_unit)
+            e_spot = self._exec_float(live_exec.get("entry_spot_usd")) or self._exec_float((live_exec.get("m1_status") or {}).get("entry_index_usd") if isinstance(live_exec.get("m1_status"), Mapping) else None)
+            f_spot = self._exec_float(frozen.get("index_usd"))
+            cur_spot = self._exec_float(val.get("spot_usd"))
+            em_usd = self._exec_float(frozen.get("expected_move_usd"))
+            e_buf = round(((e_spot - ks) if side == "put" else (ks - e_spot)), 2) if (e_spot is not None and ks is not None) else None
+            f_buf = round(((f_spot - ks) if side == "put" else (ks - f_spot)), 2) if (f_spot is not None and ks is not None) else None
+            c_buf = round(((cur_spot - ks) if side == "put" else (ks - cur_spot)), 2) if (cur_spot is not None and ks is not None) else None
+            buf_delta = round(c_buf - e_buf, 2) if (c_buf is not None and e_buf is not None) else None
+            e_buf_pct = round((e_buf / e_spot) * 100.0, 3) if (e_buf is not None and e_spot and e_spot > 0) else None
+            c_buf_pct = round((c_buf / cur_spot) * 100.0, 3) if (c_buf is not None and cur_spot and cur_spot > 0) else None
+            e_sigma = round(e_buf / em_usd, 3) if (e_buf is not None and em_usd and em_usd > 0) else None
+            c_sigma = round(c_buf / em_usd, 3) if (c_buf is not None and em_usd and em_usd > 0) else None
+
+            out_m = ep_copy.get("outcome") if isinstance(ep_copy.get("outcome"), Mapping) else {}
+            conv = out_m.get("usdt_conversion") if isinstance(out_m.get("usdt_conversion"), Mapping) else self._resolve_usdt_conversion_rate(val=val, fallback_spot=e_spot)
+            m1_st = live_exec.get("m1_status") if isinstance(live_exec.get("m1_status"), Mapping) else {}
+            m1_gs = (
+                (m1_hist.get("grid_stats") if isinstance(m1_hist, Mapping) and isinstance(m1_hist.get("grid_stats"), Mapping) else None)
+                or (m1_st.get("grid_stats") if isinstance(m1_st.get("grid_stats"), Mapping) else None)
+                or ((live_exec.get("m1_summary") or {}).get("grid_stats") if isinstance(live_exec.get("m1_summary"), Mapping) else None)
+            )
+            def _fmt_usd(x: float | None) -> str:
+                return f"${x:,.2f}" if x is not None else "—"
+            def _fmt_signed_usd(x: float | None) -> str:
+                return (f"+${x:,.2f}" if x > 0 else f"-${abs(x):,.2f}" if x < 0 else "$0.00") if x is not None else "—"
+            def _fmt_btc(x: float | None) -> str:
+                if x is None:
+                    return "—"
+                s = f"{x:.8f}".rstrip("0").rstrip(".")
+                return f"{s} BTC"
+
+            compare_rows: list[dict[str, Any]] = [
+                {
+                    "key": "index_spot",
+                    "label": "标的指数（BTC/USD）",
+                    "baseline_text": _fmt_usd(e_spot) + (f"（冻结 {_fmt_usd(f_spot)}）" if (f_spot is not None and e_spot != f_spot) else ""),
+                    "latest_text": _fmt_usd(cur_spot),
+                    "delta_text": _fmt_signed_usd(round(cur_spot - e_spot, 2)) if (cur_spot is not None and e_spot is not None) else "—",
+                    "status": "changed" if (cur_spot is not None and e_spot is not None and cur_spot != e_spot) else "same",
+                },
+                {
+                    "key": "short_buffer",
+                    "label": f"短腿缓冲（短腿 {_fmt_usd(ks)}）",
+                    "baseline_text": (_fmt_usd(e_buf) + (f" · {e_buf_pct:.2f}%" if e_buf_pct is not None else "") + (f" · {e_sigma:.2f}σ" if e_sigma is not None else "")) if e_buf is not None else "—",
+                    "latest_text": (_fmt_usd(c_buf) + (f" · {c_buf_pct:.2f}%" if c_buf_pct is not None else "") + (f" · {c_sigma:.2f}σ" if c_sigma is not None else "")) if c_buf is not None else "—",
+                    "delta_text": (_fmt_signed_usd(buf_delta) + ("（更安全）" if buf_delta > 0 else "（余量收窄）" if buf_delta < 0 else "")) if buf_delta is not None else "—",
+                    "status": "improved" if (buf_delta is not None and buf_delta > 0) else ("adverse" if (buf_delta is not None and buf_delta < 0) else "same"),
+                },
+                {
+                    "key": "breakeven",
+                    "label": "实盘盈亏平衡点（逆向）",
+                    "baseline_text": _fmt_usd(be_usd),
+                    "latest_text": "空头义务已解除" if live_exec.get("short_liability_cleared") else _fmt_usd(be_usd),
+                    "delta_text": _fmt_signed_usd(round((be_usd - cur_spot) if side == "call" else (cur_spot - be_usd), 2)) if (be_usd is not None and cur_spot is not None and not live_exec.get("short_liability_cleared")) else "—",
+                    "status": "improved" if live_exec.get("short_liability_cleared") else "same",
+                },
+            ]
+            if em_usd is not None:
+                compare_rows.append({
+                    "key": "expected_move",
+                    "label": "冻结预期波动（1σ）",
+                    "baseline_text": _fmt_usd(em_usd) + (f"（冻结缓冲 {_fmt_usd(f_buf)}）" if f_buf is not None else ""),
+                    "latest_text": f"剩余 {c_sigma:.2f}σ" if c_sigma is not None else "—",
+                    "delta_text": f"{(c_sigma - e_sigma):+.2f}σ" if (c_sigma is not None and e_sigma is not None) else "—",
+                    "status": "same",
+                })
+            tp_ord_st = str((tp_m or {}).get("order_status") or (tp_m or {}).get("substate") or "")
+            short_pos_v = self._exec_float(live_exec.get("short_pos_btc"))
+            prot_pos_v = self._exec_float(live_exec.get("prot_pos_btc"))
+            compare_rows.append({
+                "key": "short_leg_tp",
+                "label": "空头义务与 TP85",
+                "baseline_text": f"卖 {m_qty or '—'} BTC @ {_fmt_btc(fill_avgs.get('avg_es_btc'))}",
+                "latest_text": (
+                    f"已清零（TP 已成交 @ {_fmt_btc(fill_avgs.get('avg_tp_btc'))}）"
+                    if live_exec.get("short_liability_cleared")
+                    else f"剩余 {short_pos_v if short_pos_v is not None else '—'} BTC · TP {tp_ord_st or '—'}"
+                ),
+                "delta_text": "义务解除" if live_exec.get("short_liability_cleared") else "持有中",
+                "status": "improved" if live_exec.get("short_liability_cleared") else "same",
+            })
+            lb_bid = self._exec_float(val.get("long_bid_btc"))
+            lb_ask = self._exec_float(val.get("long_ask_btc"))
+            lb_mark = self._exec_float(val.get("long_mark_btc"))
+            compare_rows.append({
+                "key": "long_leg_quote",
+                "label": "保护腿（多头）报价",
+                "baseline_text": f"买 {live_exec.get('ep_filled_btc') or '—'} BTC @ {_fmt_btc(fill_avgs.get('avg_ep_btc'))}",
+                "latest_text": (
+                    f"持仓 {prot_pos_v or 0} BTC · 标记 {_fmt_btc(lb_mark)} · 买一 {'无买盘' if out_m.get('long_bid_empty') else _fmt_btc(lb_bid)} · 卖一 {_fmt_btc(lb_ask)}"
+                ),
+                "delta_text": "无可执行买盘（非零价值）" if out_m.get("long_bid_empty") else ("有报价" if lb_bid is not None else "—"),
+                "status": "warn" if out_m.get("long_bid_empty") else "same",
+            })
+            if m1_gs:
+                compare_rows.append({
+                    "key": "m1_grid",
+                    "label": "M1 机械网格核验",
+                    "baseline_text": f"规则 {m1_st.get('invalidation') or (m1_hist or {}).get('invalidation') or '—'} · 5m 网格",
+                    "latest_text": f"到期 {m1_gs.get('due_total', 0)} · 通过 {m1_gs.get('checked_ok', 0)} · 触发 {m1_gs.get('triggered', 0)} · 不可核验 {m1_gs.get('uncheckable', 0)}",
+                    "delta_text": (
+                        f"已停止（{m1_gs.get('stopped_reason')}）" if m1_gs.get("stopped_reason")
+                        else f"补采轮询 {m1_gs.get('retry_polls', 0)} 次"
+                    ),
+                    "status": "adverse" if (m1_gs.get("triggered") or 0) > 0 else ("warn" if (m1_gs.get("uncheckable") or 0) > 0 else "improved"),
+                })
+            elif m1_st:
+                unck = m1_st.get("uncheckable") if isinstance(m1_st.get("uncheckable"), Mapping) else {}
+                due_arr = unck.get("due_checkpoints") if isinstance(unck.get("due_checkpoints"), list) else []
+                compare_rows.append({
+                    "key": "m1_grid",
+                    "label": "M1 机械网格核验",
+                    "baseline_text": f"规则 {m1_st.get('invalidation') or '—'} · 5m 网格",
+                    "latest_text": f"状态 {m1_st.get('health') or '—'} · 待核网格 {len(due_arr)}" + (f"（轮询 {unck.get('consecutive_failures')} 次）" if unck.get("consecutive_failures") else ""),
+                    "delta_text": "空头已清零，历史异常不再构成当前风险" if live_exec.get("short_liability_cleared") else (str(unck.get("gap_kind") or "—")),
+                    "status": "same" if live_exec.get("short_liability_cleared") else ("warn" if due_arr else "improved"),
+                })
+            if frozen.get("pin_strike_usd") is not None or hist_revs:
+                last_pin = None
+                if hist_revs:
+                    ld = hist_revs[-1].get("evidence_diag") if isinstance(hist_revs[-1].get("evidence_diag"), Mapping) else {}
+                    last_pin = self._exec_float(ld.get("pin_strike_usd") or hist_revs[-1].get("pin_strike_usd"))
+                if frozen.get("pin_strike_usd") is not None or last_pin is not None:
+                    compare_rows.append({
+                        "key": "pin_strike",
+                        "label": "同到期 Pin 位置",
+                        "baseline_text": _fmt_usd(self._exec_float(frozen.get("pin_strike_usd"))),
+                        "latest_text": _fmt_usd(last_pin) if last_pin is not None else "未采集最新 Pin",
+                        "delta_text": _fmt_signed_usd(round(last_pin - float(frozen["pin_strike_usd"]), 2)) if (last_pin is not None and frozen.get("pin_strike_usd") is not None) else "—",
+                        "status": "same",
+                    })
+            if frozen.get("flow_4h") is not None or frozen.get("flow_12h") is not None:
+                compare_rows.append({
+                    "key": "spot_flow",
+                    "label": "入场冻结现货主动流",
+                    "baseline_text": f"4h {frozen.get('flow_4h', '—')} · 12h {frozen.get('flow_12h', '—')}",
+                    "latest_text": "（见客观证据档案 / 历史复核）",
+                    "delta_text": "—",
+                    "status": "same",
+                })
+
+            obs_count = len(obj_rows) or len((m1_hist or {}).get("bars") or []) or len(hist_revs)
+            limitations: list[str] = []
+            if not obj_rows:
+                limitations.append("本局尚无维护侧车写入的逐点期权标记价序列，曲线以真实指数与成交锚点呈现，不伪造插值。")
+            if out_m.get("long_bid_empty"):
+                limitations.append("残余保护腿当前盘口无买单（long_bid_btc=null），即时变现下限按 0 计算，不代表合约真实零价值。")
+            if live_exec.get("short_liability_cleared") and not live_exec.get("cashflow_settled"):
+                limitations.append("空头义务已解除（TP 成交），M1 实时轮询已停止，等待到期官方结算。")
+
             return {
                 "schema": locked_compare.SCHEMA,
                 "synthesized": True,
-                "episode": deepcopy(episode),
+                "episode": ep_copy,
                 "fixed_contract": {**dict(c), "width_usd": width},
-                "baseline": {"asof_ms": live_exec.get("entry_started_at_ms")},
-                "latest": {"asof_ms": val.get("valuation_asof_ms") or live_exec.get("updated_at_ms")},
+                "baseline": {
+                    "asof_ms": live_exec.get("entry_started_at_ms"),
+                    "frozen_at_ms": frozen.get("frozen_at_ms"),
+                    "frozen_index_usd": f_spot,
+                    "entry_spot_usd": e_spot,
+                    "entry_buffer_usd": e_buf,
+                    "entry_buffer_pct": e_buf_pct,
+                    "expected_move_usd": em_usd,
+                    "frozen_credit_btc": frozen.get("credit_btc"),
+                    "actual_breakeven_usd": be_usd,
+                    "fill_averages": fill_avgs,
+                    "matched_net_credit_btc": m_cred,
+                    "credit_per_btc": round(cred_unit, 8) if cred_unit is not None else None,
+                    "observations": obs_m,
+                },
+                "latest": {
+                    "asof_ms": val.get("valuation_asof_ms") or live_exec.get("updated_at_ms"),
+                    "spot_usd": cur_spot,
+                    "buffer_usd": c_buf,
+                    "buffer_pct": c_buf_pct,
+                    "long_mark_btc": lb_mark,
+                    "long_bid_btc": lb_bid,
+                    "long_ask_btc": lb_ask,
+                    "long_bid_empty": out_m.get("long_bid_empty"),
+                    "executable_quote_state": out_m.get("executable_quote_state"),
+                    "phase": live_exec.get("phase"),
+                    "short_liability_cleared": live_exec.get("short_liability_cleared"),
+                    "cashflow_settled": live_exec.get("cashflow_settled"),
+                },
                 "overview": {
                     "remaining_to_expiry_ms": max(0, expiry - now_ms) if isinstance(expiry, int) else None,
-                    "reference_result": {},
-                    "path_now": None,
+                    "baseline_breakeven_usd": be_usd,
+                    "entry_buffer_usd": e_buf,
+                    "current_buffer_usd": c_buf,
+                    "buffer_delta_usd": buf_delta,
+                    "expected_move_usd": em_usd,
+                    "entry_sigma": e_sigma,
+                    "current_sigma": c_sigma,
+                    "reference_result": {
+                        "realized_closed_pnl_btc": out_m.get("realized_closed_pnl_btc"),
+                        "unrealized_mark_pnl_btc": out_m.get("unrealized_mark_pnl_btc"),
+                        "total_mtm_mark_pnl_btc": out_m.get("total_mtm_mark_pnl_btc"),
+                        "total_mtm_executable_pnl_btc": out_m.get("total_mtm_executable_pnl_btc"),
+                        "pnl_btc": out_m.get("pnl_btc"),
+                        "pnl_usdt": out_m.get("pnl_usdt"),
+                    },
+                    "path_now": (
+                        "SHORT_LIABILITY_CLEARED" if live_exec.get("short_liability_cleared")
+                        else ("OUTSIDE_SHORT" if (c_buf is not None and c_buf > 0) else ("AT_OR_INSIDE_SHORT" if c_buf is not None else None))
+                    ),
                 },
-                "rows": [],
+                "rows": compare_rows,
                 "explanations": {},
-                "process": {"observed_count": 0, "gaps": []},
+                "process": {"observed_count": obs_count, "gaps": []},
+                "m1_history": (
+                    {
+                        "grid_stats": m1_gs,
+                        "had_historical_uncheckable": bool((m1_hist or {}).get("had_historical_uncheckable") or m1_st.get("had_historical_uncheckable") or ((m1_gs or {}).get("historical_uncheckable_count") or 0) > 0),
+                        "checks": list((m1_hist or {}).get("checks") or [])[-192:],
+                        "bar_count": (m1_hist or {}).get("bar_count"),
+                        "conflict_count": (m1_hist or {}).get("conflict_count"),
+                        "source": (m1_hist or {}).get("source") or ("m1_history" if m1_hist else "public_status"),
+                    }
+                    if (m1_hist or m1_gs or m1_st)
+                    else None
+                ),
+                "objective_evidence": obj_rows[-96:],
+                "historical_review_count": len(hist_revs),
+                "fill_averages": fill_avgs,
+                "observations": obs_m,
+                "usdt_conversion": conv,
                 "sampling": {
                     "interval_ms": self.config.locked_sample_interval_ms,
                     "sampler_thread": self._sampler_running,
@@ -5716,11 +6527,11 @@ class AstraWorkbench:
                     "collector_error": self._locked_refresh_error or self._last_refresh_error,
                     "max_active": self.config.locked_max_active,
                 },
-                "limitations_cn": [],
+                "limitations_cn": limitations,
                 "settlement": None,
                 "live_execution": deepcopy(dict(live_exec)),
-                "trades": deepcopy(((raw_exec or {}).get("ledger") or {}).get("trades") or (raw_exec or {}).get("trades") or []),
-                "commands": deepcopy((raw_exec or {}).get("commands") or (raw_exec or {}).get("open_or_unknown_commands") or []),
+                "trades": trades_list,
+                "commands": cmds_list,
                 "two_stage_settlement": deepcopy(((raw_exec or {}).get("ledger") or {}).get("two_stage_settlement")),
                 "llm_call_count": 0,
             }
@@ -7338,7 +8149,7 @@ class AstraWorkbench:
         def _paced_expiry_gamma_get_json(url: str, params: Mapping[str, Any]) -> Any:
             if self.expiry_gamma_get_json is cross_asset.default_get_json:
                 if deribit_cooldown.remaining_ms(now_ms=self.clock_ms(), lane="background") > 0:
-                    raise discovery.DeribitPublicError("DERIBIT_HTTP_429", "deribit shared cooldown active", status=429)
+                    raise discovery.DeribitPublicError("DERIBIT_SHARED_COOLDOWN", "deribit shared cooldown active")
                 deribit_cooldown.reserve_slot(
                     min_interval_s=0.10,
                     priority="background",
@@ -7881,24 +8692,24 @@ class AstraWorkbench:
                 return hit[2], hit[3]
             return None
 
-    def view_body(self, view_kind: str) -> tuple[bytes, bytes | None]:
+    def view_body(self, view_kind: str, *, bust: bool = False) -> tuple[bytes, bytes | None]:
         """Serialized GET /api/workbench body (page or reading), built once per VIEW_BODY_TTL_MS
-        and shared. Lock order: the builder takes _body_build_lock, then (inside cached_view)
-        _view_lock; it holds _body_lock only for the final store, never while waiting. Under
-        memory shedding a body up to 2 minutes old is served rather than building one."""
+        and shared. ``bust=True`` forces a fresh local read-only re-projection (zero extra Deribit calls)."""
         now = self.clock_ms()
         hard = self._memory.get("level") == "hard"
-        hit = self._cached_body(view_kind, now, allow_stale_ms=120_000 if hard else 0)
-        if hit is not None:
-            return hit
+        if not bust:
+            hit = self._cached_body(view_kind, now, allow_stale_ms=120_000 if hard else 0)
+            if hit is not None:
+                return hit
         if hard:
             raise WorkbenchError(503, "memory_pressure", "工作台内存紧张，稍后自动重试")
         if not self._body_build_lock.acquire(timeout=VIEW_BODY_WAIT_S):
             raise WorkbenchError(503, "server_busy", "工作台繁忙，稍后自动重试")
         try:
-            hit = self._cached_body(view_kind, self.clock_ms())  # built while we waited
-            if hit is not None:
-                return hit
+            if not bust:
+                hit = self._cached_body(view_kind, self.clock_ms())  # built while we waited
+                if hit is not None:
+                    return hit
             with self._body_lock:
                 version = self._view_version
             built_at = self.clock_ms()
@@ -8008,6 +8819,8 @@ class AstraWorkbench:
                      "expiry_gamma": self.expiry_gamma_view(view.get("candidates") or [], now),
                      "decision_path": self.decision_path_overview(),
                      "runtime_release": release_core.runtime_release_info(),
+                     "deribit_budget": deribit_cooldown.bucket_status(now_ms=now),
+                     "ai_hold_review_retired": True,
                      "runtime": {"memory": dict(self._memory), "threads": threading.active_count()}})
         for item in view.get("candidates") or []:
             held = item.get("held_capture")
@@ -9326,6 +10139,14 @@ class AstraWorkbench:
             out["locked_unfilled_hands"] = self._locked_unfilled_hands(out, all_live_by_hand, by_hand_id, now_ms)
         except Exception:
             out["locked_unfilled_hands"] = []
+        act_ep = out.get("active_episode") if isinstance(out.get("active_episode"), Mapping) else {}
+        act_val = ((act_ep.get("ledger") or {}).get("valuation") if isinstance(act_ep.get("ledger"), Mapping) else {})
+        out["usdt_conversion"] = self._resolve_usdt_conversion_rate(
+            out,
+            val=act_val if isinstance(act_val, Mapping) else None,
+            fallback_spot=self._exec_float(act_ep.get("entry_spot_usd")),
+        )
+        out["ai_hold_review_retired"] = True
         return out
 
 
@@ -9705,7 +10526,8 @@ def make_handler(workbench: AstraWorkbench):
                     if view_kind == "full":
                         self._json(200, workbench.cached_view(reading_only=False))
                     else:
-                        body, packed = workbench.view_body("page" if view_kind == "page" else "reading")
+                        bust_flag = str((query.get("bust") or [""])[0]).strip().lower() in {"1", "true", "yes"}
+                        body, packed = workbench.view_body("page" if view_kind == "page" else "reading", bust=bust_flag)
                         if packed is not None and self._accepts_gzip():
                             self._send_json_body(200, packed, content_encoding="gzip")
                         else:

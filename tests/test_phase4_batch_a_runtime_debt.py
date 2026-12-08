@@ -473,14 +473,23 @@ def test_a3_tp_backoff_resets_on_max_price_change_and_allows_m1_preemption(tmp_p
         assert tp_submits[0] == 2
         assert any(c.purpose == "TP" and c.status == contracts.CommandStatus.OPEN for c in st.get_commands(ep.episode_id))
 
-        # Now test P5 authorized AI_REVOKE preempts even during TP_REJECT_BACKOFF_WAIT
+        # V2.3.1: Retired AI_REVOKE must NOT preempt; mechanical M1_MECHANICAL DOES preempt during TP_REJECT_BACKOFF_WAIT
         p2._write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms, position=ep)
         venue.set_spot_usd("61900")
         venue.set_book(ep.short_instrument, bid="0.010", bid_size="5.0", ask="0.012", ask_size="5.0", mark_price="0.011", min_price="0.0001", max_price="0.05", match_resting=False)
+        coord.run_tick(now_ms=venue.server_time_ms + 250)
+        ep_rev_ignored = st.get_episode(ep.episode_id)
+        assert ep_rev_ignored is not None and ep_rev_ignored.exit_latched is False
+
+        st.conn.execute(
+            "UPDATE episodes SET m1_triggered_at_ms = ? WHERE episode_id = ?",
+            (venue.server_time_ms + 300, ep.episode_id),
+        )
+        st.conn.commit()
         coord.run_tick(now_ms=venue.server_time_ms + 500)
         ep_after = st.get_episode(ep.episode_id)
         assert ep_after is not None and ep_after.exit_latched is True
-        assert ep_after.exit_latch_reason == "AI_REVOKE"
+        assert ep_after.exit_latch_reason == "M1_MECHANICAL"
     finally:
         st.close()
 

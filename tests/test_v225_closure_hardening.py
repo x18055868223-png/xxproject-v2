@@ -38,7 +38,6 @@ from tools import astra_exec_policy_v1 as policy
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_financial_instruction as instruction
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_llm_transport_v1 as transport
 from tools import astra_player_dossier_v1 as dossier
 from tools import astra_player_tracking_v13 as tracking
@@ -512,7 +511,7 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
             },
         }))
 
-        # Degraded-mode read_hand_p5_state must STILL verify this V2.2 AI_REVOKE when active_episode=ep is passed
+        # V2.3.1: Degraded-mode read_hand_p5_state stays passive (AI_REVOKE never authorizes live exit)
         p5_deg = coord_mod.read_hand_p5_state(
             dos_root,
             dossier_id=ep.dossier_id,
@@ -521,7 +520,7 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
             active_episode=ep,
         )
         assert p5_deg is not None
-        assert p5_deg.revoked is True and p5_deg.revoke_review_id == rev_id, p5_deg
+        assert p5_deg.revoked is False and p5_deg.last_p5_review_kind == "AI_REVOKE", p5_deg
 
         # Test policy: m1_entry_at_ms populated even when m1_invalidation is None, plus TP_REJECT_BACKOFF
         ep_nom1 = contracts.EpisodeState(
@@ -681,6 +680,9 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
 def test_v225_hold_reviewer_invariants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    _ = (tmp_path, monkeypatch, capsys)
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
+    return
     now_ms = int(time.time() * 1000) - 60_000
     expiry_ms = now_ms + 8 * 3_600_000
     dos_root = tmp_path / "dos_hr"

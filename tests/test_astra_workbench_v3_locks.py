@@ -698,7 +698,7 @@ def test_live_tracking_filters_counts_list_and_detail_states():
         "two_stage_settlement": {"crosscheck": {"settlement_price_usd": 96200}},
     }
     det_synth = run("return L.lockDetail(p.d, { session: true, series: { points: [], thesis_ledger: { status: 'NO_SAMPLES' } } }).textContent;", {"d": synth})
-    assert "已实现盈亏" in det_synth and "+0.00018 BTC" in det_synth and "交割价 96,200 USD" in det_synth
+    assert "已实现净盈亏" in det_synth and "+0.00018 BTC" in det_synth and "交割价 $96,200.00" in det_synth
     assert "之后的变化（明细）" not in det_synth and "undefined" not in det_synth
 
     # Coordinator settled exit reasons must map cleanly in list state

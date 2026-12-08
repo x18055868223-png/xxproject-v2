@@ -10,6 +10,7 @@ WatchdogSec=300
 User=bitnami
 Group=bitnami
 WorkingDirectory=/opt/xxproject/current
+Environment=ASTRA_DERIBIT_COOLDOWN_FILE=/var/lib/xxproject/workbench/deribit_cooldown.json
 EnvironmentFile=/etc/signal-audit/signal-producer.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1

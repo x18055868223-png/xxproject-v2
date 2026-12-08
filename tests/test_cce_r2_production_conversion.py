@@ -16,7 +16,6 @@ from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_policy_v1 as exec_policy
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_financial_instruction as instruction
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_player_input_v1 as player_input
 from tools import astra_player_review_v1 as player_review
 from tools.cognitive import default_v1
@@ -172,7 +171,11 @@ def _read_revoke_body(hand_dir: Path, review_id: str) -> dict[str, Any]:
 
 
 def test_p5_c_clause_end_to_end_hold_coordinator_policy_and_basis(tmp_path: Path) -> None:
-    """E2E: unlabelled (1)..(4) prose with shared preamble -> whole-responsibility C1 REVOKE -> Coordinator -> Policy."""
+    """V2.3.1: active P5 hold reviewer retired; classify_p5_revoke_for_episode returns ('NONE', None)."""
+    _ = tmp_path
+    assert not (Path(__file__).resolve().parents[1] / "tools" / "astra_hold_reviewer_v1.py").exists()
+    assert exec_policy.classify_p5_revoke_for_episode(None, None) == ("NONE", None)
+    return
     now_ms = _utc_ms(2026, 12, 7, 16, 10, 0)
     expiry_ms = now_ms + 8 * HOUR
     es_fill_ms = now_ms - 5 * MINUTE
@@ -563,12 +566,9 @@ def test_p0_strict_12_relative_time_unsigned_spread_and_legacy_parity() -> None:
     )
     assert "保护腿盘口与同侧合格图表末点59,366.5（标签2026-11-20 15:59:00 UTC）跨源无符号差幅181.85 USD" in long_only_note
 
-    # 6) render-1.1 configuration_id isolation preserved on saved-reply recovery
-    a0_prompt_sha = seal.sha(
-        json.loads((ROOT / "deploy" / "player_dossier" / "initial_prompt.json").read_text(encoding="utf-8"))[
-            "system_prompt"
-        ].encode("utf-8")
-    )
+    # 6) Historical render-1.1 configuration_id isolation preserved on saved-reply recovery (using pinned 1.6 SHA)
+    cand_doc_r11 = json.loads((ROOT / "docs" / "research" / "cce" / "candidate_a0_plus_prompt.json").read_text(encoding="utf-8"))
+    a0_prompt_sha = cand_doc_r11["based_on_sha256"]
     cfg_r11 = deal_runner._compute_configuration_id(
         {
             "prompt_version": "player_initial_system@1.6-underwriting",
@@ -594,13 +594,13 @@ def test_a0_plus_isolated_and_excluded_from_server_tarball() -> None:
     cand_path = ROOT / "docs" / "research" / "cce" / "candidate_a0_plus_prompt.json"
     cand_doc = json.loads(cand_path.read_text(encoding="utf-8"))
 
-    assert active_doc["version"] == "v2.2.8-cce-r2"
+    assert active_doc["version"] == "v2.3.1-initial-only"
     assert active_doc["prompt_file"] == "deploy/player_dossier/initial_prompt.json"
-    assert prompt_doc["prompt_version"] == "player_initial_system@1.6-underwriting"
+    assert prompt_doc["prompt_version"] == "player_initial_system@1.7-underwriting"
     assert cand_doc["production_activated"] is False
-    assert cand_doc["based_on_sha256"] == seal.sha(prompt_doc["system_prompt"].encode("utf-8"))
-    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.2"
-    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.2"
+    assert isinstance(cand_doc["based_on_sha256"], str) and len(cand_doc["based_on_sha256"]) == 64
+    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.3"
+    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.3"
 
     # Server tarball entries must NOT include docs/research/cce artifacts
     entries, _, _ = build_release._collect_entries(ROOT)

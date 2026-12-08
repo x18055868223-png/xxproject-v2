@@ -28,7 +28,6 @@ from tools import astra_exec_contracts_v1 as contracts
 from tools import astra_exec_store_v1 as store_mod
 from tools import astra_execution_coordinator_v1 as coord_mod
 from tools import astra_financial_instruction as instruction
-from tools import astra_hold_reviewer_v1 as hold_reviewer
 from tools import astra_market_snapshot_v1 as market_snap
 from tools import astra_player_input_v1 as player_input
 from tools import astra_research_archive_v1 as archive_mod
@@ -803,7 +802,7 @@ def test_lifecycle_path1_real_put_ep_before_es_tp_settled_and_lx_vs_residual_hol
             vx.set_book(qx["long_inst"], bids=[(D(long_bid), D("5"))], asks=[(D("0.0034"), D("5"))], mark_price=D(long_bid))
             base_min = ((epx.m1_entry_at_ms or vx.server_time_ms) // MINUTE) * MINUTE + MINUTE
             adpx.chart_points = [(base_min, D("45400"))]  # < short 45500
-            vx.set_server_time(base_min + 5_000)
+            vx.set_server_time(base_min + 120_000)
             m1_tests._step_m1_sync(cx, epx.episode_id, vx.server_time_ms)
             exec_p2._drive(cx, vx, qx["short_inst"], qx["long_inst"], n=4, dt_ms=200)
             ep_mid = stx.get_episode(epx.episode_id)
@@ -837,13 +836,16 @@ def test_lifecycle_path2_real_call_125_fee_cap_and_inprocess_m1(tmp_path: Path) 
         assert len(ep_fills) == 1 and D(ep_fills[0]["fee_btc"]) == D("0.000015")
         assert D(st.rebuild_episode_ledger(ep.episode_id)["entry"]["matched_net_credit_btc"]) == D("0.000435")
 
-        # Exact M1 checkpoint & maturity buffer (t0 + 4s too early -> 0 chart calls; t0 + 5s triggers breach)
+        # Exact M1 checkpoint & maturity buffer (t0 + 119s maturing -> 0 chart calls; t0 + 120s triggers breach)
         t0_min = ((ep.m1_entry_at_ms or v.server_time_ms) // MINUTE) * MINUTE + MINUTE
         adp.chart_points = [(t0_min, D("49050"))]  # Call breach: > short 49000
         v.set_server_time(t0_min + 4_000)
         m1_tests._step_m1_sync(coord, ep.episode_id, v.server_time_ms)
         assert adp.chart_calls == 0
-        v.set_server_time(t0_min + 5_000)
+        v.set_server_time(t0_min + 119_000)
+        m1_tests._step_m1_sync(coord, ep.episode_id, v.server_time_ms)
+        assert adp.chart_calls == 0
+        v.set_server_time(t0_min + 120_000)
         m1_tests._step_m1_sync(coord, ep.episode_id, v.server_time_ms)
         assert adp.chart_calls == 1
         exec_p2._drive(coord, v, q["short_inst"], q["long_inst"], n=5, dt_ms=200)
@@ -888,32 +890,13 @@ def test_lifecycle_path3_p5_dual_proof_revoke_and_path4_expiry_settlement(tmp_pa
             }
             return [created, _done(item, 0), _response_event("response.completed", body, [item])]
 
-        with _responses_server(_hold_sse) as (ep_url, _):
-            # Unverified REVOKE without touch or qualified post-ES evidence -> AI_REVOKE_UNVERIFIED
-            r_unver = hold_reviewer.review_active_episode(
-                episode=ep,
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 30_000, 46_800.0)],
-                llm_config={"endpoint": ep_url, "api_key": "test-only", "model": "gpt-test", "timeout_s": 5},
-                spot_usd=D("46800"),
-                clock=lambda: es_ts + 35_000,
-            )
-            assert r_unver["status"] == "AI_REVOKE_UNVERIFIED"
-            r = hold_reviewer.review_active_episode(
-                episode=ep,
-                hand_dir=hand_dir,
-                index_points=[(es_ts + 60_000, 45_500.0)],
-                llm_config={"endpoint": ep_url, "api_key": "test-only", "model": "gpt-test", "timeout_s": 5},
-                spot_usd=D("45500"),
-                qualified_evidence=[{"ref_id": "E_FLOW_24", "channel": "spot_flow", "source": "binance_spot_aggtrades", "asof_ms": es_ts + 60_000, "available_at_ms": es_ts + 61_000, "summary": "cvd=-300"}],
-                clock=lambda: es_ts + 65_000,
-            )
-            assert r["status"] == "AI_REVOKE_AUTHORIZED"
+        # V2.3.1: P5 active AI hold review retired; drive early unwind path via M1_MECHANICAL
+        exec_p2._trigger_m1(st, ep, es_ts + 65_000)
         v.set_server_time(es_ts + 66_000)
         exec_p2._drive(coord, v, q["short_inst"], q["long_inst"], n=12, dt_ms=5_000)
         ep_done = st.get_episode(ep.episode_id)
         assert ep_done is not None and ep_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_done.exit_latch_reason == "M1_MECHANICAL"
     finally:
         st.close()
 
