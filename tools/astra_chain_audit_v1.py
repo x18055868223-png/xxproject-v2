@@ -420,12 +420,15 @@ class ChainAuditLog:
 
     # ── serving ─────────────────────────────────
     def index(self) -> dict[str, Any]:
-        cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = getattr(self, "_index_cache", None)
-        if cache is None:
-            cache = {}
-            self._index_cache = cache
+        with self._lock:
+            cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] | None = getattr(self, "_index_cache", None)
+            if cache is None:
+                cache = {}
+                self._index_cache = cache
+            snapshot_cache = dict(cache)
         files = []
         seen: set[str] = set()
+        updates: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         if self.root.exists():
             for path in sorted(self.root.glob("chain-*.jsonl"), reverse=True):
                 if not (_DAY_FILE.match(path.name) or path.name == DAILY_FILE):
@@ -436,7 +439,7 @@ class ChainAuditLog:
                 except OSError:
                     continue
                 sig = (st.st_size, st.st_mtime_ns)
-                hit = cache.get(path.name)
+                hit = snapshot_cache.get(path.name)
                 if hit is not None and hit[0] == sig:
                     entry = hit[1]
                 else:
@@ -448,10 +451,13 @@ class ChainAuditLog:
                              "kinds": kinds, "first_ts_ms": rows[0]["ts_ms"] if rows else None,
                              "last_ts_ms": rows[-1]["ts_ms"] if rows else None,
                              "chain_ok": verify_rows(rows)["ok"]}
-                    cache[path.name] = (sig, entry)
+                    updates[path.name] = (sig, entry)
                 files.append({**entry, "kinds": dict(entry["kinds"])})
-        for stale in [k for k in cache if k not in seen]:
-            cache.pop(stale, None)
+        with self._lock:
+            cache = self._index_cache
+            cache.update(updates)
+            for stale in [k for k in list(cache) if k not in seen]:
+                cache.pop(stale, None)
         return {"schema": SCHEMA + ":index", "interval_ms": self.interval_ms, "retention_days": self.retention_days,
                 "last_record_ms": self.last_record_ms, "last_error": self.last_error, "files": files,
                 "guide_doc": "docs/astra/CHAIN_AUDIT_LOG.md"}

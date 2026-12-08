@@ -1713,6 +1713,29 @@ def review_display_for_candidate(
 
 
 
+_BOOK_TOPS_CACHE_MAX = 32
+_DELTA_MEM_CACHE_MAX = 512
+
+
+def _slim_btc_map_for_display(raw_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep price-map display fields while dropping multi-MB source/freeze manifests."""
+    return {
+        k: deepcopy(v)
+        for k, v in raw_map.items()
+        if k not in {"source_manifest", "freeze_manifest", "btc_map_manifests"}
+    }
+
+
+def _extract_book_tops_from_point(point: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    market = (((point or {}).get("packet") or {}).get("raw_payload") or {}).get("market") or {}
+    out: dict[str, Any] = {}
+    for leg in ("short", "long"):
+        book = market.get(f"{leg}_book") or {}
+        if book:
+            out[leg] = {"bid": book.get("best_bid_price"), "ask": book.get("best_ask_price")}
+    return out or None
+
+
 def _normalize_review_purpose(purpose: str | None) -> str:
     value = (purpose or REVIEW_PURPOSE).strip().lower()
     if value not in _REVIEW_PURPOSES:
@@ -1910,6 +1933,7 @@ class AstraWorkbench:
         self._quote_gap_runs: dict[str, dict[str, Any]] = {}
         self._held_snapshot_ids: set[str] = set()
         self._lockable_points = reading.CompressedPoints()
+        self._book_tops_cache: dict[str, dict[str, Any] | None] = {}
         self._locked_detail_cache: dict[str, Any] = {}
         self._locked_detail_lock = threading.RLock()
         self.locked_candidates = locked_store.LockedCandidateStore(
@@ -2011,6 +2035,7 @@ class AstraWorkbench:
         )
         self._deribit_priority_local = threading.local()
         self._discovery_round_seq = 0
+        self._delta_mem_cache_lock = threading.Lock()
         self._delta_mem_cache: dict[str, dict[str, Any]] = {}
         self._shadow_quote_slots: dict[str, dict[str, Any]] = {}
         self._shadow_key_locks: dict[str, threading.Lock] = {}
@@ -2295,12 +2320,14 @@ class AstraWorkbench:
 
         def _delta_cache_get(name: str) -> Mapping[str, Any] | None:
             now_chk = self.clock_ms()
-            mem = self._delta_mem_cache.get(name)
-            if isinstance(mem, Mapping):
-                obs = mem.get("delta_observed_at_ms")
-                rec = mem.get("delta_book_received_ms")
+            with self._delta_mem_cache_lock:
+                mem = self._delta_mem_cache.get(name)
+                mem_copy = deepcopy(dict(mem)) if isinstance(mem, Mapping) else None
+            if mem_copy is not None:
+                obs = mem_copy.get("delta_observed_at_ms")
+                rec = mem_copy.get("delta_book_received_ms")
                 if isinstance(obs, int) and isinstance(rec, int) and 0 <= now_chk - obs <= _DELTA_CACHE_TTL_MS and 0 <= now_chk - rec <= _DELTA_CACHE_TTL_MS:
-                    return deepcopy(dict(mem))
+                    return mem_copy
             rec_obj = self.data_engine.read(
                 _DELTA_CACHE_PRODUCT, now_ms=now_chk, usage=_DELTA_CACHE_USAGE,
                 scope={"instrument_name": name, "permission": "public_read_only"},
@@ -2308,7 +2335,7 @@ class AstraWorkbench:
             if (rec_obj.get("usage_decision") or {}).get("can_use"):
                 vals = (rec_obj.get("content") or {}).get("values") or {}
                 if isinstance(vals, Mapping):
-                    self._delta_mem_cache[name] = deepcopy(dict(vals))
+                    self._put_delta_mem_cache(name, deepcopy(dict(vals)))
                     return deepcopy(dict(vals))
             return None
 
@@ -2339,7 +2366,7 @@ class AstraWorkbench:
             def _delta_cache_put(name: str, entry: Mapping[str, Any]) -> None:
                 copy_entry = deepcopy(dict(entry))
                 pending_deltas[name] = copy_entry
-                self._delta_mem_cache[name] = copy_entry
+                self._put_delta_mem_cache(name, copy_entry)
 
             live_http = (discovery._public_get is _REAL_DISCOVERY_PUBLIC_GET) or getattr(self, "_force_discovery_pacing", False)
             active_pacer = (
@@ -2740,14 +2767,23 @@ class AstraWorkbench:
                         max_abs=discovery.DEFAULT_SHORT_DELTA_MAX_ABS,
                     )
                     if cat in {"verified_eligible", "verified_above_max"}:
-                        self._delta_mem_cache[inst_name] = {
+                        self._put_delta_mem_cache(inst_name, {
                             "instrument_name": inst_name,
                             "greeks": dict(greeks),
                             "delta_observed_at_ms": book["timestamp"],
                             "delta_source": "public/get_order_book.greeks.delta",
                             "delta_book_received_ms": received,
                             "response_hash": discovery._hash({"result": book}),
-                        }
+                        })
+
+    def _put_delta_mem_cache(self, name: str, entry: dict[str, Any]) -> None:
+        with self._delta_mem_cache_lock:
+            self._delta_mem_cache[name] = entry
+            while len(self._delta_mem_cache) > _DELTA_MEM_CACHE_MAX:
+                oldest = next(iter(self._delta_mem_cache), None)
+                if oldest is None:
+                    break
+                self._delta_mem_cache.pop(oldest, None)
 
     def _load_state(self) -> dict[str, Any]:
         state = _read_json(self.config.state_path, {"schema": STATE_SCHEMA})
@@ -3328,7 +3364,7 @@ class AstraWorkbench:
                         )
                     except Exception:
                         source_gaps = sorted(set(list(source_gaps) + ["btc_map_attach_failed"]))
-            prior = self._ledger_review_index().get(snapshot["snapshot_id"])
+            prior = self.ledger.get_reviewed_entry(snapshot["snapshot_id"])
             annex = ({"review_annex": deepcopy(prior.get("review")) or {"status": "not_attached"}}
                      if prior else {"review_annex": {"status": "not_attached"}})
             review_gate = self._review_gate(snapshot, candidate_gate)
@@ -3689,7 +3725,7 @@ class AstraWorkbench:
             display_btc_projection = deepcopy(btc_projection)
             raw_btc_map = display_btc_projection.get("btc_map") if isinstance(display_btc_projection, Mapping) else None
             if isinstance(raw_btc_map, Mapping) and raw_btc_map.get("status") != "error":
-                self._display_last_good_btc_map = (finished_at_ms, deepcopy(dict(raw_btc_map)))
+                self._display_last_good_btc_map = (finished_at_ms, _slim_btc_map_for_display(raw_btc_map))
             elif self._display_last_good_btc_map is not None:
                 err_type = raw_btc_map.get("error_type") if isinstance(raw_btc_map, Mapping) else "btc_map_error"
                 fallback_map = deepcopy(self._display_last_good_btc_map[1])
@@ -3706,15 +3742,18 @@ class AstraWorkbench:
                 display_fact["status"] = "background_only"
                 display_fact["gap_reasons"] = sorted(set(list(fmz_fact.get("gap_reasons") or []) + ["display_cached_fact"]))
                 display_fact["display_stale"] = {"updated_at_ms": self._display_last_good_fact[0]}
+            # Daily raw snapshots remain on disk and in the explicit full
+            # endpoint; do not retain repeated MAP bodies in the read cache.
+            cached_view_snapshot = deepcopy({
+                **view,
+                "candidates": shown_display,
+                "market_context": display_fact,
+                "btc_map": deepcopy(display_btc_projection.get("btc_map")),
+                "btc_map_projection": display_btc_projection,
+                "daily_snapshots": reading.daily_summaries(view.get("daily_snapshots")),
+            })
             with self._view_lock:
-                # Daily raw snapshots remain on disk and in the explicit full
-                # endpoint; do not retain repeated MAP bodies in the read cache.
-                cached = {**view, "candidates": shown_display,
-                          "market_context": display_fact,
-                          "btc_map": deepcopy(display_btc_projection.get("btc_map")),
-                          "btc_map_projection": display_btc_projection,
-                          "daily_snapshots": reading.daily_summaries(view.get("daily_snapshots"))}
-                self._current_view = deepcopy(cached)
+                self._current_view = cached_view_snapshot
                 self._held_snapshot_ids = held_ids
                 self._last_refresh_error = None
             self.invalidate_view_body()
@@ -4194,8 +4233,12 @@ class AstraWorkbench:
                     point = {
                         "candidate": deepcopy(displayed), "packet": packet,
                         "recorded_at_ms": max(now_ms, int(snapshot["market"]["valuation_ts_ms"]))}
+                    tops = _extract_book_tops_from_point(point)
                     with self._view_lock:
                         self._lockable_points[snapshot_id] = point
+                        self._book_tops_cache[snapshot_id] = tops
+                        while len(self._book_tops_cache) > _BOOK_TOPS_CACHE_MAX:
+                            self._book_tops_cache.pop(next(iter(self._book_tops_cache)))
                 item["lock_availability"] = {"enabled": True, "reason": None}
             except Exception as exc:
                 item["lock_availability"] = {"enabled": False, "reason": "packet_validation_failed",
@@ -5673,7 +5716,7 @@ class AstraWorkbench:
         exec_stale: bool | None = None
         if status_path is not None:
             try:
-                exec_stale = bool(self.execution_live_status().get("stale"))
+                exec_stale = bool(self._read_public_exec_status().get("stale"))
             except Exception:
                 exec_stale = None
         list_sig = (
@@ -8497,15 +8540,20 @@ class AstraWorkbench:
         candidate's snapshot; a leg without a book is left out, None when the capture is gone."""
         try:
             sid = (item.get("snapshot") or {}).get("snapshot_id")
+            if not sid:
+                return None
             with self._view_lock:
-                point = self._lockable_points.get(sid) if sid else None
-            market = (((point or {}).get("packet") or {}).get("raw_payload") or {}).get("market") or {}
-            out = {}
-            for leg in ("short", "long"):
-                book = market.get(f"{leg}_book") or {}
-                if book:
-                    out[leg] = {"bid": book.get("best_bid_price"), "ask": book.get("best_ask_price")}
-            return out or None
+                if sid in self._book_tops_cache:
+                    cached = self._book_tops_cache[sid]
+                    return deepcopy(cached) if cached is not None else None
+                point = self._lockable_points.get(sid)
+            tops = _extract_book_tops_from_point(point) if point is not None else None
+            if point is not None:
+                with self._view_lock:
+                    self._book_tops_cache[sid] = tops
+                    while len(self._book_tops_cache) > _BOOK_TOPS_CACHE_MAX:
+                        self._book_tops_cache.pop(next(iter(self._book_tops_cache)))
+            return deepcopy(tops) if tops is not None else None
         except Exception:
             return None
 
@@ -8526,8 +8574,9 @@ class AstraWorkbench:
                 if snapshot_id in self._held_snapshot_ids:
                     # frozen only while it is the newest reading; a held one is never frozen late
                     raise WorkbenchError(409, "quote_held_not_current", "this capture is shown as an earlier reading")
-                point = deepcopy(self._lockable_points.get(snapshot_id))
-                cur = deepcopy(self._current_view) if isinstance(self._current_view, Mapping) else {}
+                point = self._lockable_points.get(snapshot_id)
+                cur_ref = self._current_view
+            cur = deepcopy(cur_ref) if isinstance(cur_ref, Mapping) else {}
             if not point:
                 raise WorkbenchError(404, "case_snapshot_unavailable", "this capture is no longer held; use a current one")
             packet = point.get("packet") or {}
@@ -8922,12 +8971,16 @@ class AstraWorkbench:
                 self._locked_detail_cache.clear()
             with self._series_lock:
                 self._series_baselines.clear()
+                self._series_cache = None
+            with self._delta_mem_cache_lock:
+                self._delta_mem_cache.clear()
             self._daily_cache = None
+            self.locked_candidates.drop_cache()
+            with self._ledger_cache_lock:
+                self._ledger_cache = None
+            if self.ledger.has_full_state_cache():
+                self.ledger.drop_full_state_cache()
             if previous not in {"soft", "hard"}:
-                # Once per entry into pressure: the replayed ledger is the largest cache, and
-                # rebuilding it on every pass would only trade memory for a full replay each time.
-                with self._ledger_cache_lock:
-                    self._ledger_cache = None
                 self.ledger.drop_cache()
             _release_memory()
             after = self.rss_bytes()
@@ -9047,7 +9100,12 @@ class AstraWorkbench:
         current_projection = (view.get("btc_map_projection") or {}) if reading_only else self._build_btc_map_projection(now, fact, collect_slow_sources=False)
         cur_map = current_projection.get("btc_map") if reading_only else deepcopy(current_projection.get("btc_map"))
         if isinstance(cur_map, Mapping) and cur_map.get("status") != "error":
-            self._display_last_good_btc_map = (now, deepcopy(dict(cur_map)))
+            if (
+                self._display_last_good_btc_map is None
+                or not reading_only
+                or (cur_map.get("map_id") and cur_map.get("map_id") != self._display_last_good_btc_map[1].get("map_id"))
+            ):
+                self._display_last_good_btc_map = (now, _slim_btc_map_for_display(cur_map))
             view["btc_map"] = cur_map
         elif self._display_last_good_btc_map is not None:
             fb_map = deepcopy(self._display_last_good_btc_map[1])
@@ -9155,7 +9213,7 @@ class AstraWorkbench:
         return self.ledger.review_index()
 
     def _ledger_state(self) -> dict[str, Any]:
-        """Replay the append-only ledger once per file change; callers only read it."""
+        """Explicit full-ledger replay helper (not used on hot workbench paths)."""
         try:
             st = Path(self.ledger.path).stat()
             key: Any = (st.st_size, st.st_mtime_ns)
@@ -9174,7 +9232,7 @@ class AstraWorkbench:
         receipt = review_state.get("last_result") or {}
         if receipt.get("candidate_id") != snapshot.get("candidate_id") or not receipt.get("snapshot_id"):
             return {}
-        reviewed = (self._ledger_review_index().get(receipt["snapshot_id"]) or {}).get("snapshot")
+        reviewed = (self.ledger.get_reviewed_entry(receipt["snapshot_id"]) or {}).get("snapshot")
         if not isinstance(reviewed, Mapping):
             return {"summary_cn": "最近回执的冻结资料未读回；不套用到当前保单。"}
         differences = []
@@ -9256,8 +9314,7 @@ class AstraWorkbench:
         self._rotate_daily_snapshots()
 
     def recent_transitions(self, *, limit: int = 30) -> list[dict[str, Any]]:
-        rows = _read_jsonl(self.config.transitions_path)
-        return rows[-max(0, int(limit)):]
+        return _read_jsonl_tail(self.config.transitions_path, max(0, int(limit)))
 
     def recent_daily_snapshots(self, *, limit: int = DEFAULT_DAILY_LIMIT) -> list[dict[str, Any]]:
         """Parsed once per file change and limit; callers only read the rows."""
@@ -9917,7 +9974,7 @@ class AstraWorkbench:
 
         def run() -> None:
             try:
-                self._ledger_review_index()
+                self.ledger.warm_index()
             except Exception:
                 pass
             while not self._background_stop.is_set():

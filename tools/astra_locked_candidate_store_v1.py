@@ -319,13 +319,22 @@ class LockedCandidateStore:
         if not all((self.max_active, self.max_episodes, self.max_bytes,
                     self.max_samples, self.max_point_bytes)):
             raise LockedCandidateError("invalid_budget", "store budgets must be positive")
+        self._store_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._series_lock = threading.Lock()
         self.series_dir = self.root / "series"
+        self._state_cache: tuple[tuple[int, int, int], dict[str, Any]] | None = None
         self._point_meta_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         self._point_verified_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
         # validated full t0 bases for delta writes, keyed by point id + file stat (one per episode)
         self._delta_base_cache: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
+
+    def drop_cache(self) -> None:
+        with self._cache_lock:
+            self._state_cache = None
+            self._point_meta_cache.clear()
+            self._point_verified_cache.clear()
+            self._delta_base_cache.clear()
 
     def lock(self, point: Mapping[str, Any], *, request_key: str, now_ms: int,
              new_reference: bool = False, source_episode_id: str | None = None,
@@ -333,7 +342,7 @@ class LockedCandidateStore:
         request_key = _request_key(request_key)
         now_ms = _clock(now_ms, "invalid_now_ms")
         checked = _prepare_point_for_write(point)
-        with store._APPEND_LOCK, store._exclusive_file_lock(self.index_path):
+        with self._store_lock, store._exclusive_file_lock(self.index_path):
             state = self._read_state_unlocked()
             prior = state["request_keys"].get(request_key)
             if prior is not None:
@@ -518,7 +527,7 @@ class LockedCandidateStore:
         return {**self._append_checked(episode_id, checked, now_ms=now_ms), "point_id": checked["point_id"]}
 
     def _append_checked(self, episode_id: str, checked: Mapping[str, Any], *, now_ms: int) -> dict[str, Any]:
-        with store._APPEND_LOCK, store._exclusive_file_lock(self.index_path):
+        with self._store_lock, store._exclusive_file_lock(self.index_path):
             state = self._read_state_unlocked()
             episode = self._episode(state, episode_id)
             self._require_appendable(episode)
@@ -570,7 +579,7 @@ class LockedCandidateStore:
         episode_id = _text(episode_id, "invalid_episode_id")
         now_ms = _clock(now_ms, "invalid_now_ms")
         reason = _text(reason, "invalid_gap_reason")
-        with store._APPEND_LOCK, store._exclusive_file_lock(self.index_path):
+        with self._store_lock, store._exclusive_file_lock(self.index_path):
             state = self._read_state_unlocked()
             episode = self._episode(state, episode_id)
             # An in-flight collector may finish after a user's stop. Do not
@@ -613,7 +622,7 @@ class LockedCandidateStore:
         episode_id = _text(episode_id, "invalid_episode_id")
         now_ms = _clock(now_ms, "invalid_now_ms")
         stop_reason = _text(stop_reason, "invalid_stop_reason")
-        with store._APPEND_LOCK, store._exclusive_file_lock(self.index_path):
+        with self._store_lock, store._exclusive_file_lock(self.index_path):
             state = self._read_state_unlocked()
             episode = self._episode(state, episode_id)
             if episode["status"] not in {STOPPED, EXPIRED}:
@@ -875,7 +884,7 @@ class LockedCandidateStore:
         policy = {**RETENTION_DEFAULTS, **dict(retention or {})}
         report = {"thinned": 0, "folded_rows": 0, "cold_archived": 0,
                   "dropped_episodes": [], "deleted_files": 0, "freed_bytes": 0}
-        with store._APPEND_LOCK, store._exclusive_file_lock(self.index_path):
+        with self._store_lock, store._exclusive_file_lock(self.index_path):
             state = self._read_state_unlocked()
             next_state = deepcopy(state)
             episodes = next_state["episodes"]
@@ -960,8 +969,10 @@ class LockedCandidateStore:
                 except (OSError, LockedCandidateError):
                     pass
         with self._cache_lock:
+            self._state_cache = None
             self._point_meta_cache.clear()
             self._point_verified_cache.clear()
+            self._delta_base_cache.clear()
         return report
 
     @staticmethod
@@ -1051,7 +1062,23 @@ class LockedCandidateStore:
         }
 
     def _read_state(self) -> dict[str, Any]:
-        return self._read_state_unlocked()
+        try:
+            st = self.index_path.stat()
+            sig = (int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+        except FileNotFoundError:
+            with self._cache_lock:
+                self._state_cache = None
+            return _empty_state()
+        except OSError:
+            return self._read_state_unlocked()
+        with self._cache_lock:
+            hit = self._state_cache
+            if hit is not None and hit[0] == sig:
+                return hit[1]
+        state = self._read_state_unlocked()
+        with self._cache_lock:
+            self._state_cache = (sig, state)
+        return state
 
     def _read_state_unlocked(self) -> dict[str, Any]:
         if not self.index_path.exists():
@@ -1088,6 +1115,8 @@ class LockedCandidateStore:
         self._check_total_budget(state_data, extra + self._control_reserve_bytes, financial=financial)
         self._ensure_point_file(checked)
         _atomic_write_bytes(self.index_path, state_data)
+        with self._cache_lock:
+            self._state_cache = None
 
     def _save_state_with_budget_unlocked(self, state: Mapping[str, Any], *, extra_point_bytes: int) -> None:
         state_data = _state_bytes(state)
@@ -1096,6 +1125,8 @@ class LockedCandidateStore:
             for episode in state["episodes"].values()
         ))
         _atomic_write_bytes(self.index_path, state_data)
+        with self._cache_lock:
+            self._state_cache = None
 
     def _point_write_plan(self, checked: Mapping[str, Any],
                           episode: Mapping[str, Any] | None = None) -> dict[str, Any]:

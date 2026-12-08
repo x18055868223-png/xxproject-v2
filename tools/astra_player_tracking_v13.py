@@ -1,5 +1,6 @@
 """Join the daily dossier to the workbench's existing shadow observations."""
 
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 import copy
 from pathlib import Path
@@ -7963,6 +7964,79 @@ def current_scheduled(root, now, active_ids=None, *, exec_status_path=None):
     return None
 
 
+_AUDIT_RECORD_CACHE_LOCK = threading.Lock()
+_AUDIT_RECORD_CACHE: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+_AUDIT_RECORD_CACHE_MAX = 256
+_ACTIVE_STAGES = frozenset({
+    'AWAITING_RESPONSE', 'AWAITING_DISPATCH', 'REQUEST_IN_PROGRESS',
+    'PENDING_LOCK', 'HANDOFF_PENDING', 'EXPECTED',
+})
+
+
+def _stat_pair(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _hand_audit_stat_sig(hand: Path) -> tuple[Any, ...]:
+    tracking = hand / 'tracking'
+    return (
+        _stat_pair(hand),
+        _stat_pair(hand / 'expected.json'),
+        _stat_pair(hand / 'decision.json'),
+        _stat_pair(hand / 'evidence' / 'identity.json'),
+        _stat_pair(hand / 'issuance'),
+        _stat_pair(hand / 'responses'),
+        _stat_pair(hand / 'api_calls'),
+        _stat_pair(tracking),
+        _stat_pair(tracking / 'link.json'),
+        _stat_pair(tracking / 'request.json'),
+        _stat_pair(tracking / 'pending_lock.json'),
+        _stat_pair(tracking / 'terminal.json'),
+        _stat_pair(tracking / 'trajectory_archive.json'),
+        _stat_pair(tracking / 'live_settlement.json'),
+        _stat_pair(tracking / 'live_settlement_revisions'),
+        _stat_pair(tracking / 'admission_reject.json'),
+        _stat_pair(tracking / 'final_block.json'),
+        _stat_pair(tracking / 'exports'),
+        _stat_pair(tracking / 'blocked.json'),
+    )
+
+
+def _raw_tracker_id_for_hand(hand: Path) -> str | None:
+    receipt, _ = _optional_tolerant(hand / 'tracking' / 'link.json')
+    if isinstance(receipt, dict) and isinstance(receipt.get('t0'), dict):
+        tid = receipt['t0'].get('tracker_episode_id')
+        if isinstance(tid, str) and tid:
+            return tid
+    return None
+
+
+def _hand_cache_context_sig(hand: Path, active_ids: Any, proj_rej_map: Any, live_keys: Any, tracker_ep_id: Any = None) -> tuple[Any, ...]:
+    hand_id = hand.name
+    dossier_id = hand.parent.parent.name
+    in_live = bool(live_keys and (hand_id in live_keys or (dossier_id, hand_id) in live_keys))
+    rej = None
+    if isinstance(proj_rej_map, Mapping):
+        raw_rej = proj_rej_map.get(hand_id) or proj_rej_map.get((dossier_id, hand_id))
+        if isinstance(raw_rej, Mapping):
+            rej = (
+                raw_rej.get('dossier_id'),
+                raw_rej.get('kind'),
+                raw_rej.get('reason'),
+                raw_rej.get('last_transient_reason'),
+                raw_rej.get('decided_at_ms'),
+                raw_rej.get('first_rejected_at_ms'),
+                raw_rej.get('updated_at_ms'),
+            )
+    tracker_state = (active_ids or {}).get(tracker_ep_id) if (isinstance(active_ids, Mapping) and tracker_ep_id) else None
+    has_tracker_map = active_ids is not None
+    return (in_live, rej, tracker_ep_id, tracker_state, has_tracker_map)
+
+
 def audit_index(root, now, active_ids, *, limit=200, exec_status_path=None):
     cap = max(1, int(limit))
     folders = sorted((Path(root) / 'dossiers').glob('Deribit_BTC_*'), reverse=True)[:cap]
@@ -7974,13 +8048,45 @@ def audit_index(root, now, active_ids, *, limit=200, exec_status_path=None):
                        key=lambda path: (path / 'expected.json').stat().st_mtime if (path / 'expected.json').is_file() else 0,
                        reverse=True)
         for hand in hands[:cap - len(cards)]:
+            hand_key = str(hand)
+            stat_sig = _hand_audit_stat_sig(hand)
+            cached_card = None
+            with _AUDIT_RECORD_CACHE_LOCK:
+                hit = _AUDIT_RECORD_CACHE.get(hand_key)
+                if hit is not None:
+                    cached_sig, cached_obj = hit
+                    cached_stat_sig, cached_ctx_sig, cached_tracker_id = cached_sig
+                    if cached_stat_sig == stat_sig:
+                        cur_ctx_sig = _hand_cache_context_sig(hand, active_ids, proj_rej_map, live_keys, cached_tracker_id)
+                        if cur_ctx_sig == cached_ctx_sig:
+                            _AUDIT_RECORD_CACHE.move_to_end(hand_key)
+                            cached_card = copy.deepcopy(cached_obj)
+            if cached_card is not None:
+                cards.append(cached_card)
+                continue
             try:
-                cards.append(audit_record(
+                card = audit_record(
                     hand, now, active_ids,
                     exec_status_path=exec_status_path,
                     admission_rejects_map=proj_rej_map,
                     live_hand_keys=live_keys,
-                ))
+                )
+                cards.append(card)
+                exp_ms = card.get('expiry_ms')
+                deadline_ms = card.get('reply_deadline_ms')
+                stage = card.get('stage')
+                if (
+                    isinstance(exp_ms, int) and now >= exp_ms
+                    and (deadline_ms is None or (isinstance(deadline_ms, int) and now >= deadline_ms))
+                    and stage not in _ACTIVE_STAGES
+                ):
+                    tracker_id = card.get('tracker_episode_id') or _raw_tracker_id_for_hand(hand)
+                    ctx_sig = _hand_cache_context_sig(hand, active_ids, proj_rej_map, live_keys, tracker_id)
+                    with _AUDIT_RECORD_CACHE_LOCK:
+                        _AUDIT_RECORD_CACHE[hand_key] = ((stat_sig, ctx_sig, tracker_id), copy.deepcopy(card))
+                        _AUDIT_RECORD_CACHE.move_to_end(hand_key)
+                        while len(_AUDIT_RECORD_CACHE) > _AUDIT_RECORD_CACHE_MAX:
+                            _AUDIT_RECORD_CACHE.popitem(last=False)
             except (ValueError, OSError, KeyError, TypeError, Blocked) as exc:
                 cards.append(_unreadable_audit_card(folder, hand, exc))
         if len(cards) >= cap:

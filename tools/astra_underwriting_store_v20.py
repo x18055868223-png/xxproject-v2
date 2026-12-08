@@ -7,12 +7,14 @@ optional already-produced reviews to the exact snapshot they reviewed.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -463,6 +465,162 @@ def _validate_same_snapshot_review(snapshot: Mapping[str, Any], review: Mapping[
 
 
 _TAIL_CHECK_BYTES = 256
+_REVIEWED_LRU_MAX = 16
+_FAST_HEAD_BYTES = 4096
+_FAST_TAIL_BYTES = 4096
+
+_RE_EVENT_TYPE = re.compile(rb'"event_type"\s*:\s*"([^"\\]+)"')
+_RE_CANDIDATE_ID = re.compile(rb'"candidate_id"\s*:\s*"([^"\\]+)"')
+_RE_EVENT_ID = re.compile(rb'"event_id"\s*:\s*"([^"\\]+)"')
+_RE_RECORDED_TS = re.compile(rb'"recorded_ts_ms"\s*:\s*(-?\d+)')
+_RE_ORIGINS = re.compile(rb'"origins"\s*:\s*(\[[^\]]*\])')
+_RE_TAIL_SNAPSHOT_ID = re.compile(rb',"snapshot_id"\s*:\s*"([^"\\]+)"\s*\}\s*$')
+_RE_TAIL_REVIEW_META = re.compile(
+    rb',"review_hash"\s*:\s*"([^"\\]+)"\s*,\s*"schema"\s*:\s*"[^"\\]+"\s*,\s*"snapshot_id"\s*:\s*"([^"\\]+)"\s*\}\s*$'
+)
+
+
+def _slim_snapshot_for_index(snapshot: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Keep display/delta fields of a reviewed snapshot while dropping multi-MB source manifests."""
+    if not isinstance(snapshot, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    for key, value in snapshot.items():
+        if key == "data_identity":
+            continue
+        out[key] = deepcopy(value)
+    data_identity = snapshot.get("data_identity")
+    if isinstance(data_identity, Mapping):
+        slim_identity: dict[str, Any] = {}
+        if "kind" in data_identity:
+            slim_identity["kind"] = data_identity.get("kind")
+        btc_map = data_identity.get("btc_map")
+        if isinstance(btc_map, Mapping):
+            bg = btc_map.get("background")
+            slim_map: dict[str, Any] = {}
+            if "map_id" in btc_map:
+                slim_map["map_id"] = btc_map.get("map_id")
+            if isinstance(bg, Mapping):
+                slim_map["background"] = {
+                    k: deepcopy(bg[k])
+                    for k in ("allocation", "inventory", "financing", "external_conditions")
+                    if k in bg
+                }
+            if slim_map:
+                slim_identity["btc_map"] = slim_map
+        if slim_identity:
+            out["data_identity"] = slim_identity
+    return out
+
+
+def _slim_review_for_index(review: Any) -> Any:
+    """Drop multi-MB frozen wpem_evidence from in-memory index entries; full review stays on disk."""
+    if not isinstance(review, Mapping):
+        return deepcopy(review)
+    return {key: deepcopy(value) for key, value in review.items() if key != "wpem_evidence"}
+
+
+def _extract_snapshot_meta_fast(line: bytes) -> tuple[str, str | None, list[str] | None, int | None] | None:
+    """Extract canonical snapshot_recorded header/tail metadata without full multi-MB json.loads."""
+    if len(line) <= _FAST_HEAD_BYTES:
+        return None
+    head = line[:_FAST_HEAD_BYTES]
+    sep = head.find(b'"snapshot":')
+    if sep < 0:
+        return None
+    prefix = head[:sep]
+    ev = _RE_EVENT_TYPE.search(prefix)
+    if not ev or ev.group(1) != b"snapshot_recorded":
+        return None
+    tail = line[-_FAST_TAIL_BYTES:]
+    sid_m = _RE_TAIL_SNAPSHOT_ID.search(tail)
+    cid_m = _RE_CANDIDATE_ID.search(prefix)
+    ts_m = _RE_RECORDED_TS.search(prefix)
+    org_m = _RE_ORIGINS.search(prefix)
+    if not (sid_m and cid_m and ts_m and org_m):
+        return None
+    try:
+        sid = sid_m.group(1).decode("utf-8")
+        cid = cid_m.group(1).decode("utf-8")
+        ts = int(ts_m.group(1))
+        origins = json.loads(org_m.group(1).decode("utf-8"))
+        if not isinstance(origins, list) or not all(isinstance(x, str) for x in origins):
+            return None
+        return sid, cid, origins, ts
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _extract_review_meta_fast(line: bytes) -> tuple[str, str | None, str | None, int | None, str | None] | None:
+    """Extract canonical review_attached metadata without parsing multi-MB wpem_evidence."""
+    if len(line) <= _FAST_HEAD_BYTES:
+        return None
+    head = line[:_FAST_HEAD_BYTES]
+    sep = head.find(b'"review":')
+    if sep < 0:
+        return None
+    prefix = head[:sep]
+    ev = _RE_EVENT_TYPE.search(prefix)
+    if not ev or ev.group(1) != b"review_attached":
+        return None
+    tail = line[-_FAST_TAIL_BYTES:]
+    tail_m = _RE_TAIL_REVIEW_META.search(tail)
+    ts_m = _RE_RECORDED_TS.search(prefix)
+    eid_m = _RE_EVENT_ID.search(prefix)
+    if not (tail_m and ts_m):
+        return None
+    try:
+        rhash = tail_m.group(1).decode("utf-8")
+        sid = tail_m.group(2).decode("utf-8")
+        ts = int(ts_m.group(1))
+        eid = eid_m.group(1).decode("utf-8") if eid_m else None
+        cid_m = _RE_CANDIDATE_ID.search(prefix)
+        cid = cid_m.group(1).decode("utf-8") if cid_m else None
+        return sid, cid, rhash, ts, eid
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _empty_meta_index() -> dict[str, Any]:
+    return {
+        "snapshots": {},
+        "order": [],
+        "candidate_order": {},
+        "active_by_candidate": {},
+    }
+
+
+def _build_card_annex_from_entry(
+    entry: Mapping[str, Any],
+    snapshot_id: str,
+    *,
+    is_active_version: bool,
+) -> dict[str, Any]:
+    return {
+        "schema": CARD_ANNEX_SCHEMA,
+        "snapshot": _snapshot_with_store_fields(entry),
+        "store": {
+            "ledger_schema": EVENT_SCHEMA,
+            "snapshot_id": snapshot_id,
+            "candidate_id": entry["candidate_id"],
+            "version": entry["version"],
+            "is_active_version": is_active_version,
+            "invalidated_by_snapshot_id": entry.get("invalidated_by_snapshot_id"),
+            "invalidated_reason": entry.get("invalidated_reason"),
+            "origins": sorted(entry["origins"]),
+            "origin_count_collapsed": len(entry["origins"]),
+            "sample_unit": "candidate_snapshot",
+            "dedupe_basis": "snapshot_id_excluding_origin",
+            "first_recorded_ts_ms": entry.get("first_recorded_ts_ms"),
+            "latest_recorded_ts_ms": entry.get("latest_recorded_ts_ms"),
+        },
+        "review_annex": deepcopy(entry.get("review")) or {
+            "status": "not_attached",
+            "reviewed_snapshot_id": None,
+        },
+        "operator_attention": _attention(entry),
+        "execution_allowed": False,
+    }
 
 
 class UnderwritingLedger:
@@ -470,14 +628,29 @@ class UnderwritingLedger:
         self.path = Path(path)
         # (file identity, consumed offset, consumed line count, bytes before offset, state)
         self._cache: tuple[Any, int, int, bytes, dict[str, Any]] | None = None
-        # Lightweight review-only cache: keeps byte offsets for snapshots and full bodies ONLY for reviewed snapshots.
-        self._review_cache: tuple[Any, int, int, bytes, dict[str, tuple[int, int]], dict[str, dict[str, Any]]] | None = None
+        # Lightweight byte-offset metadata index (never retains snapshot or review bodies in RAM).
+        self._meta_cache: tuple[Any, int, int, bytes, dict[str, Any]] | None = None
+        # Bounded LRU of slim reviewed entries for O(1) workbench lookups.
+        self._reviewed_entry_lru: OrderedDict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = OrderedDict()
         self._cache_lock = threading.Lock()
+
+    def has_full_state_cache(self) -> bool:
+        with self._cache_lock:
+            return self._cache is not None
 
     def drop_cache(self) -> None:
         with self._cache_lock:
             self._cache = None
-            self._review_cache = None
+            self._meta_cache = None
+            self._reviewed_entry_lru.clear()
+
+    def drop_full_state_cache(self) -> None:
+        with self._cache_lock:
+            self._cache = None
+
+    def warm_index(self) -> int:
+        """Build/advance only the lightweight byte-offset metadata index."""
+        return len(self._meta_index()["snapshots"])
 
     def state(self) -> dict[str, Any]:
         """The replayed ledger. Append-only growth is replayed incrementally (only the new
@@ -533,28 +706,91 @@ class UnderwritingLedger:
             self._cache = (identity, offset, line_no, tail, state)
             return _advance_state(state, [unterminated]) if unterminated is not None else state
 
-    def review_index(self) -> dict[str, dict[str, Any]]:
-        """Return {snapshot_id: {'snapshot': ..., 'review': ...}} ONLY for reviewed snapshots.
-
-        Avoids pinning hundreds of MB of unreviewed historical snapshots in RAM while keeping
-        exact append-only incremental updates and on-demand line lookup when a review arrives.
-        """
+    def _meta_index(self) -> dict[str, Any]:
+        """Incremental byte-offset metadata index; never retains full snapshot or review bodies."""
         with self._cache_lock:
             try:
                 st = self.path.stat()
             except FileNotFoundError:
-                self._review_cache = None
-                return {}
+                self._meta_cache = None
+                self._reviewed_entry_lru.clear()
+                return _empty_meta_index()
             identity = (st.st_dev, st.st_ino)
-            cache = self._review_cache
+            cache = self._meta_cache
             with self.path.open("rb") as handle:
                 if (cache is not None and cache[0] == identity and st.st_size >= cache[1]
                         and self._tail_matches(handle, cache[1], cache[3])):
-                    _id, offset, line_no, _tail, offsets, reviewed = cache
+                    _id, offset, line_no, _tail, base_index = cache
+                    shared_base = True
                 else:
-                    offset, line_no, offsets, reviewed = 0, 0, {}, {}
+                    offset, line_no, base_index = 0, 0, _empty_meta_index()
+                    shared_base = False
+                    self._reviewed_entry_lru.clear()
                 handle.seek(offset)
-                pending_reviews: list[dict[str, Any]] = []
+                snapshots: dict[str, dict[str, Any]] = base_index["snapshots"]
+                order: list[str] = base_index["order"]
+                candidate_order: dict[str, list[str]] = base_index["candidate_order"]
+                copied_entries: set[str] = set()
+                dirty = False
+
+                def _ensure_mutable() -> None:
+                    nonlocal snapshots, order, candidate_order, shared_base, dirty
+                    if not dirty:
+                        if shared_base:
+                            snapshots = dict(snapshots)
+                            order = list(order)
+                            candidate_order = {k: list(v) for k, v in candidate_order.items()}
+                            shared_base = False
+                        dirty = True
+
+                def _mutable_entry(sid_key: Any) -> dict[str, Any] | None:
+                    ent = snapshots.get(sid_key)
+                    if ent is not None and sid_key not in copied_entries:
+                        ent = dict(ent)
+                        snapshots[sid_key] = ent
+                        copied_entries.add(sid_key)
+                    return ent
+
+                def _record_snap_meta(sid: str, cid: str | None, origins: Sequence[str], ts: Any, l_start: int, l_len: int) -> None:
+                    _ensure_mutable()
+                    entry = _mutable_entry(sid)
+                    if entry is None:
+                        c_ord = candidate_order.setdefault(cid, []) if cid else []
+                        if cid:
+                            c_ord.append(sid)
+                        entry = {
+                            "offset": l_start,
+                            "length": l_len,
+                            "candidate_id": cid,
+                            "origins": frozenset(origins or ()),
+                            "version": len(c_ord) if cid else 1,
+                            "first_recorded_ts_ms": ts,
+                            "latest_recorded_ts_ms": ts,
+                            "invalidated_by_snapshot_id": None,
+                            "invalidated_reason": None,
+                            "review_offset": None,
+                            "review_hash": None,
+                            "review_recorded_ts_ms": None,
+                            "review_event_id": None,
+                        }
+                        snapshots[sid] = entry
+                        copied_entries.add(sid)
+                        order.append(sid)
+                    else:
+                        if entry.get("offset") is None:
+                            entry["offset"] = l_start
+                            entry["length"] = l_len
+                            if cid and not entry.get("candidate_id"):
+                                entry["candidate_id"] = cid
+                            eff_cid = entry.get("candidate_id")
+                            if eff_cid:
+                                c_ord = candidate_order.setdefault(eff_cid, [])
+                                if sid not in c_ord:
+                                    c_ord.append(sid)
+                                entry["version"] = len(c_ord)
+                        entry["origins"] = entry["origins"] | frozenset(origins or ())
+                        entry["latest_recorded_ts_ms"] = ts
+
                 while True:
                     line_start = offset
                     line = handle.readline()
@@ -565,55 +801,211 @@ class UnderwritingLedger:
                     line_no += 1
                     line_len = len(line)
                     offset += line_len
-                    # Fast-path: extract event_type without keeping full unreviewed snapshot dicts.
-                    if b'"snapshot_recorded"' in line:
-                        try:
-                            row = json.loads(line.decode("utf-8-sig" if line_start == 0 else "utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        if isinstance(row, dict) and row.get("event_type") == SNAPSHOT_EVENT:
-                            snap = row.get("snapshot")
-                            sid = snap.get("snapshot_id") if isinstance(snap, dict) else None
-                            if isinstance(sid, str) and sid and sid not in offsets:
-                                offsets[sid] = (line_start, line_len)
-                    elif b'"review_attached"' in line:
-                        try:
-                            row = json.loads(line.decode("utf-8-sig" if line_start == 0 else "utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            continue
-                        if isinstance(row, dict) and row.get("event_type") == REVIEW_EVENT:
-                            pending_reviews.append(row)
-                for row in pending_reviews:
-                    sid = row.get("snapshot_id")
-                    if not isinstance(sid, str) or not sid:
+                    if not line.strip():
                         continue
-                    snap_obj = (reviewed.get(sid) or {}).get("snapshot")
-                    if snap_obj is None and sid in offsets:
-                        s_off, s_len = offsets[sid]
-                        handle.seek(s_off)
-                        raw_snap = handle.read(s_len)
-                        try:
-                            snap_row = json.loads(raw_snap.decode("utf-8-sig" if s_off == 0 else "utf-8"))
-                            if isinstance(snap_row, dict) and isinstance(snap_row.get("snapshot"), dict):
-                                snap_obj = snap_row["snapshot"]
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            snap_obj = None
-                    reviewed[sid] = {
-                        "snapshot": snap_obj,
-                        "review": {
-                            "status": "attached",
-                            "reviewed_snapshot_id": sid,
-                            "review_hash": row.get("review_hash"),
-                            "review": deepcopy(row.get("review")),
-                            "recorded_ts_ms": row.get("recorded_ts_ms"),
-                            "event_id": row.get("event_id"),
-                        },
+                    # Fast byte-level path for multi-MB canonical snapshot_recorded / review_attached lines.
+                    snap_fast = _extract_snapshot_meta_fast(line)
+                    if snap_fast is not None:
+                        sid, cid, origins, ts = snap_fast
+                        _record_snap_meta(sid, cid, origins or [], ts, line_start, line_len)
+                        continue
+                    rev_fast = _extract_review_meta_fast(line)
+                    if rev_fast is not None:
+                        sid, _cid, rhash, ts, eid = rev_fast
+                        _ensure_mutable()
+                        entry = _mutable_entry(sid)
+                        if entry is not None:
+                            entry["review_offset"] = (line_start, line_len)
+                            entry["review_hash"] = rhash
+                            entry["review_recorded_ts_ms"] = ts
+                            entry["review_event_id"] = eid
+                            entry["latest_recorded_ts_ms"] = ts
+                            self._reviewed_entry_lru.pop(sid, None)
+                        continue
+                    # Fallback JSON parse for small events (origin merge, invalidation, or non-canonical test rows).
+                    try:
+                        row = json.loads(line.decode("utf-8-sig" if line_start == 0 else "utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    event_type = row.get("event_type")
+                    if event_type == SNAPSHOT_EVENT:
+                        snap = row.get("snapshot")
+                        sid = row.get("snapshot_id") or (snap.get("snapshot_id") if isinstance(snap, dict) else None)
+                        if not isinstance(sid, str) or not sid:
+                            continue
+                        cid = row.get("candidate_id") or (snap.get("candidate_id") if isinstance(snap, dict) else None)
+                        origins = row.get("origins") or (snap.get("origins") if isinstance(snap, dict) else []) or []
+                        _record_snap_meta(sid, cid, origins, row.get("recorded_ts_ms"), line_start, line_len)
+                    elif event_type == ORIGIN_EVENT:
+                        _ensure_mutable()
+                        entry = _mutable_entry(row.get("snapshot_id"))
+                        if entry is not None:
+                            entry["origins"] = entry["origins"] | frozenset(row.get("origins") or ())
+                            entry["latest_recorded_ts_ms"] = row.get("recorded_ts_ms")
+                    elif event_type == INVALIDATION_EVENT:
+                        _ensure_mutable()
+                        entry = _mutable_entry(row.get("snapshot_id"))
+                        if entry is not None:
+                            entry["invalidated_by_snapshot_id"] = row.get("invalidated_by_snapshot_id")
+                            entry["invalidated_reason"] = row.get("reason")
+                            entry["latest_recorded_ts_ms"] = row.get("recorded_ts_ms")
+                    elif event_type == REVIEW_EVENT:
+                        sid = row.get("snapshot_id")
+                        if isinstance(sid, str) and sid:
+                            _ensure_mutable()
+                            entry = _mutable_entry(sid)
+                            if entry is None:
+                                entry = {
+                                    "offset": None,
+                                    "length": 0,
+                                    "candidate_id": row.get("candidate_id"),
+                                    "origins": frozenset(),
+                                    "version": 1,
+                                    "first_recorded_ts_ms": row.get("recorded_ts_ms"),
+                                    "latest_recorded_ts_ms": row.get("recorded_ts_ms"),
+                                    "invalidated_by_snapshot_id": None,
+                                    "invalidated_reason": None,
+                                    "review_offset": None,
+                                    "review_hash": None,
+                                    "review_recorded_ts_ms": None,
+                                    "review_event_id": None,
+                                }
+                                snapshots[sid] = entry
+                                copied_entries.add(sid)
+                                order.append(sid)
+                            entry["review_offset"] = (line_start, line_len)
+                            entry["review_hash"] = row.get("review_hash")
+                            entry["review_recorded_ts_ms"] = row.get("recorded_ts_ms")
+                            entry["review_event_id"] = row.get("event_id")
+                            entry["latest_recorded_ts_ms"] = row.get("recorded_ts_ms")
+                            self._reviewed_entry_lru.pop(sid, None)
+                if dirty:
+                    new_active: dict[str, str] = {}
+                    for sid in order:
+                        entry = snapshots[sid]
+                        cid = entry.get("candidate_id")
+                        if cid and entry.get("invalidated_by_snapshot_id") is None:
+                            new_active[cid] = sid
+                    index = {
+                        "snapshots": snapshots,
+                        "order": order,
+                        "candidate_order": candidate_order,
+                        "active_by_candidate": new_active,
                     }
+                else:
+                    index = base_index
                 start = max(0, offset - _TAIL_CHECK_BYTES)
                 handle.seek(start)
                 tail = handle.read(offset - start)
-            self._review_cache = (identity, offset, line_no, tail, offsets, reviewed)
-            return reviewed
+            self._meta_cache = (identity, offset, line_no, tail, index)
+            return index
+
+    def _read_line_json(self, offset: int, length: int) -> dict[str, Any] | None:
+        try:
+            with self.path.open("rb") as handle:
+                handle.seek(offset)
+                raw = handle.read(length)
+            row = json.loads(raw.decode("utf-8-sig" if offset == 0 else "utf-8"))
+            return row if isinstance(row, dict) else None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+
+    def has_snapshot(self, snapshot_id: str) -> bool:
+        entry = self._meta_index()["snapshots"].get(snapshot_id)
+        return entry is not None and entry.get("offset") is not None
+
+    def load_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        """Read one full snapshot from disk by byte offset without replaying the whole ledger."""
+        entry = self._meta_index()["snapshots"].get(snapshot_id)
+        if entry is None or entry.get("offset") is None:
+            return None
+        row = self._read_line_json(int(entry["offset"]), int(entry["length"]))
+        snap = row.get("snapshot") if isinstance(row, dict) else None
+        return snap if isinstance(snap, dict) else None
+
+    def load_review(self, snapshot_id: str) -> dict[str, Any] | None:
+        """Read one full review annex (including wpem_evidence) from disk on demand."""
+        entry = self._meta_index()["snapshots"].get(snapshot_id)
+        rev_loc = entry.get("review_offset") if entry is not None else None
+        if not rev_loc:
+            return None
+        row = self._read_line_json(int(rev_loc[0]), int(rev_loc[1]))
+        if not isinstance(row, dict):
+            return None
+        return {
+            "status": "attached",
+            "reviewed_snapshot_id": snapshot_id,
+            "review_hash": row.get("review_hash"),
+            "review": deepcopy(row.get("review")),
+            "recorded_ts_ms": row.get("recorded_ts_ms"),
+            "event_id": row.get("event_id"),
+        }
+
+    def _load_slim_reviewed_entry(self, snapshot_id: str, meta: Mapping[str, Any]) -> dict[str, Any] | None:
+        rev_loc = meta.get("review_offset")
+        if not rev_loc:
+            return None
+        rev_row = self._read_line_json(int(rev_loc[0]), int(rev_loc[1]))
+        if not isinstance(rev_row, dict):
+            return None
+        snap_obj: dict[str, Any] | None = None
+        if meta.get("offset") is not None:
+            snap_row = self._read_line_json(int(meta["offset"]), int(meta["length"]))
+            if isinstance(snap_row, dict) and isinstance(snap_row.get("snapshot"), dict):
+                snap_obj = _slim_snapshot_for_index(snap_row["snapshot"])
+        return {
+            "snapshot": snap_obj,
+            "review": {
+                "status": "attached",
+                "reviewed_snapshot_id": snapshot_id,
+                "review_hash": rev_row.get("review_hash"),
+                "review": _slim_review_for_index(rev_row.get("review")),
+                "recorded_ts_ms": rev_row.get("recorded_ts_ms"),
+                "event_id": rev_row.get("event_id"),
+            },
+        }
+
+    def get_reviewed_entry(self, snapshot_id: str) -> dict[str, Any] | None:
+        """O(1) bounded-memory lookup of one slim reviewed entry (strips multi-MB manifests/wpem_evidence)."""
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            return None
+        index = self._meta_index()
+        meta = index["snapshots"].get(snapshot_id)
+        if meta is None or not meta.get("review_offset"):
+            return None
+        rev_loc = meta["review_offset"]
+        with self._cache_lock:
+            cached = self._reviewed_entry_lru.get(snapshot_id)
+            if cached is not None and cached[0] == rev_loc:
+                self._reviewed_entry_lru.move_to_end(snapshot_id)
+                return cached[1]
+        loaded = self._load_slim_reviewed_entry(snapshot_id, meta)
+        if loaded is None:
+            return None
+        with self._cache_lock:
+            self._reviewed_entry_lru[snapshot_id] = (rev_loc, loaded)
+            self._reviewed_entry_lru.move_to_end(snapshot_id)
+            while len(self._reviewed_entry_lru) > _REVIEWED_LRU_MAX:
+                self._reviewed_entry_lru.popitem(last=False)
+        return loaded
+
+    def review_index(self) -> dict[str, dict[str, Any]]:
+        """Return {snapshot_id: {'snapshot': slim_snap, 'review': slim_review}} for reviewed snapshots.
+
+        Avoids pinning multi-MB unreviewed snapshots, wpem_evidence, or full source_manifests in RAM.
+        """
+        index = self._meta_index()
+        reviewed: dict[str, dict[str, Any]] = {}
+        for sid in index["order"]:
+            meta = index["snapshots"].get(sid)
+            if meta is None or not meta.get("review_offset"):
+                continue
+            entry = self._load_slim_reviewed_entry(sid, meta)
+            if entry is not None:
+                reviewed[sid] = entry
+        return reviewed
 
     @staticmethod
     def _tail_matches(handle: Any, offset: int, tail: bytes) -> bool:
@@ -630,10 +1022,10 @@ class UnderwritingLedger:
         snapshot_id = snapshot["snapshot_id"]
         with _APPEND_LOCK:
             with _exclusive_file_lock(self.path):
-                state = self.state()
-                existing = state["snapshots"].get(snapshot_id)
+                index = self._meta_index()
+                existing = index["snapshots"].get(snapshot_id)
                 events: list[dict[str, Any]] = []
-                if existing is None:
+                if existing is None or existing.get("offset") is None:
                     candidate_id = snapshot["candidate_id"]
                     events.append(
                         _event(
@@ -647,8 +1039,8 @@ class UnderwritingLedger:
                             now_ms,
                         )
                     )
-                    for old_id in state["candidate_order"].get(candidate_id, []):
-                        old = state["snapshots"][old_id]
+                    for old_id in index["candidate_order"].get(candidate_id, []):
+                        old = index["snapshots"][old_id]
                         if old.get("invalidated_by_snapshot_id") is None:
                             events.append(
                                 _event(
@@ -677,7 +1069,22 @@ class UnderwritingLedger:
                             )
                         )
                 _append_jsonl_unlocked(self.path, events)
-        return build_card_annex(self.state(), snapshot_id)
+        index = self._meta_index()
+        meta = index["snapshots"][snapshot_id]
+        review = self.load_review(snapshot_id) if meta.get("review_offset") else None
+        entry = {
+            "snapshot": snapshot,
+            "origins": set(meta["origins"]),
+            "candidate_id": meta["candidate_id"] or snapshot["candidate_id"],
+            "version": meta["version"],
+            "first_recorded_ts_ms": meta.get("first_recorded_ts_ms"),
+            "latest_recorded_ts_ms": meta.get("latest_recorded_ts_ms"),
+            "invalidated_by_snapshot_id": meta.get("invalidated_by_snapshot_id"),
+            "invalidated_reason": meta.get("invalidated_reason"),
+            "review": review,
+        }
+        active = index["active_by_candidate"].get(entry["candidate_id"]) == snapshot_id
+        return _build_card_annex_from_entry(entry, snapshot_id, is_active_version=active)
 
     def attach_review(
         self,
@@ -689,17 +1096,33 @@ class UnderwritingLedger:
         bound_id = _bound_review_id(review, snapshot_id)
         with _APPEND_LOCK:
             with _exclusive_file_lock(self.path):
-                state = self.state()
-                if bound_id not in state["snapshots"]:
+                index = self._meta_index()
+                meta = index["snapshots"].get(bound_id)
+                if meta is None or meta.get("offset") is None:
                     raise ValueError("review references a snapshot that is not in the ledger")
-                snapshot = _snapshot_with_store_fields(state["snapshots"][bound_id])
+                raw_snapshot = self.load_snapshot(bound_id)
+                if raw_snapshot is None:
+                    raise ValueError("review references a snapshot that is not in the ledger")
+                prior_review = self.load_review(bound_id) if meta.get("review_offset") else None
+                entry = {
+                    "snapshot": raw_snapshot,
+                    "origins": set(meta["origins"]),
+                    "candidate_id": meta["candidate_id"] or raw_snapshot["candidate_id"],
+                    "version": meta["version"],
+                    "first_recorded_ts_ms": meta.get("first_recorded_ts_ms"),
+                    "latest_recorded_ts_ms": meta.get("latest_recorded_ts_ms"),
+                    "invalidated_by_snapshot_id": meta.get("invalidated_by_snapshot_id"),
+                    "invalidated_reason": meta.get("invalidated_reason"),
+                    "review": prior_review,
+                }
+                snapshot = _snapshot_with_store_fields(entry)
                 core.llm_applicability_packet(snapshot)
                 _validate_same_snapshot_review(snapshot, clean)
-                prior = state["snapshots"][bound_id].get("review")
-                if prior is not None:
-                    if prior.get("review_hash") != _hash(clean):
+                if prior_review is not None:
+                    if prior_review.get("review_hash") != _hash(clean):
                         raise ValueError("a different review is already frozen for this snapshot")
-                    return build_card_annex(state, bound_id)
+                    active = index["active_by_candidate"].get(entry["candidate_id"]) == bound_id
+                    return _build_card_annex_from_entry(entry, bound_id, is_active_version=active)
                 event = _event(
                     REVIEW_EVENT,
                     {
@@ -711,13 +1134,48 @@ class UnderwritingLedger:
                     now_ms,
                 )
                 _append_jsonl_unlocked(self.path, [event])
-        return build_card_annex(self.state(), bound_id)
+        index = self._meta_index()
+        meta = index["snapshots"][bound_id]
+        attached = {
+            "status": "attached",
+            "reviewed_snapshot_id": bound_id,
+            "review_hash": event["review_hash"],
+            "review": clean,
+            "recorded_ts_ms": event["recorded_ts_ms"],
+            "event_id": event["event_id"],
+        }
+        entry = {
+            "snapshot": raw_snapshot,
+            "origins": set(meta["origins"]),
+            "candidate_id": meta["candidate_id"] or raw_snapshot["candidate_id"],
+            "version": meta["version"],
+            "first_recorded_ts_ms": meta.get("first_recorded_ts_ms"),
+            "latest_recorded_ts_ms": meta.get("latest_recorded_ts_ms"),
+            "invalidated_by_snapshot_id": meta.get("invalidated_by_snapshot_id"),
+            "invalidated_reason": meta.get("invalidated_reason"),
+            "review": attached,
+        }
+        active = index["active_by_candidate"].get(entry["candidate_id"]) == bound_id
+        return _build_card_annex_from_entry(entry, bound_id, is_active_version=active)
 
     def llm_packet(self, snapshot_id: str) -> dict[str, Any]:
-        state = self.state()
-        entry = state["snapshots"].get(snapshot_id)
-        if entry is None:
+        index = self._meta_index()
+        meta = index["snapshots"].get(snapshot_id)
+        if meta is None or meta.get("offset") is None:
             raise KeyError(f"unknown snapshot_id: {snapshot_id}")
+        raw_snapshot = self.load_snapshot(snapshot_id)
+        if raw_snapshot is None:
+            raise KeyError(f"unknown snapshot_id: {snapshot_id}")
+        review = (
+            {
+                "status": "attached",
+                "reviewed_snapshot_id": snapshot_id,
+                "review_hash": meta.get("review_hash"),
+            }
+            if meta.get("review_offset")
+            else None
+        )
+        entry = {"snapshot": raw_snapshot, "origins": set(meta["origins"]), "review": review}
         return core.llm_applicability_packet(_snapshot_with_store_fields(entry))
 
 

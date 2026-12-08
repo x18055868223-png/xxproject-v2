@@ -7,11 +7,13 @@ engine records and the current in-memory projection.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
 import hashlib
 import json
 import math
+import threading
 from typing import Any, Callable, Mapping
 
 if __package__:
@@ -132,6 +134,10 @@ class ProducerFreezeSourceEngine:
         self._by_id: dict[str, dict[str, Any]] = {}
         self._index_records()
 
+    _FILE_CACHE_LOCK = threading.Lock()
+    _FILE_CACHE: OrderedDict[tuple[str, int, int, int], dict[str, Any]] = OrderedDict()
+    _FILE_CACHE_MAX = 4
+
     @classmethod
     def from_path(
         cls,
@@ -143,6 +149,26 @@ class ProducerFreezeSourceEngine:
         expected_manifest_hash: str | None = None,
     ) -> "ProducerFreezeSourceEngine":
         source_path = Path(path)
+        try:
+            st = source_path.stat()
+        except FileNotFoundError as exc:
+            raise SourceConsumerError("PRODUCER_CURRENT_MISSING", f"producer current_map is missing: {source_path}") from exc
+        except OSError as exc:
+            raise SourceConsumerError("PRODUCER_CURRENT_UNREADABLE", f"producer current_map cannot be read: {source_path}") from exc
+        cache_key = (str(source_path), int(st.st_size), int(st.st_mtime_ns), int(st.st_ino))
+        with cls._FILE_CACHE_LOCK:
+            cached = cls._FILE_CACHE.get(cache_key)
+            if cached is not None:
+                cls._FILE_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            return cls._from_cached_bundle(
+                cached,
+                path=source_path,
+                now_ms=now_ms,
+                max_age_ms=max_age_ms,
+                qualifier_engine=qualifier_engine,
+                expected_manifest_hash=expected_manifest_hash,
+            )
         try:
             with source_path.open("rb") as stream:
                 raw = stream.read(MAX_PRODUCER_CURRENT_BYTES + 1)
@@ -162,7 +188,7 @@ class ProducerFreezeSourceEngine:
             raise SourceConsumerError("PRODUCER_CURRENT_UNREADABLE", f"producer current_map cannot be read: {source_path}") from exc
         if not isinstance(payload, Mapping):
             raise SourceConsumerError("PRODUCER_CURRENT_INVALID", "producer current_map must be a JSON object")
-        return cls(
+        engine = cls(
             payload,
             path=source_path,
             now_ms=now_ms,
@@ -170,6 +196,82 @@ class ProducerFreezeSourceEngine:
             qualifier_engine=qualifier_engine,
             expected_manifest_hash=expected_manifest_hash,
         )
+        bundle = {
+            "current_map": engine.current_map,
+            "manifest": engine.manifest,
+            "records": engine.records,
+            "_by_key": engine._by_key,
+            "_by_id": engine._by_id,
+            "record_products": [
+                (row.get("record_id"), (row.get("identity") or {}).get("product_id"))
+                for row in engine.records
+            ],
+            "legacy_manifest_duplicates": engine.legacy_manifest_duplicates,
+            "strict_subset_manifest_compatibility": engine.strict_subset_manifest_compatibility,
+        }
+        with cls._FILE_CACHE_LOCK:
+            cls._FILE_CACHE[cache_key] = bundle
+            cls._FILE_CACHE.move_to_end(cache_key)
+            while len(cls._FILE_CACHE) > cls._FILE_CACHE_MAX:
+                cls._FILE_CACHE.popitem(last=False)
+        return engine
+
+    @classmethod
+    def _from_cached_bundle(
+        cls,
+        bundle: Mapping[str, Any],
+        *,
+        path: Path,
+        now_ms: int,
+        max_age_ms: int | None,
+        qualifier_engine: Any,
+        expected_manifest_hash: str | None = None,
+    ) -> "ProducerFreezeSourceEngine":
+        products = getattr(qualifier_engine, "products", None)
+        if not isinstance(products, Mapping):
+            raise SourceConsumerError("PRODUCER_QUALIFIER_ENGINE_INVALID", "producer source consumer requires a DataEngine qualifier")
+        current_map = bundle["current_map"]
+        manifest = bundle["manifest"]
+        now_i = int(now_ms)
+        generated = _int_from(current_map.get("generated_at_ms"))
+        if generated is None:
+            raise SourceConsumerError("PRODUCER_CURRENT_CLOCK_MISSING", "producer current_map generated_at_ms is missing")
+        if generated > now_i + data_engine.CLOCK_SKEW_MS:
+            raise SourceConsumerError("PRODUCER_CURRENT_IN_FUTURE", "producer current_map generated_at_ms is in the future",
+                                      detail={"generated_at_ms": generated, "now_ms": now_i})
+        if max_age_ms is not None and now_i - generated > int(max_age_ms):
+            raise SourceConsumerError("PRODUCER_CURRENT_STALE", "producer current_map is older than the configured consumer age budget",
+                                      detail={"generated_at_ms": generated, "now_ms": now_i, "max_age_ms": int(max_age_ms)})
+        manifest_hash = manifest.get("manifest_hash")
+        if expected_manifest_hash is not None and manifest_hash != expected_manifest_hash:
+            raise SourceConsumerError("PRODUCER_FREEZE_CHANGED", "producer freeze_manifest changed while a frozen workbench view was being reused",
+                                      detail={"expected": expected_manifest_hash, "actual": manifest_hash})
+        cutoff = _int_from(manifest.get("cutoff_at_ms"))
+        if cutoff is None:
+            raise SourceConsumerError("PRODUCER_FREEZE_CUTOFF_MISSING", "producer freeze_manifest cutoff_at_ms is missing")
+        if cutoff > now_i + data_engine.CLOCK_SKEW_MS:
+            raise SourceConsumerError("PRODUCER_FREEZE_CUTOFF_IN_FUTURE", "producer freeze_manifest cutoff is in the future",
+                                      detail={"cutoff_at_ms": cutoff, "now_ms": now_i})
+        for record_id, product_id in bundle.get("record_products") or ():
+            if product_id not in products:
+                raise SourceConsumerError(
+                    "PRODUCER_SOURCE_PRODUCT_UNKNOWN",
+                    "producer source record product is not in the local registry",
+                    detail={"product_id": product_id, "record_id": record_id},
+                )
+        obj = cls.__new__(cls)
+        obj.path = Path(path)
+        obj.now_ms = now_i
+        obj.qualifier_engine = qualifier_engine
+        obj.products = products
+        obj.current_map = current_map
+        obj.manifest = manifest
+        obj.records = bundle["records"]
+        obj._by_key = bundle["_by_key"]
+        obj._by_id = bundle["_by_id"]
+        obj.legacy_manifest_duplicates = bool(bundle["legacy_manifest_duplicates"])
+        obj.strict_subset_manifest_compatibility = bundle["strict_subset_manifest_compatibility"]
+        return obj
 
     def _validate_current_map(self, max_age_ms: int | None, expected_manifest_hash: str | None) -> dict[str, Any]:
         if self.current_map.get("schema") != PRODUCER_CURRENT_SCHEMA:

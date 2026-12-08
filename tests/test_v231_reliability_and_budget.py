@@ -983,3 +983,159 @@ def test_authoritative_order_qty_config_scaling_and_spm_scope(tmp_path: Path) ->
     finally:
         coord.close_evidence()
         st.close()
+
+
+def test_underwriting_ledger_slim_meta_index_and_bounded_lru(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """UnderwritingLedger keeps only byte-offset metadata in RAM, strips wpem_evidence/source_manifest from
+    review_index/get_reviewed_entry, bounds the LRU, and never triggers full ledger.state() replay on
+    warm_index, has_snapshot, load_snapshot, record_snapshot, or get_reviewed_entry."""
+    import astra_underwriting_store_v20 as uw_store
+
+    ledger_path = tmp_path / "underwriting.jsonl"
+    big_manifest = {"source_records": [{"id": i, "blob": "m" * 2048} for i in range(40)]}
+    big_wpem = {"evidence_blob": "w" * 100_000}
+
+    rows = []
+    # 20 canonical reviewed snapshots + 5 unreviewed snapshots
+    for idx in range(25):
+        sid = f"snap_{idx:03d}"
+        cid = f"cand_{idx:03d}"
+        snap_body = {
+            "snapshot_id": sid,
+            "candidate_id": cid,
+            "contract": {"side": "put", "short_strike_usd": 60000 - idx * 100},
+            "data_identity": {
+                "kind": "live_capture",
+                "btc_map": {
+                    "map_id": f"map_{idx}",
+                    "source_manifest": big_manifest,
+                    "background": {
+                        "allocation": {"v": idx},
+                        "inventory": {"v": idx},
+                        "financing": {"v": idx},
+                        "external_conditions": {"v": idx},
+                    },
+                },
+            },
+        }
+        rows.append(uw_store._canonical({
+            "candidate_id": cid,
+            "event_id": f"ev_s_{idx}",
+            "event_type": uw_store.SNAPSHOT_EVENT,
+            "origins": ["workbench_poll"],
+            "recorded_ts_ms": 1_796_000_000_000 + idx * 1000,
+            "schema": uw_store.EVENT_SCHEMA,
+            "snapshot": snap_body,
+            "snapshot_id": sid,
+        }))
+        if idx < 20:
+            rows.append(uw_store._canonical({
+                "candidate_id": cid,
+                "event_id": f"ev_r_{idx}",
+                "event_type": uw_store.REVIEW_EVENT,
+                "recorded_ts_ms": 1_796_000_100_000 + idx * 1000,
+                "review": {
+                    "summary_cn": f"review_{idx}",
+                    "applicability": "applicable",
+                    "wpem_evidence": big_wpem,
+                },
+                "review_hash": f"hash_{idx:03d}",
+                "schema": uw_store.EVENT_SCHEMA,
+                "snapshot_id": sid,
+            }))
+    ledger_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    ledger = uw_store.UnderwritingLedger(ledger_path)
+
+    # Full state() MUST NOT be called during warm_index / has_snapshot / get_reviewed_entry / review_index / load_snapshot
+    def _forbid_state() -> Any:
+        raise AssertionError("full ledger.state() replay must not run on hot paths")
+
+    monkeypatch.setattr(ledger, "state", _forbid_state)
+
+    assert ledger.warm_index() == 25
+    assert ledger.has_full_state_cache() is False
+    assert ledger.has_snapshot("snap_000") is True
+    assert ledger.has_snapshot("snap_024") is True
+    assert ledger.has_snapshot("snap_missing") is False
+
+    # Slim get_reviewed_entry strips wpem_evidence & source_manifest while preserving background delta fields
+    for idx in range(20):
+        entry = ledger.get_reviewed_entry(f"snap_{idx:03d}")
+        assert entry is not None
+        assert "wpem_evidence" not in entry["review"]["review"]
+        assert entry["review"]["review"]["summary_cn"] == f"review_{idx}"
+        di = entry["snapshot"]["data_identity"]
+        assert "source_manifest" not in di["btc_map"]
+        assert di["btc_map"]["background"]["allocation"] == {"v": idx}
+    assert ledger.get_reviewed_entry("snap_024") is None
+    # LRU is strictly bounded to _REVIEWED_LRU_MAX (16 < 20 accessed)
+    assert len(ledger._reviewed_entry_lru) == uw_store._REVIEWED_LRU_MAX
+
+    # Full original snapshot & full review (including wpem_evidence) remain intact on disk via on-demand load
+    full_snap = ledger.load_snapshot("snap_000")
+    assert full_snap is not None
+    assert len(full_snap["data_identity"]["btc_map"]["source_manifest"]["source_records"]) == 40
+    full_rev = ledger.load_review("snap_000")
+    assert full_rev is not None
+    assert full_rev["review"]["wpem_evidence"] == big_wpem
+
+    # Backward-compatible review_index() returns slim entries only for reviewed snapshots
+    idx_map = ledger.review_index()
+    assert len(idx_map) == 20
+    assert "snap_024" not in idx_map
+    assert "wpem_evidence" not in idx_map["snap_005"]["review"]["review"]
+    assert "source_manifest" not in idx_map["snap_005"]["snapshot"]["data_identity"]["btc_map"]
+
+
+def test_workbench_memory_bounds_book_tops_slim_map_and_unit_headroom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify slim display BTC map, O(1) _book_tops cache, bounded _delta_mem_cache, locked_candidate_list
+    avoiding full execution_live_status, and authoritative systemd unit headroom."""
+    import astra_workbench_v20 as wb_mod
+    import astra_locked_candidate_store_v1 as lc_store
+
+    # 1. Slim BTC map strips multi-MB manifests while keeping display fields
+    slim = wb_mod._slim_btc_map_for_display({
+        "map_id": "m1",
+        "status": "ok",
+        "spot_usd": 90000.0,
+        "zones": [{"id": "z1"}],
+        "source_manifest": {"source_records": [{"blob": "x" * 10000}]},
+        "freeze_manifest": {"source_records": [{"blob": "y" * 10000}]},
+        "btc_map_manifests": [{"blob": "z" * 10000}],
+    })
+    assert slim["map_id"] == "m1" and slim["zones"] == [{"id": "z1"}]
+    assert "source_manifest" not in slim and "freeze_manifest" not in slim and "btc_map_manifests" not in slim
+
+    # 2. Workbench _book_tops uses _book_tops_cache without decompressing _lockable_points,
+    #    _delta_mem_cache is bounded, and locked_candidate_list uses _read_public_exec_status
+    cfg = wb_mod.WorkbenchConfig(
+        snapshots_jsonl=tmp_path / "snapshots.jsonl",
+        state_dir=tmp_path / "state",
+        exec_status_path=tmp_path / "public_status.json",
+    )
+    wb = wb_mod.AstraWorkbench(cfg)
+    for i in range(wb_mod._DELTA_MEM_CACHE_MAX + 50):
+        wb._put_delta_mem_cache(f"BTC-TEST-{i}-P", {"i": i})
+    assert len(wb._delta_mem_cache) == wb_mod._DELTA_MEM_CACHE_MAX
+
+    wb._book_tops_cache["sid_cached"] = {"short": {"bid": 0.01, "ask": 0.012}}
+    monkeypatch.setattr(wb._lockable_points, "get", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not decompress")))
+    assert wb._book_tops({"snapshot": {"snapshot_id": "sid_cached"}}) == {"short": {"bid": 0.01, "ask": 0.012}}
+
+    monkeypatch.setattr(wb, "execution_live_status", lambda: (_ for _ in ()).throw(AssertionError("locked_candidate_list must not call full execution_live_status")))
+    res = wb.locked_candidate_list()
+    assert isinstance(res, dict) and "episodes" in res
+
+    # 3. LockedCandidateStore stat-caches _read_state() and invalidates on drop_cache()
+    store_inst = lc_store.LockedCandidateStore(tmp_path / "lc_store")
+    assert store_inst._read_state()["episodes"] == {}
+    store_inst.drop_cache()
+    assert store_inst._state_cache is None
+
+    # 4. Authoritative systemd unit matches live memory headroom & tuned GC thresholds
+    unit_text = (Path(__file__).resolve().parents[1] / "deploy" / "xxproject_server" / "systemd_units_unified" / "astra-workbench-v20.service").read_text(encoding="utf-8")
+    assert "MemoryHigh=5G" in unit_text
+    assert "MemoryMax=6G" in unit_text
+    assert "ASTRA_WORKBENCH_MEMORY_SOFT_MB=1536" in unit_text
+    assert "ASTRA_WORKBENCH_MEMORY_HARD_MB=2560" in unit_text
