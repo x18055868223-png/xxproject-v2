@@ -56,7 +56,7 @@ const REASONS = {
   producer_map_background_incomplete: "MAP 背景不完整",
   data_collector_refresh_failed: "数据采集刷新失败",
   data_engine_space_input_usage_rejected: "空间输入未通过用途检查",
-  fmz_fact_not_current: "FMZ 事实不是当前版本",
+  fmz_fact_not_current: "信号层事实不是当前版本",
   SPACE_GATE_GGR_CONFLICT: "Gamma 体制来源冲突",
   contract_expired: "合同已到期",
   active_budget_exhausted: "锁定名额已满",
@@ -66,11 +66,10 @@ const REASONS = {
   point_byte_budget_exhausted: "锁定快照存储磁盘预算已满",
   request_key_budget_exhausted: "锁定请求键缓存预算已满",
   lock_snapshot_not_retained: "快照未保留",
-  fmz_snapshot_stale: "FMZ 快照过期",
-  fmz_price_stale: "FMZ 价格过期",
-  fmz_not_live: "FMZ 不在实时模式",
-  fmz_fact_not_current: "FMZ 事实不是当前",
-  producer_native_space_gate_missing: "缺少原生空间门",
+  fmz_snapshot_stale: "信号快照过期",
+  fmz_price_stale: "信号参考价过期",
+  fmz_not_live: "信号服务未处于实时模式",
+  producer_native_space_gate_missing: "缺少信号核心空间评估",
   space_gate_clock_invalid_or_stale: "空间门时钟过期",
   idempotency_key_conflict: "请求键冲突",
   review_cooldown: "复核冷却中",
@@ -97,7 +96,7 @@ const REASONS = {
   SPACE_GATE_NET_GAMMA_CONFLICT: "净 Gamma 来源冲突",
   SPACE_GATE_GEX_INFO_AVAILABILITY_NOT_OK: "GEX 数据不可用",
   data_collector_warming_up: "后台采集预热中",
-  fmz_producer_version_mismatch: "FMZ 版本不匹配",
+  fmz_producer_version_mismatch: "信号核心版本不匹配",
   new_reference_required: "需要明确为新参照",
   source_reference_mismatch: "所选记录点不属于该追踪",
   lock_candidate_mismatch: "快照与合同不一致",
@@ -177,6 +176,12 @@ export function sideModel(view, candidate) {
   if (!candidate) return null;
   const snap = candidate.snapshot;
   const side = candidate.side;
+  const dc = !snap && candidate.display_continuity && typeof candidate.display_continuity === "object" && candidate.display_continuity.snapshot
+    ? candidate.display_continuity : null;
+  const lvc = !snap && !dc && candidate.last_valid_candidate && typeof candidate.last_valid_candidate === "object"
+    && isNum(candidate.last_valid_candidate.short_strike_usd) && isNum(candidate.last_valid_candidate.long_strike_usd)
+    ? candidate.last_valid_candidate : null;
+  const activeSnap = snap || dc?.snapshot || null;
   const base = {
     side,
     name: side === "put" ? "Put" : "Call",
@@ -187,13 +192,66 @@ export function sideModel(view, candidate) {
     discoveryStatus: candidate.discovery_status || null,
     formalEligible: Boolean(candidate.formal_evidence_eligible),
     liveLockEligible: Boolean(candidate.live_lock_eligible),
+    isContinuity: Boolean(dc || lvc),
+    continuity: dc ? {
+      mode: dc.mode || (dc.is_previous_cycle ? "previous_cycle" : "stale_candidate"),
+      isPreviousCycle: Boolean(dc.is_previous_cycle),
+      expired: Boolean(dc.expired),
+      expiryMs: dc.expiry_ms ?? null,
+      expiryToken: dc.expiry_token || null,
+      updatedAtMs: dc.updated_at_ms ?? null,
+      ageMs: dc.age_ms ?? null,
+      upstreamCode: dc.upstream_code || null,
+      reasonCodes: dc.reason_codes || [],
+    } : lvc ? {
+      mode: lvc.expired ? "previous_cycle" : "stale_candidate",
+      isPreviousCycle: Boolean(lvc.expired),
+      expired: Boolean(lvc.expired),
+      expiryMs: lvc.expiry_ms ?? null,
+      expiryToken: lvc.expiry_token || (String(lvc.short_instrument || "").split("-")[1] || null),
+      updatedAtMs: lvc.valid_at_ms ?? null,
+      ageMs: lvc.age_ms ?? null,
+      upstreamCode: candidate.discovery_status?.upstream_code || null,
+      reasonCodes: lvc.current_failure_reasons || [],
+    } : null,
   };
-  if (!snap) return base;
-  const c = snap.contract || {};
-  const eco = snap.economics || {};
-  const liab = snap.liability || {};
-  const spot = get(snap, "market.reference_price_usd");
-  const valuation = get(snap, "market.valuation_ts_ms");
+  if (!activeSnap && !lvc) return base;
+  if (!activeSnap && lvc) {
+    const spot = isNum(lvc.spot_usd) ? lvc.spot_usd : get(view, "market_context.current_price_usd");
+    const outside = (k) => (isNum(k) && isNum(spot) && spot > 0 ? (side === "put" ? (spot - k) / spot : (k - spot) / spot) * 100 : null);
+    const shortOutsidePct = isNum(lvc.short_outside_pct) ? lvc.short_outside_pct : outside(lvc.short_strike_usd);
+    const be = isNum(lvc.breakeven_usd) ? lvc.breakeven_usd : null;
+    const token = lvc.expiry_token || String(lvc.short_instrument || "").split("-")[1] || null;
+    const served = get(view, "served_at_ms");
+    const remainingMs = isNum(lvc.expiry_ms) && isNum(served) ? lvc.expiry_ms - served : null;
+    const hours = isNum(lvc.expiry_ms) && isNum(lvc.valid_at_ms) ? (lvc.expiry_ms - lvc.valid_at_ms) / 3.6e6 : null;
+    const info = gexInfo(view, candidate);
+    const iv = horizonIv(info, token ? token.toUpperCase() : null, isNum(hours) ? hours / 24 : null, expiryProfile(view, token));
+    const sigmaPct = iv && isNum(hours) && hours > 0 ? iv.iv * Math.sqrt(hours / 8760) : null;
+    return {
+      ...base,
+      snap: null, spot, hours, remainingMs, servedAt: served,
+      short: lvc.short_strike_usd, long: lvc.long_strike_usd, width: lvc.width_usd, expiry: lvc.expiry_ms,
+      shortName: lvc.short_instrument, breakeven: be,
+      breakevenState: isNum(be) ? "ok" : "unknown",
+      netCredit: lvc.net_credit_after_fee_btc ?? null, netCreditUsd: null,
+      fee: null, feeAssumed: false, deliveryFeeConditional: false, mu: null,
+      shortOutsidePct, beOutsidePct: outside(be),
+      iv, sigmaPct,
+      beMovePct: isNum(sigmaPct) && sigmaPct > 0 && isNum(be) ? outside(be) / sigmaPct : null,
+      readings: null, creditToWidth: null, credit: null,
+      delta: isNum(lvc.short_delta) ? lvc.short_delta : null,
+      deltaTarget: lvc.short_delta_target_abs ?? null,
+      quoteAt: lvc.valid_at_ms ?? null, quoteGaps: [],
+      exogenousEvents: null,
+      review: reviewModel(candidate),
+    };
+  }
+  const c = activeSnap.contract || {};
+  const eco = activeSnap.economics || {};
+  const liab = activeSnap.liability || {};
+  const spot = get(activeSnap, "market.reference_price_usd");
+  const valuation = get(activeSnap, "market.valuation_ts_ms");
   const hours = isNum(c.expiry_ms) && isNum(valuation) ? (c.expiry_ms - valuation) / 3.6e6 : null;
   const outside = (k) => (isNum(k) && isNum(spot) ? (side === "put" ? (spot - k) / spot : (k - spot) / spot) * 100 : null);
   const be = (liab.breakeven_usd || []).find(isNum);
@@ -201,7 +259,8 @@ export function sideModel(view, candidate) {
   const token = String(c.short_instrument || "").split("-")[1];
   // candidate_readings@0.1 states one expected move for this contract (its own ATM IV) with its
   // source; the old per-page computation stays for cached views without it (docs/opus/23 §1.3).
-  const readings = candidate.readings && typeof candidate.readings === "object" ? candidate.readings : null;
+  const rawReadings = dc ? dc.readings : candidate.readings;
+  const readings = rawReadings && typeof rawReadings === "object" ? rawReadings : null;
   const em = (readings && readings.expected_move) || {};
   let iv = horizonIv(info, token ? token.toUpperCase() : null, isNum(hours) ? hours / 24 : null, expiryProfile(view, token));
   let sigmaPct = iv && isNum(hours) && hours > 0 ? iv.iv * Math.sqrt(hours / 8760) : null;
@@ -213,19 +272,19 @@ export function sideModel(view, candidate) {
   const width = isNum(c.width_usd) ? c.width_usd : (isNum(c.short_strike_usd) && isNum(c.long_strike_usd) ? Math.abs(c.short_strike_usd - c.long_strike_usd) : null);
   const credit = eco.visible_credit_btc;
   const creditToWidth = isNum(credit) && isNum(spot) && isNum(width) && width > 0 ? (credit * spot) / width : null;
-  const disc = candidate.discovery || {};
-  const quote = get(snap, "market.quote") || {};
+  const disc = (dc ? dc.discovery : candidate.discovery) || {};
+  const quote = get(activeSnap, "market.quote") || {};
   // Remaining time counts from the server read, not from the frozen valuation.
   const served = get(view, "served_at_ms");
   const remainingMs = isNum(c.expiry_ms) && isNum(served) ? c.expiry_ms - served
     : isNum(candidate.remaining_to_expiry_ms) ? candidate.remaining_to_expiry_ms : null;
-  const isCondDelivery = get(snap, "fee.delivery_fee_status") === "conditional_itm";
+  const isCondDelivery = get(activeSnap, "fee.delivery_fee_status") === "conditional_itm";
   const effNetCredit = isNum(eco.net_credit_after_fee_btc) ? eco.net_credit_after_fee_btc
     : (isCondDelivery ? eco.net_credit_after_entry_fee_btc : null);
   const effNetCreditUsd = isNum(eco.net_credit_after_fee_usd_at_spot) ? eco.net_credit_after_fee_usd_at_spot
     : (isCondDelivery ? eco.net_credit_after_entry_fee_usd_at_spot : null);
-  const effFee = isNum(get(snap, "fee.amount_btc")) ? get(snap, "fee.amount_btc")
-    : (isCondDelivery ? get(snap, "fee.entry_fee_btc") : null);
+  const effFee = isNum(get(activeSnap, "fee.amount_btc")) ? get(activeSnap, "fee.amount_btc")
+    : (isCondDelivery ? get(activeSnap, "fee.entry_fee_btc") : null);
   return {
     ...base,
     snap, spot, hours,
@@ -236,7 +295,7 @@ export function sideModel(view, candidate) {
     // [] means net credit <= 0 (no breakeven exists); null means it could not be computed.
     breakevenState: Array.isArray(liab.breakeven_usd) ? (isNum(be) ? "ok" : "none") : "unknown",
     netCredit: effNetCredit, netCreditUsd: effNetCreditUsd,
-    fee: effFee, feeAssumed: get(snap, "fee.basis") === "configured_assumption",
+    fee: effFee, feeAssumed: get(activeSnap, "fee.basis") === "configured_assumption",
     deliveryFeeConditional: isCondDelivery,
     mu: eco.mu_ref_btc,
     shortOutsidePct: outside(c.short_strike_usd), beOutsidePct: outside(be),
@@ -249,6 +308,7 @@ export function sideModel(view, candidate) {
     deltaTarget: disc.short_delta_target_abs,
     quoteAt: quote.received_ts_ms,
     quoteGaps: quote.gap_reasons || [],
+    exogenousEvents: dc ? (dc.exogenous_events || null) : (candidate.exogenous_events || null),
     review: reviewModel(candidate),
   };
 }
@@ -319,10 +379,10 @@ const IDLE_REASON = {
   "gex.raw.board.v1": "GEX 缓存当前不产出原始看板",
   "risk.astra.frozen_mu.reference.v1": "风险均值 μ 没有生产来源；μ 门已移除，不消费",
   "risk.astra.qualified_model.domain.v1": "合格风险模型尚未建立，不消费",
-  "macro.dxy.close.v1": "宏观采集适配器尚未接入；宏观读数由 FMZ 事实提供",
+  "macro.dxy.close.v1": "宏观采集适配器尚未接入；宏观读数由信号服务快照提供",
   // not idle: explains how an old-looking but valid source is read
   "btc.kpf.map.readonly.v1": "按已收盘的每日成交归档计算，数据截至最近一个完整 UTC 日；成交密集区一天内变化很小，7 天内正常消费",
-  "macro.vxn.close.v1": "宏观采集适配器尚未接入；宏观读数由 FMZ 事实提供",
+  "macro.vxn.close.v1": "宏观采集适配器尚未接入；宏观读数由信号服务快照提供",
 };
 const CONSUMER_CN = {
   anchor: "锚点", btc_background: "慢背景", candidate_discovery: "候选发现", candidate_meta: "合约元数据", candidate_quote: "候选报价",
@@ -485,13 +545,18 @@ export function deckRows(m) {
 export function mapModel(view, sides) {
   const spot = get(view, "market_context.current_price_usd") ?? get(view, "btc_map.current_price_usd")
     ?? sides.put?.spot ?? sides.call?.spot;
-  const ref = sides.put?.snap ? sides.put : sides.call;
+  const ref = sides.put?.snap ? sides.put : sides.call?.snap ? sides.call : (sides.put?.isContinuity ? sides.put : sides.call);
   const info = gexInfo(view, ref?.candidate);
   const model = { spot, sigmaPct: ref?.sigmaPct ?? null, sigmaSource: sigmaSource(ref), sides: {}, walls: [], markers: [], zones: [], levels: [] };
   for (const k of ["put", "call"]) {
     const sm = sides[k];
-    if (sm && sm.snap) model.sides[k] = { short: sm.short, long: sm.long, breakeven: sm.breakeven, beOutsidePct: sm.beOutsidePct, beMovePct: sm.beMovePct };
-    else {
+    if (sm && isNum(sm.short) && isNum(sm.long) && (sm.snap || sm.isContinuity)) {
+      model.sides[k] = {
+        short: sm.short, long: sm.long, breakeven: sm.breakeven,
+        beOutsidePct: sm.beOutsidePct, beMovePct: sm.beMovePct,
+        continuity: sm.continuity || null,
+      };
+    } else {
       const gaps = get(sm, "candidate.discovery.gap_reasons") || [];
       model.missing = { ...model.missing, [k]: gaps.length ? gaps.map(reasonCn).join("、") : "本轮没有可展示的候选" };
     }

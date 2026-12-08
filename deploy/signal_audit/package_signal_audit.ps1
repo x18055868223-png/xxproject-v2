@@ -126,7 +126,6 @@ if (Test-Path -LiteralPath $phaseManifestSource -PathType Leaf) {
 
 Copy-Item -LiteralPath (Join-Path $root.Path "tools\materialize_signal_cards.py") -Destination (Join-Path $packageRoot "tools") -Force
 Copy-Item -LiteralPath (Join-Path $root.Path "tools\signal_llm_review.py") -Destination (Join-Path $packageRoot "tools") -Force
-Copy-Item -LiteralPath (Join-Path $root.Path "tools\signal_llm_review_entry.py") -Destination (Join-Path $packageRoot "tools") -Force
 Copy-Item -LiteralPath (Join-Path $root.Path "tools\signal_evidence_v2.py") -Destination (Join-Path $packageRoot "tools") -Force
 Copy-Item -LiteralPath (Join-Path $root.Path "tools\signal_change_display.py") -Destination (Join-Path $packageRoot "tools") -Force
 Copy-Item -LiteralPath (Join-Path $root.Path "tools\signal_review_v2.py") -Destination (Join-Path $packageRoot "tools") -Force
@@ -175,7 +174,6 @@ $workbenchModules = @(
     "astra_wpem_product_review_v1.py",
     "astra_wpem_workbench_v1.py",
     "astra_wpem_reference_v1.py",
-    "astra_wpem_results_v1.py",
     "astra_release_identity_v1.py",
     "astra_commercial_math_v17.py",
     "astra_underwriting_v20.py",
@@ -189,7 +187,6 @@ $workbenchModules = @(
     "astra_data_engine_v23.py",
     "astra_data_projection_v23.py",
     "astra_data_retention_v23.py",
-    "astra_data_server_v23.py",
     "astra_map_sources_v24.py",
     "astra_map_data_server_v24.py",
     "astra_map_v24.py",

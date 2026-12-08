@@ -248,21 +248,36 @@ def _build_last_valid_summary(item: Mapping[str, Any], *, discovered_at_ms: int 
     contract = snap.get("contract") or {}
     market = snap.get("market") or {}
     eco = snap.get("economics") or {}
+    liab = snap.get("liability") or {}
     disc = item.get("discovery") or {}
     valid_at_ms = market.get("valuation_ts_ms")
     if not isinstance(valid_at_ms, int):
         return None
+    spot_usd = market.get("reference_price_usd")
+    short_strike = contract.get("short_strike_usd")
+    side = item.get("side") or contract.get("side")
+    short_outside_pct = None
+    if isinstance(short_strike, (int, float)) and isinstance(spot_usd, (int, float)) and spot_usd > 0:
+        short_outside_pct = ((spot_usd - short_strike) / spot_usd if side == "put" else (short_strike - spot_usd) / spot_usd) * 100.0
+    be_list = liab.get("breakeven_usd") if isinstance(liab.get("breakeven_usd"), Sequence) else []
+    be_usd = next((x for x in be_list if isinstance(x, (int, float)) and not isinstance(x, bool)), None)
+    short_inst = str(contract.get("short_instrument") or "")
+    expiry_token = short_inst.split("-")[1] if len(short_inst.split("-")) >= 2 else None
     return {
-        "side": item.get("side") or contract.get("side"),
+        "side": side,
         "candidate_id": snap.get("candidate_id"),
         "snapshot_id": snap.get("snapshot_id"),
         "short_instrument": contract.get("short_instrument"),
         "long_instrument": contract.get("long_instrument"),
-        "short_strike_usd": contract.get("short_strike_usd"),
+        "short_strike_usd": short_strike,
         "long_strike_usd": contract.get("long_strike_usd"),
         "expiry_ms": contract.get("expiry_ms"),
+        "expiry_token": expiry_token,
         "width_usd": contract.get("width_usd"),
         "quantity_btc": contract.get("quantity_btc"),
+        "spot_usd": spot_usd,
+        "breakeven_usd": be_usd,
+        "short_outside_pct": short_outside_pct,
         "short_delta": disc.get("short_delta"),
         "short_delta_target_abs": disc.get("short_delta_target_abs"),
         "short_delta_observed_at_ms": disc.get("short_delta_observed_at_ms"),
@@ -1903,6 +1918,10 @@ class AstraWorkbench:
             max_samples=config.locked_max_samples)
         self._locked_refresh_error: str | None = None
         self._last_valid_producer_engine: Any = None
+        # Display-only continuity caches (observation surface only; never enter formal dealing/locking).
+        self._display_last_good_candidates: dict[str, dict[str, Any]] = {}
+        self._display_last_good_btc_map: tuple[int, dict[str, Any]] | None = None
+        self._display_last_good_fact: tuple[int, dict[str, Any]] | None = None
         self._wpem_archive = candidate_asof.CandidateResearchArchive(
             config.state_dir / "wpem_evidence", interval_ms=config.research_sample_interval_ms,
             max_bytes=config.research_max_bytes, max_samples=config.research_max_samples) if config.wpem_enabled else None
@@ -3660,10 +3679,40 @@ class AstraWorkbench:
                 elif item.get("status") != "snapshot" or not isinstance(item.get("snapshot"), Mapping):
                     item["formal_evidence_eligible"] = False
                     item["live_lock_eligible"] = False
+            shown_display = self._apply_display_continuity(
+                shown,
+                finished_at_ms,
+                discovered=discovered,
+                discovery_status=view.get("discovery_status"),
+                fmz_fact=fmz_fact,
+            )
+            display_btc_projection = deepcopy(btc_projection)
+            raw_btc_map = display_btc_projection.get("btc_map") if isinstance(display_btc_projection, Mapping) else None
+            if isinstance(raw_btc_map, Mapping) and raw_btc_map.get("status") != "error":
+                self._display_last_good_btc_map = (finished_at_ms, deepcopy(dict(raw_btc_map)))
+            elif self._display_last_good_btc_map is not None:
+                err_type = raw_btc_map.get("error_type") if isinstance(raw_btc_map, Mapping) else "btc_map_error"
+                fallback_map = deepcopy(self._display_last_good_btc_map[1])
+                fallback_map["display_stale"] = {
+                    "updated_at_ms": self._display_last_good_btc_map[0],
+                    "error_type": err_type,
+                }
+                display_btc_projection["btc_map"] = fallback_map
+            display_fact = deepcopy(dict(fmz_fact))
+            if fmz_fact.get("status") != "unavailable" and isinstance(fmz_fact.get("market_facts"), Mapping) and fmz_fact.get("market_facts"):
+                self._display_last_good_fact = (finished_at_ms, deepcopy(dict(fmz_fact)))
+            elif self._display_last_good_fact is not None:
+                display_fact = deepcopy(self._display_last_good_fact[1])
+                display_fact["status"] = "background_only"
+                display_fact["gap_reasons"] = sorted(set(list(fmz_fact.get("gap_reasons") or []) + ["display_cached_fact"]))
+                display_fact["display_stale"] = {"updated_at_ms": self._display_last_good_fact[0]}
             with self._view_lock:
                 # Daily raw snapshots remain on disk and in the explicit full
                 # endpoint; do not retain repeated MAP bodies in the read cache.
-                cached = {**view, "candidates": shown,
+                cached = {**view, "candidates": shown_display,
+                          "market_context": display_fact,
+                          "btc_map": deepcopy(display_btc_projection.get("btc_map")),
+                          "btc_map_projection": display_btc_projection,
                           "daily_snapshots": reading.daily_summaries(view.get("daily_snapshots"))}
                 self._current_view = deepcopy(cached)
                 self._held_snapshot_ids = held_ids
@@ -3927,6 +3976,131 @@ class AstraWorkbench:
         quote = (snapshot.get("market") or {}).get("quote") or {}
         transient, genuine = unsuitable.split_quote_gaps(quote.get("gap_reasons") or [], item.get("capture_gaps") or [])
         return (bool(transient) and not genuine), sorted(set(transient + genuine))
+
+    def _apply_display_continuity(
+        self,
+        shown: Sequence[Mapping[str, Any]],
+        now_ms: int,
+        *,
+        discovered: Mapping[str, Any] | None = None,
+        discovery_status: Mapping[str, Any] | None = None,
+        fmz_fact: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Attach observation-only display continuity when a live candidate slot is absent or stale.
+
+        Never modifies formal_evidence_eligible, live_lock_eligible, lock_availability, or review_gate;
+        continuity items keep snapshot=None so core admission and locking remain strictly gated.
+        """
+        out: list[dict[str, Any]] = []
+        gex = ((((fmz_fact or {}).get("market_facts") or {}).get("space_context") or {}).get("gex_info") or {})
+        by_expiry = (self._expiry_gamma or {}).get("by_expiry") if isinstance(self._expiry_gamma, Mapping) else None
+        realized = (self._expiry_gamma or {}).get("realized_vol") if isinstance(self._expiry_gamma, Mapping) else None
+        for raw_item in shown:
+            item = dict(raw_item)
+            side = item.get("side")
+            snap = item.get("snapshot") if isinstance(item.get("snapshot"), Mapping) else None
+            disc = item.get("discovery") if isinstance(item.get("discovery"), Mapping) else {}
+            target_ok = _delta_target_matches(
+                disc.get("short_delta_target_abs"),
+                DISCOVERY_CAPTURE_SCOPE["delta_target"],
+            )
+            if item.get("status") == "snapshot" and snap is not None and not item.get("held_capture") and target_ok and side in {"put", "call"}:
+                contract = snap.get("contract") if isinstance(snap.get("contract"), Mapping) else {}
+                expiry_ms = contract.get("expiry_ms")
+                short_inst = str(contract.get("short_instrument") or "")
+                expiry_token = short_inst.split("-")[1].upper() if len(short_inst.split("-")) >= 2 else None
+                val_ms = (snap.get("market") or {}).get("valuation_ts_ms")
+                updated_at_ms = int(val_ms) if isinstance(val_ms, int) and not isinstance(val_ms, bool) else int(now_ms)
+                try:
+                    sp = item.get("spatial_position") or spatial_position.assess(snap)
+                except Exception:
+                    sp = None
+                try:
+                    rd = item.get("readings") or candidate_readings.build(
+                        item,
+                        now_ms=now_ms,
+                        by_expiry=by_expiry or {},
+                        gex_info=gex,
+                        realized_vol=realized,
+                        history=self._cycle_start_rows(expiry_ms, now_ms),
+                        books=self._book_tops(item),
+                    )
+                except Exception:
+                    rd = item.get("readings")
+                try:
+                    ev = item.get("exogenous_events") or event_calendar.contract_events(now_ms, expiry_ms)
+                except Exception:
+                    ev = item.get("exogenous_events")
+                compact_snap = {
+                    k: deepcopy(snap[k])
+                    for k in ("candidate_id", "snapshot_id", "contract", "market", "economics", "liability", "fee")
+                    if k in snap
+                }
+                self._display_last_good_candidates[side] = {
+                    "snapshot": compact_snap,
+                    "discovery": deepcopy(dict(disc)),
+                    "readings": deepcopy(rd),
+                    "spatial_position": deepcopy(sp),
+                    "exogenous_events": deepcopy(ev),
+                    "updated_at_ms": updated_at_ms,
+                    "expiry_ms": expiry_ms if isinstance(expiry_ms, int) else None,
+                    "expiry_token": expiry_token,
+                    "short_delta_target_abs": disc.get("short_delta_target_abs"),
+                }
+                item.pop("display_continuity", None)
+                out.append(item)
+                continue
+
+            item["formal_evidence_eligible"] = False
+            item["live_lock_eligible"] = False
+            if snap is None and side in {"put", "call"}:
+                prior = self._display_last_good_candidates.get(side)
+                if isinstance(prior, Mapping) and _delta_target_matches(
+                    prior.get("short_delta_target_abs"),
+                    DISCOVERY_CAPTURE_SCOPE["delta_target"],
+                ):
+                    prior_exp = prior.get("expiry_ms")
+                    expired = bool(isinstance(prior_exp, int) and now_ms >= prior_exp)
+                    disc_side = ((discovered or {}).get("candidates") or {}).get(side) if isinstance(discovered, Mapping) else None
+                    new_exp = ((disc_side or {}).get("candidate") or {}).get("expiry_ms") if isinstance(disc_side, Mapping) else None
+                    if not isinstance(new_exp, int) and isinstance(discovered, Mapping):
+                        new_exp = discovered.get("target_expiry_ms")
+                    cross_cycle = bool(isinstance(new_exp, int) and isinstance(prior_exp, int) and new_exp != prior_exp)
+                    is_prev = expired or cross_cycle
+                    up_code = (
+                        (item.get("discovery_status") or {}).get("upstream_code")
+                        or (discovery_status or {}).get("upstream_code")
+                    )
+                    reasons = sorted({str(r) for r in ((item.get("review_gate") or {}).get("reasons") or []) if r})
+                    if is_prev:
+                        mode = "previous_cycle"
+                    elif up_code or item.get("status") == "error" or any(
+                        "error" in r or r.startswith("upstream_") or "rate_limited" in r or "budget" in r
+                        for r in reasons
+                    ):
+                        mode = "refresh_failed"
+                    else:
+                        mode = "stale_candidate"
+                    item["display_continuity"] = {
+                        "mode": mode,
+                        "is_previous_cycle": is_prev,
+                        "expired": expired,
+                        "expiry_ms": prior_exp,
+                        "expiry_token": prior.get("expiry_token"),
+                        "updated_at_ms": prior["updated_at_ms"],
+                        "age_ms": max(0, int(now_ms) - int(prior["updated_at_ms"])),
+                        "upstream_code": up_code,
+                        "reason_codes": reasons,
+                        "formal_evidence_eligible": False,
+                        "live_lock_eligible": False,
+                        "snapshot": deepcopy(prior["snapshot"]),
+                        "discovery": deepcopy(prior.get("discovery")),
+                        "readings": deepcopy(prior.get("readings")),
+                        "spatial_position": deepcopy(prior.get("spatial_position")),
+                        "exogenous_events": deepcopy(prior.get("exogenous_events")),
+                    }
+            out.append(item)
+        return out
 
     def _hold_transient_quote_gaps(self, candidates: Sequence[Mapping[str, Any]],
                                    now_ms: int) -> tuple[list[dict[str, Any]], set[str]]:
@@ -8222,7 +8396,7 @@ class AstraWorkbench:
                         if profile is not None:
                             by_expiry[profile["expiry"]] = profile
         for item in candidates or []:
-            expiry = ((item.get("snapshot") or {}).get("contract") or {}).get("expiry_ms") if isinstance(item, Mapping) else None
+            expiry = (((item.get("snapshot") or (item.get("display_continuity") or {}).get("snapshot")) or {}).get("contract") or {}).get("expiry_ms") if isinstance(item, Mapping) else None
             profile = expiry_gamma.for_expiry(current, expiry, now_ms=now_ms)
             if profile is not None:
                 by_expiry[profile["expiry"]] = profile
@@ -8811,6 +8985,13 @@ class AstraWorkbench:
             return reading.workbench_reading(result) if reading_only else result
         # Recheck facts and current use, without overwriting frozen candidate evidence.
         fact = self.latest_fact(now)
+        if (fact.get("status") == "unavailable" or not fact.get("market_facts")) and self._display_last_good_fact is not None:
+            fact = {
+                **deepcopy(self._display_last_good_fact[1]),
+                "status": "background_only",
+                "gap_reasons": sorted(set(list(fact.get("gap_reasons") or []) + ["display_cached_fact"])),
+                "display_stale": {"updated_at_ms": self._display_last_good_fact[0]},
+            }
         gate = self.space_gate_view(fact, now)
         view.update({"served_at_ms": now, "market_context": fact, "space_gate": gate,
                      "locked_candidates": self.locked_candidate_list(),
@@ -8842,6 +9023,21 @@ class AstraWorkbench:
                 }
                 item["formal_evidence_eligible"] = False
                 item["live_lock_eligible"] = False
+            dc = item.get("display_continuity")
+            if isinstance(dc, Mapping) and isinstance(dc.get("updated_at_ms"), int):
+                dc_exp = dc.get("expiry_ms")
+                dc_expired = bool(isinstance(dc_exp, int) and now >= dc_exp)
+                item["display_continuity"] = {
+                    **dc,
+                    "age_ms": max(0, now - int(dc["updated_at_ms"])),
+                    "expired": dc_expired,
+                    "is_previous_cycle": bool(dc.get("is_previous_cycle") or dc_expired),
+                    "mode": "previous_cycle" if (dc.get("is_previous_cycle") or dc_expired) else dc.get("mode"),
+                    "formal_evidence_eligible": False,
+                    "live_lock_eligible": False,
+                }
+                item["formal_evidence_eligible"] = False
+                item["live_lock_eligible"] = False
         self._attach_exogenous_events(view, now)
         self._attach_session_layers(view, now)
         view["hold_reviews"] = self.hold_review_overview(view["locked_candidates"])
@@ -8849,7 +9045,19 @@ class AstraWorkbench:
         view["btc_map_current_usage"] = self._map_current_usage(view.get("btc_map"), now, engines=usage_engines)
         # Global display is a current cache projection. Candidate MAPs stay frozen.
         current_projection = (view.get("btc_map_projection") or {}) if reading_only else self._build_btc_map_projection(now, fact, collect_slow_sources=False)
-        view["btc_map"] = current_projection.get("btc_map") if reading_only else deepcopy(current_projection.get("btc_map"))
+        cur_map = current_projection.get("btc_map") if reading_only else deepcopy(current_projection.get("btc_map"))
+        if isinstance(cur_map, Mapping) and cur_map.get("status") != "error":
+            self._display_last_good_btc_map = (now, deepcopy(dict(cur_map)))
+            view["btc_map"] = cur_map
+        elif self._display_last_good_btc_map is not None:
+            fb_map = deepcopy(self._display_last_good_btc_map[1])
+            fb_map["display_stale"] = {
+                "updated_at_ms": self._display_last_good_btc_map[0],
+                "error_type": (cur_map.get("error_type") if isinstance(cur_map, Mapping) else "btc_map_error"),
+            }
+            view["btc_map"] = fb_map
+        else:
+            view["btc_map"] = cur_map
         if not reading_only:
             view["data_health"] = self._data_health(now, current_projection)
             view["daily_snapshots"] = self.recent_daily_snapshots(limit=self.config.daily_snapshot_limit)

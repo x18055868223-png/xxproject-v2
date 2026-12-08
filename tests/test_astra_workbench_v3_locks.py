@@ -216,7 +216,7 @@ def test_space_row_uses_the_structure_flip_and_arrows_the_anchor_score():
            "t0": {"value": SPACE(48.86, 9974865.24, 79818.1, "TRANSITION"), **BF},
            "t1": {"value": SPACE(2.68, 109375932.35, 79783.4, "POSITIVE_GAMMA_PINNING")}}
     out = ctx(row, {"t0": {"flip": 79819.26, "spot": 79592.22}, "t1": {"flip": 79783.38, "spot": 80915.47}})
-    assert out["t0"] == "FMZ 空间门关闭（仅参考），过渡 · 锚定分 48.9，净 Gamma +9.97M 美元，翻转位 79,819（现价在下方 0.28%）"
+    assert out["t0"] == "信号空间评估关闭（仅参考），过渡 · 锚定分 48.9，净 Gamma +9.97M 美元，翻转位 79,819（现价在下方 0.28%）"
     assert out["t1"].endswith("净 Gamma +109M 美元，翻转位 79,783（现价在上方 1.42%）")
     assert out["status"] == "锚定分 48.9 → 2.7；净 Gamma +99.4M 美元"
     # without the structure flip: the anchor's flip is labelled, its unsigned distance gets no direction
@@ -264,8 +264,8 @@ def test_levels_view_words_why_a_lock_time_level_is_absent_and_marks_recomputed_
     assert "标“重算”的锁定时读数" in out["text"]
 
 
-# ── P5 shadow exit terminal view, valuation tiers, counterfactual isolation ──
-def test_shadow_exit_list_stop_reason_chips_and_outcome_tiers():
+# ── Retired P5 hold review & shadow exit UI removal ──
+def test_retired_ai_hold_review_and_shadow_exit_ui_removed_from_locks():
     episodes = [
         {
             "episode_id": "lce_active",
@@ -285,74 +285,40 @@ def test_shadow_exit_list_stop_reason_chips_and_outcome_tiers():
             "ai_shadow": {"model": "deepseek-v4-pro"},
             "ai_dossier_management": {
                 "latest_verdict": "REVOKE",
+                "mechanical_condition_state": "TRIGGERED",
                 "exit_terminal": True,
                 "exit_state": "SHADOW_EXITED",
                 "shadow_management": {"exit_terminal": True, "exit_state": "SHADOW_EXITED"},
             },
             "outcome": {"verdict": "loss", "basis": "shadow_exit_frozen", "frozen_exit_pnl_btc": -0.0021, "flat_band_usd": 10},
         },
-        {
-            "episode_id": "lce_ind",
-            "status": "stopped",
-            "stop_reason": "shadow_revoked_terminal",
-            "created_at_ms": T0 + 8_000,
-            "contract": {"side": "call", "short_strike_usd": 102000, "long_strike_usd": 104000, "expiry_ms": T0 + 86_400_000},
-            "ai_shadow": {"model": "deepseek-v4-pro"},
-            "ai_dossier_management": {"latest_verdict": "REVOKE", "exit_terminal": True, "exit_state": "SHADOW_EXITED"},
-            "outcome": {"verdict": None, "basis": "shadow_exit_indicative_only", "flat_band_usd": 10},
-        },
-        {
-            "episode_id": "lce_unp",
-            "status": "stopped",
-            "stop_reason": "shadow_revoked_terminal",
-            "created_at_ms": T0 + 7_000,
-            "contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000, "expiry_ms": T0 + 86_400_000},
-            "ai_shadow": {"model": "deepseek-v4-pro"},
-            "ai_dossier_management": {"latest_verdict": "REVOKE", "exit_terminal": True, "exit_state": "SHADOW_EXITED"},
-            "outcome": {"verdict": None, "basis": "shadow_exit_unpriced", "flat_band_usd": 10},
-        },
     ]
     out = run(
         """
         const tbl = L.lockList(p.episodes, { selected: null, onOpen: () => {}, renderDetail: () => document.createElement('div') });
         const rows = walk(tbl).filter((x) => x.tagName === 'tr' && (x.className || '').includes('lock-row'));
-        return rows.map((r) => {
-          const tds = r.childNodes;
-          const chips = walk(tds[2]).filter((x) => (x.className || '').includes('chip')).map((x) => x.textContent);
-          const outcomeSpan = walk(tds[3]).find((x) => x.attrs && x.attrs.title);
-          return {
+        return {
+          tableText: tbl.textContent,
+          rows: rows.map((r) => ({
             id: r.attrs.id,
-            statusText: tds[2].textContent,
-            chips,
-            outcomeText: tds[3].textContent,
-            outcomeTitle: outcomeSpan ? outcomeSpan.attrs.title : null,
-          };
-        });
+            statusText: r.childNodes[2].textContent,
+            chips: walk(r.childNodes[2]).filter((x) => (x.className || '').includes('chip')).map((x) => x.textContent),
+          })),
+        };
         """,
         {"episodes": episodes},
     )
-    by_id = {r["id"]: r for r in out}
-    assert "追踪中" in by_id["lock-lce_active"]["statusText"] and "影子已退出" not in by_id["lock-lce_active"]["chips"]
-    assert by_id["lock-lce_active"]["outcomeText"] == "盈利 浮动"
-
-    exec_row = by_id["lock-lce_exec"]
-    assert "AI 撤销 · 影子已退出（已停止主动追踪）" in exec_row["statusText"]
-    assert "AI · REVOKE" in exec_row["chips"] and "影子已退出" in exec_row["chips"]
-    assert exec_row["outcomeText"] == "亏损 影子退出"
-    assert "按撤销时冻结双腿影子报价" in exec_row["outcomeTitle"]
-
-    ind_row = by_id["lock-lce_ind"]
-    assert ind_row["outcomeText"] == "指示估值"
-    assert "指示估值 · 非实盘" in ind_row["outcomeTitle"]
-
-    unp_row = by_id["lock-lce_unp"]
-    assert unp_row["outcomeText"] == "价不可核实"
-    assert "退出价不可核实" in unp_row["outcomeTitle"]
+    for forbidden in ("AI · HOLD", "AI · REVOKE", "AI · 复核失败", "影子已退出", "与冻结规则冲突", "主动撤销", "持有中复核"):
+        assert forbidden not in out["tableText"]
+    by_id = {r["id"]: r for r in out["rows"]}
+    assert "追踪中" in by_id["lock-lce_active"]["statusText"]
+    assert "已停止追踪" in by_id["lock-lce_exec"]["statusText"]
+    assert "规则已触发" in by_id["lock-lce_exec"]["chips"]
 
 
-def test_shadow_exit_lock_detail_three_tiers_counterfactual_and_no_relock():
+def test_lock_detail_retires_ai_hold_review_and_preserves_live_and_manual_controls():
     future_expiry = 4_000_000_000_000
-    base_detail = {
+    detail = {
         "episode": {
             "episode_id": "lce_sx1",
             "status": "stopped",
@@ -378,130 +344,51 @@ def test_shadow_exit_lock_detail_three_tiers_counterfactual_and_no_relock():
             "reference_result": {"entry_credit_btc": 0.005, "entry_fee_btc": 0.0004, "entry_after_fee_btc": 0.0046},
             "path_now": {"applicable": True, "touched": True, "touch_cn": "已触及短腿"},
         },
-        "settlement": {
-            "status": "settled",
-            "delivery": {"delivery_price_usd": 105000, "date": "2026-11-24"},
-            "payout_btc": 0.019048,
-            "entry_after_fee_btc": 0.0046,
-            "settlement_result_btc": -0.014448,
-            "settlement_result_usd": -1517.0,
+        "ai_dossier_management": {
+            "frozen_check_count": 5,
+            "condition_triggered": True,
+            "condition_triggered_at_ms": T0 + 300_000,
+            "latest_verdict": "REVOKE",
+            "latest_public_reply": "legacy hold review reply",
+            "exit_terminal": True,
+            "exit_state": "SHADOW_EXITED",
         },
         "rows": [],
         "process": {},
     }
     series = {
-        "points": [{"asof_ms": T0 + 600_000, "spot_usd": 105000, "float_pnl_btc": -0.0222, "max_profit_btc": 0.005, "remaining_credit_btc": 0.0272}]
+        "points": [{"asof_ms": T0 + 600_000, "spot_usd": 105000, "float_pnl_btc": -0.0222, "max_profit_btc": 0.005, "remaining_credit_btc": 0.0272}],
+        "hold_review": {"enabled": True, "reasons": [], "last": {"answer": {"summary": "legacy hold summary"}}},
+        "thesis_ledger": {"status": "OK", "theses": [{"id": "L1", "role": "basis", "label_cn": "短腿缓冲", "claim_cn": "充足", "state_now": "OK", "state_now_cn": "充足", "tone": "ok"}], "projection_cn": {"headline_cn": "依据充足"}},
     }
+    out = run(
+        """
+        const v = L.lockDetail(p.d, { session: true, series: p.series, onRelock: () => {} });
+        const n = walk(v);
+        return {
+          secs: sections(v),
+          text: v.textContent,
+          btns: n.filter((x) => x.tagName === 'button').map((x) => x.textContent),
+        };
+        """,
+        {"d": detail, "series": series},
+    )
+    for forbidden in (
+        "AI 持仓复核与影子管理摘要",
+        "历史 AI 持仓复核记录",
+        "持有中复核",
+        "请求持有中复核",
+        "legacy hold review reply",
+        "legacy hold summary",
+        "影子模拟买回短腿",
+        "反事实对照",
+    ):
+        assert forbidden not in out["text"]
+    assert "本局推理审计与卷宗" in out["text"]
+    assert "现在" in out["secs"]
 
-    def render_tier(sx, extra_episode=None, extra_mgmt=None):
-        detail = json.loads(json.dumps(base_detail))
-        if extra_episode:
-            detail["episode"].update(extra_episode)
-        detail["ai_dossier_management"] = {
-            "frozen_check_count": 5,
-            "condition_triggered": True,
-            "condition_triggered_at_ms": T0 + 300_000,
-            "latest_verdict": "REVOKE",
-            "exit_terminal": True,
-            "exit_state": "SHADOW_EXITED",
-            "shadow_management": {
-                "exit_terminal": True,
-                "exit_state": "SHADOW_EXITED",
-                "active_monitoring_stopped": True,
-                "valuation_tier": sx["valuation_tier"],
-                "shadow_exit": sx,
-                **(extra_mgmt or {}),
-            },
-        }
-        return run(
-            """
-            const v = L.lockDetail(p.d, { session: true, series: p.series, onRelock: () => {} });
-            const n = walk(v);
-            const cf = n.find((x) => x.tagName === 'details' && (x.className || '').includes('ld-counterfactual'));
-            const btns = n.filter((x) => x.tagName === 'button').map((x) => x.textContent);
-            const results = n.filter((x) => (x.className || '').includes('ld-result')).map((x) => x.textContent);
-            return { secs: sections(v), text: v.textContent, cfSummary: cf ? cf.childNodes[0].textContent : null, cfText: cf ? cf.textContent : null, btns, results };
-            """,
-            {"d": detail, "series": series},
-        )
-
-    sx_exec = {
-        "valuation_tier": "EXECUTABLE_TWO_LEG_QUOTE",
-        "shadow_exit_at_ms": T0 + 350_000,
-        "exit_pnl_btc": -0.0018,
-        "exit_pnl_usd": -184.5,
-        "spot_usd": 102500.0,
-        "entry": {"entry_after_fee_btc": 0.0046},
-        "exit_quote": {
-            "short_buyback_ask_btc": 0.0082,
-            "long_sale_bid_btc": 0.0022,
-            "short_buy_btc": 0.0082,
-            "long_sale_btc": 0.0022,
-            "close_debit_btc": 0.0060,
-            "close_fee_btc": 0.0004,
-            "leg_skew_ms": 420,
-            "valuation_ts_ms": T0 + 349_000,
-            "age_at_revoke_ms": 1000,
-        },
-        "quote_gap_reasons": [],
-    }
-    out_exec = render_tier(sx_exec)
-    assert out_exec["secs"][:2] == ["AI 持仓复核与影子管理摘要", "影子退出（终态）"]
-    assert "现在" not in out_exec["secs"]
-    assert "AI 撤销 → 影子已退出（终态）→ 已停止主动追踪" in out_exec["text"]
-    assert "影子模拟双腿退出估值（非实盘成交）" in out_exec["results"][0]
-    assert "−0.0018 BTC" in out_exec["results"][0]
-    assert "185 美元" in out_exec["results"][0]
-    assert "两腿时差 420 ms" in out_exec["results"][0]
-    assert "0.006 BTC" in out_exec["results"][0] and "0.0004 BTC" in out_exec["results"][0]
-    assert out_exec["cfSummary"] == "反事实对照：若未撤销持有至到期（仅供研究，不计入本局影子退出盈亏）"
-    assert "以下为撤销后假设继续持有至到期的行情与结算对照，不影响上述已冻结的影子退出状态或盈亏。" in out_exec["cfText"]
-    assert "到期结算" in out_exec["cfText"] and "锁定以来浮动盈亏" in out_exec["cfText"]
-    assert "以最近一点重新追踪" not in out_exec["btns"]
-
-    sx_ind = {
-        "valuation_tier": "INDICATIVE_MARK_ONLY",
-        "shadow_exit_at_ms": T0 + 350_000,
-        "exit_pnl_btc": None,
-        "indicative_exit_pnl_btc": -0.00195,
-        "indicative_exit_pnl_usd": -200.0,
-        "spot_usd": 102500.0,
-        "exit_quote": {"short_mark_btc": 0.0081, "long_mark_btc": 0.0019, "mark_asof_ms": T0 + 349_000},
-        "quote_gap_reasons": ["long_depth_insufficient"],
-    }
-    out_ind = render_tier(sx_ind)
-    assert "影子退出（指示性标记估值 · 非可执行报价）" in out_ind["results"][0]
-    assert "−0.00195 BTC" in out_ind["results"][0]
-    assert "保护腿盘口深度不足" in out_ind["results"][0]
-    assert "影子模拟双腿退出估值（非实盘成交）" not in out_ind["results"][0]
-
-    sx_unp_with_ref = {
-        "valuation_tier": "UNPRICED",
-        "shadow_exit_at_ms": T0 + 350_000,
-        "exit_pnl_btc": None,
-        "indicative_exit_pnl_btc": None,
-        "quote_gap_reasons": ["short_quote_stale_at_revoke", "long_book_missing"],
-        "last_indicative_reference": {
-            "asof_ms": T0 + 240_000,
-            "spot_usd": 102100.0,
-            "float_pnl_btc": -0.0012,
-            "basis": "pre_revoke_asof_series_reference_not_exit_fill",
-        },
-    }
-    out_unp = render_tier(sx_unp_with_ref)
-    assert "影子退出，退出价/收益暂不可核实（UNPRICED）" in out_unp["results"][0]
-    assert "撤销时短腿报价已过期" in out_unp["results"][0]
-    assert "BTC-24NOV26-104000-C" in out_unp["results"][0]
-    assert "撤销前最后有效指示值（非退出成交价）：" in out_unp["text"]
-    assert "102,100 USD" in out_unp["text"] and "−0.0012 BTC" in out_unp["text"]
-
-    sx_unp_no_ref = {**sx_unp_with_ref, "last_indicative_reference": None}
-    out_unp_noref = render_tier(sx_unp_no_ref)
-    assert "撤销前最后有效指示值（非退出成交价）：" not in out_unp_noref["text"]
-
-    # Manual non-revoked stopped episode still keeps relock button and top-level "现在" section
     manual_stopped = {
-        **base_detail,
+        **detail,
         "episode": {"episode_id": "lce_manual", "status": "stopped", "stop_reason": "observation_stopped_not_position_close",
                     "created_at_ms": T0, "latest_snapshot_id": "snap_latest", "latest_decision_asof_ms": T0 + 120_000},
     }
@@ -512,42 +399,8 @@ def test_shadow_exit_lock_detail_three_tiers_counterfactual_and_no_relock():
         """,
         {"d": manual_stopped, "series": series},
     )
-    assert "现在" in out_manual["secs"] and "影子退出（终态）" not in out_manual["secs"]
+    assert "现在" in out_manual["secs"]
     assert "以最近一点重新追踪" in out_manual["btns"]
-
-    # Backend canonical schema fields: net_credit_after_entry_fee_btc, exchange_times_ms, debit_btc, indicative_marks
-    sx_worker_exec = {
-        "valuation_tier": "EXECUTABLE_TWO_LEG_QUOTE",
-        "shadow_exit_at_ms": T0 + 350_000,
-        "exit_pnl_btc": -0.0018,
-        "spot_usd": 102500.0,
-        "entry": {"net_credit_after_entry_fee_btc": 0.0046},
-        "exit_quote": {
-            "short_buy_btc": 0.0082,
-            "long_sale_btc": 0.0022,
-            "debit_btc": 0.0060,
-            "close_fee_btc": 0.0004,
-            "exchange_times_ms": {"short": T0 + 348_200, "long": T0 + 348_750},
-            "valuation_ts_ms": T0 + 348_750,
-        },
-        "historical_compat": True,
-    }
-    out_w_exec = render_tier(sx_worker_exec)
-    assert "入场扣费后信用 0.0046 BTC" in out_w_exec["results"][0]
-    assert "两腿时差 550 ms" in out_w_exec["results"][0]
-    assert "双腿平仓借记 0.006 BTC" in out_w_exec["results"][0]
-    assert "历史兼容收敛补建终态" in out_w_exec["results"][0]
-
-    sx_worker_ind = {
-        "valuation_tier": "INDICATIVE_MARK_ONLY",
-        "shadow_exit_at_ms": T0 + 350_000,
-        "indicative_exit_pnl_btc": -0.00195,
-        "spot_usd": 102500.0,
-        "indicative_marks": {"short_mark_btc": 0.0081, "long_mark_btc": 0.0019, "asof_ms": T0 + 349_000},
-        "quote_gap_reasons": ["long_depth_insufficient"],
-    }
-    out_w_ind = render_tier(sx_worker_ind)
-    assert "短腿标记价 0.0081 BTC，保护腿标记价 0.0019 BTC" in out_w_ind["results"][0]
 
 
 def test_live_tracking_filters_counts_list_and_detail_states():
@@ -628,7 +481,7 @@ def test_live_tracking_filters_counts_list_and_detail_states():
     assert "+0.00018 BTC" in by_id["lock-lce_live_5"]["outcome"] and "已实现" in by_id["lock-lce_live_5"]["outcome"]
     assert "已结清 · 止盈" in by_id["lock-lce_live_4"]["state"]
     assert "已结清 · M1 机械退出" in by_id["lock-lce_live_3"]["state"]
-    assert "AI · HOLD" in by_id["lock-lce_live_3"]["state"]
+    assert "AI · HOLD" not in out["tableText"] and "AI · REVOKE" not in out["tableText"] and "AI · 复核失败" not in out["tableText"]
 
     # Detail states: (a) Active TP with real_pnl_aligned series + scaled payoff, (b) EP-only partial fill, (c) Missing/stale valuation, (d) Synthesized exec_* settled
     live_tp_detail = {

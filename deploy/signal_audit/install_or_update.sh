@@ -15,7 +15,6 @@ if [[ ! -d "$FRONTEND_SRC" ]]; then
 fi
 TOOL_SRC="$REPO_ROOT/tools/materialize_signal_cards.py"
 LLM_TOOL_SRC="$REPO_ROOT/tools/signal_llm_review.py"
-LLM_ENTRY_SRC="$REPO_ROOT/tools/signal_llm_review_entry.py"
 LLM_EVIDENCE_V2_SRC="$REPO_ROOT/tools/signal_evidence_v2.py"
 CHANGE_DISPLAY_SRC="$REPO_ROOT/tools/signal_change_display.py"
 LLM_REVIEW_V2_SRC="$REPO_ROOT/tools/signal_review_v2.py"
@@ -143,12 +142,10 @@ workbench_modules=(
   astra_wpem_product_review_v1.py
   astra_wpem_workbench_v1.py
   astra_wpem_reference_v1.py
-  astra_wpem_results_v1.py
   astra_release_identity_v1.py
   astra_data_engine_v23.py
   astra_data_projection_v23.py
   astra_data_retention_v23.py
-  astra_data_server_v23.py
   astra_map_sources_v24.py
   astra_map_data_server_v24.py
   astra_map_v24.py
@@ -271,7 +268,6 @@ fi
 rsync "${frontend_rsync_args[@]}" "$FRONTEND_SRC"/ "$STATIC_ROOT"/
 install -m 0755 "$TOOL_SRC" "$TOOLS_ROOT/materialize_signal_cards.py"
 install -m 0755 "$LLM_TOOL_SRC" "$TOOLS_ROOT/signal_llm_review.py"
-install -m 0755 "$LLM_ENTRY_SRC" "$TOOLS_ROOT/signal_llm_review_entry.py"
 install -m 0755 "$LLM_EVIDENCE_V2_SRC" "$TOOLS_ROOT/signal_evidence_v2.py"
 install -m 0755 "$CHANGE_DISPLAY_SRC" "$TOOLS_ROOT/signal_change_display.py"
 install -m 0755 "$LLM_REVIEW_V2_SRC" "$TOOLS_ROOT/signal_review_v2.py"
@@ -415,7 +411,6 @@ fi
 echo "installed signal audit frontend to $STATIC_ROOT"
 echo "materializer installed to $TOOLS_ROOT/materialize_signal_cards.py"
 echo "provider-neutral LLM review tool installed to $TOOLS_ROOT/signal_llm_review.py"
-echo "provider-neutral LLM review entrypoint installed to $TOOLS_ROOT/signal_llm_review_entry.py"
 echo "v2 evidence packet tool installed to $TOOLS_ROOT/signal_evidence_v2.py"
 echo "v2 evidence review tool installed to $TOOLS_ROOT/signal_review_v2.py"
 echo "v2 evidence review runtime installed to $TOOLS_ROOT/signal_review_v2_runtime.py"

@@ -42,7 +42,6 @@ EXTRA_TOOLS = [
     "astra_inquiry_terms_v1.json",
     "astra_player_rulebook.md",
     "server_self_check_signal_stack.sh",
-    "signal_llm_review_canary_release.sh",
 ]
 
 V21_RETIRED_UNITS = (

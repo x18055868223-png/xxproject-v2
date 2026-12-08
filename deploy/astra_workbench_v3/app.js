@@ -276,11 +276,11 @@ function renderStrip() {
   setLamp($("time-state"), tl.level, tl.text);
   $("time-state").title = tl.title || "";
   const fact = mc.status === "current" ? "ok" : mc.status ? "warn" : "off";
-  // background_only: the FMZ fact has a gap (a stale snapshot most often), so it only serves as background.
+  // background_only: the signal-core fact has a gap (a stale snapshot most often), so it only serves as background.
   const factNote = !mc.status || mc.status === "current" ? ""
     : (mc.gap_reasons || []).includes("fmz_snapshot_stale") && isNum(mc.age_ms) ? `，快照已停 ${dur(mc.age_ms)}`
     : mc.status === "background_only" ? "，仅作背景" : "，事实不是当前";
-  setLamp($("fact-state"), fact, `FMZ ${mc.strategy_version || "—"}${factNote}`);
+  setLamp($("fact-state"), fact, `信号核心 ${mc.strategy_version || "—"}${factNote}`);
   const health = sourceHealth(v).filter((p) => p.collected);
   const okCount = health.filter((p) => p.level === "ok").length;
   const worst = health.some((p) => p.level === "bad") ? "bad" : health.some((p) => p.level === "warn") ? "warn" : health.length ? "ok" : "off";
@@ -335,41 +335,51 @@ function renderBanners() {
   const mc = v.market_context || {};
   const factGaps = mc.gap_reasons || [];
   if (factGaps.includes("fmz_snapshot_stale")) box.append(h("div", { class: "banner" },
-    h("b", { text: `FMZ 快照停在 ${clock(mc.snapshot_ts_ms)}（已 ${dur(mc.age_ms)}）。` }),
-    " FMZ 策略可能没有在运行（例如服务器重启后机器人未恢复），请到 FMZ 检查机器人状态。"
-    + "经 FMZ 转发的读数（锚点与空间结构、GEX、宏观）一同停更；候选与地图按最后一次冻结的事实核算。"));
-  else if (mc.status === "background_only") box.append(h("div", { class: "banner info" }, h("b", { text: "FMZ 事实只作背景。" }),
-    ` ${factGaps.length ? `${factGaps.map(reasonCn).join("、")}。` : ""}候选照常核算，涉及 FMZ 的读数只作参考。`));
-  else if (mc.status && mc.status !== "current") box.append(h("div", { class: "banner" }, h("b", { text: "FMZ 事实不是当前状态。" }),
-    ` ${(mc.gap_reasons || []).length ? `${mc.gap_reasons.map(reasonCn).join("、")}。` : ""}候选与地图只反映最后一次冻结。`));
+    h("b", { text: `信号快照停在 ${clock(mc.snapshot_ts_ms)}（已 ${dur(mc.age_ms)}）。` }),
+    " 服务器原生信号生产服务（astra-signal-producer）可能未更新快照，请检查服务状态；依赖信号快照的读数（锚点与空间结构、GEX、宏观）同步停更，候选与地图按最近有效事实展示。"));
+  else if (mc.status === "background_only") box.append(h("div", { class: "banner info" }, h("b", { text: "信号层事实只作背景。" }),
+    ` ${factGaps.length ? `${factGaps.map(reasonCn).join("、")}。` : ""}候选照常核算，依赖信号快照的读数只作参考。`));
+  else if (mc.status && mc.status !== "current") box.append(h("div", { class: "banner" }, h("b", { text: "信号层事实不是当前状态。" }),
+    ` ${(mc.gap_reasons || []).length ? `${mc.gap_reasons.map(reasonCn).join("、")}。` : ""}候选与地图只反映最后一次有效事实。`));
   const errs = (v.candidates || []).filter((c) => c.status === "error");
-  if (errs.length && !FIXTURE) box.append(candidateErrorBanner(errs));
+  if (errs.length && !FIXTURE) {
+    const allCont = errs.every((c) => state.sides[c.side]?.isContinuity);
+    box.append(candidateErrorBanner(errs, { allContinuity: allCont }));
+  }
+  if (v.btc_map?.display_stale) {
+    const stAt = v.btc_map.display_stale.updated_at_ms;
+    box.append(h("div", { class: "banner info" },
+      h("b", { text: "地图局部数据刷新暂未完成。" }),
+      ` 价格地图与慢背景保留最近有效读数${isNum(stAt) ? `（更新于 ${clock(stAt)}）` : ""}，其余模块正常。`));
+  }
 }
 
 /** Why no candidate was produced: the upstream's own reason when known, said once for both sides. */
-function candidateErrorBanner(errs) {
+function candidateErrorBanner(errs, { allContinuity = false } = {}) {
   const why = (c) => {
     const reasons = get(c, "review_gate.reasons") || [];
     return reasons.find((r) => r.startsWith("upstream_")) || reasons[0] || "discovery_refresh_error";
   };
   const codes = [...new Set(errs.map(why))];
   const lastOk = Math.max(...errs.map((c) => get(c, "upstream.last_success_ms")).filter(isNum), 0) || null;
-  const since = lastOk ? `上次成功抓取在 ${clock(lastOk)}，之后的报价与候选暂缺。` : "";
+  const tail = allContinuity
+    ? "页面暂留最近有效候选与地图供观察（不具备正式发牌或锁定资格），恢复后自动更新。"
+    : (lastOk ? `上次成功抓取在 ${clock(lastOk)}，之后的报价与候选暂缺。` : "");
   if (codes.length === 1 && codes[0] === "upstream_deribit_maintenance") {
     return h("div", { class: "banner info" }, h("b", { text: "Deribit 交易所维护中。" }),
-      ` 官方接口暂停服务，两侧候选暂不生成；接口恢复后自动继续。${since}锁定追踪在维护期间记为采样缺口。`);
+      ` 官方接口暂停服务，接口恢复后自动继续。${tail}锁定追踪在维护期间记为采样缺口。`);
   }
   if (codes.length === 1 && codes[0] === "upstream_deribit_rate_limited") {
-    return h("div", { class: "banner" }, h("b", { text: "Deribit 公共接口限流（429）退避恢复中。" }),
-      ` 后台已停止连续试探，将按退避周期自动恢复（不依赖刷新网页）。${since}`);
+    return h("div", { class: allContinuity ? "banner info" : "banner" }, h("b", { text: "Deribit 公共接口限流（429）退避恢复中。" }),
+      ` 后台已停止连续试探，将按退避周期自动恢复（不依赖刷新网页）。${tail}`);
   }
   if (codes.length === 1 && codes[0] === "upstream_deribit_unavailable") {
-    return h("div", { class: "banner" }, h("b", { text: "Deribit 接口暂时不可用。" }),
-      ` 两侧候选暂不生成，后台会按退避间隔重试。${since}`);
+    return h("div", { class: allContinuity ? "banner info" : "banner" }, h("b", { text: "Deribit 接口暂时不可用。" }),
+      ` 后台会按退避间隔重试。${tail}`);
   }
   const text = codes.length === 1 ? `两侧：${reasonCn(codes[0])}`
     : errs.map((c) => `${c.side === "put" ? "Put" : "Call"}：${reasonCn(why(c))}`).join("；");
-  return h("div", { class: "banner" }, h("b", { text: "候选未生成。" }), ` ${text}。${since}`);
+  return h("div", { class: allContinuity ? "banner info" : "banner" }, h("b", { text: allContinuity ? "实时候选刷新暂未完成。" : "候选未生成。" }), ` ${text}。${tail}`);
 }
 
 // ── map band ─────────────────────────────────────
@@ -420,6 +430,15 @@ function renderVerdict() {
   const hasCall = Boolean(state.sides.call?.snap);
   if (hasPut && hasCall) {
     box.hidden = true;
+    return;
+  }
+  const contPut = Boolean(state.sides.put?.isContinuity);
+  const contCall = Boolean(state.sides.call?.isContinuity);
+  if ((hasPut || contPut) && (hasCall || contCall)) {
+    box.hidden = false;
+    box.className = "verdict info";
+    box.append(h("b", { text: "观察连续展示（非实时发牌状态）" }),
+      h("span", { text: "未就绪一侧暂留最近有效或上一周期观察候选，不具备正式发牌或锁定资格；新有效数据到达后自动恢复。" }));
     return;
   }
   box.hidden = false;
@@ -505,13 +524,37 @@ function heldAgeText(held) {
   return `${Math.max(0, Math.round(ms / 1000))} 秒`;
 }
 
+function continuityBar(m) {
+  const ct = m?.continuity;
+  if (!ct) return null;
+  const upCode = String(ct.upstreamCode || m?.candidate?.discovery_status?.upstream_code || "");
+  const isYield = upCode === "deribit_budget_yield";
+  const isSharedCd = upCode === "deribit_shared_cooldown";
+  const isReal429 = upCode === "deribit_rate_limited";
+  const token = ct.expiryToken || (m.shortName || "").split("-")[1] || "";
+  const badge = ct.isPreviousCycle ? `上一周期${token ? ` ${token}` : ""}`
+    : isReal429 ? "429 限流退避"
+    : isYield ? "预算让行"
+    : isSharedCd ? "共享冷却"
+    : "暂留最近有效";
+  const atTxt = isNum(ct.updatedAtMs) ? `更新于 ${clock(ct.updatedAtMs)}` : "历史快照";
+  const why = ct.isPreviousCycle
+    ? `新周期数据尚未就绪${ct.expired ? " · 原合约已到期" : ""} · 仅观察参考，不可锁定`
+    : `${isReal429 ? "Deribit 429 退避中" : isYield ? "本地配额让行保障核心服务" : "局部刷新暂未更新"} · 恢复后自动更新，暂不可锁定`;
+  return h("div", { class: "continuity-bar" },
+    h("span", { class: `chip ${isReal429 ? "bad" : "warn"}`, text: badge }),
+    h("span", { class: "muted small num", text: atTxt }),
+    h("span", { class: "muted small", text: why }));
+}
+
 function deck(m, side, blockers) {
-  const card = h("article", { class: `sheet deck ${side}${state.focus === side ? " selected" : ""}`, tabindex: 0,
+  const isCont = Boolean(m && !m.snap && m.isContinuity);
+  const card = h("article", { class: `sheet deck ${side}${isCont ? " continuity" : ""}${state.focus === side ? " selected" : ""}`, tabindex: 0,
     "aria-label": `${side === "put" ? "Put" : "Call"} 候选，选中后地图与推理审计跟随`, "aria-pressed": String(state.focus === side),
     onclick: () => select(side),
     onkeydown: (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === card) { e.preventDefault(); select(side); } } });
   const name = side === "put" ? "Put 价差" : "Call 价差";
-  if (!m || !m.snap) {
+  if (!m || (!m.snap && !isCont)) {
     const upCode = String(m?.candidate?.upstream || m?.candidate?.discovery_status?.upstream_code || "");
     const discSt = m?.candidate?.discovery?.status || m?.candidate?.status || "";
     const dpComplete = m?.candidate?.discovery?.delta_population?.complete === true;
@@ -549,6 +592,8 @@ function deck(m, side, blockers) {
   card.append(h("div", { class: "deck-head" },
     h("h3", { text: name }),
     h("span", { class: "legs", text: `${(m.shortName || "").split("-")[1] || ""}  卖 ${usd(m.short)} / 买 ${usd(m.long)}，${remainingText(m)}` })));
+  const cBar = isCont ? continuityBar(m) : null;
+  if (cBar) card.append(cBar);
   // a held reading (the newest capture is only out of step): the age tag below
   const held = heldCapture(m.candidate);
 
@@ -559,18 +604,21 @@ function deck(m, side, blockers) {
   const usdOf = (p) => (isNum(p) && isNum(m.spot) ? usd(m.spot * p / 100) : "—");
   const beValue = m.breakevenState === "ok" ? pct(m.beOutsidePct, 2) : m.breakevenState === "none" ? "无" : "未知";
   const beSub = m.breakevenState === "ok" ? `${usd(m.breakeven)} 美元` : m.breakevenState === "none" ? "净信用不为正，不存在盈亏平衡" : "费用或报价不足，未能计算";
-  const quoteAge = held ? `报价 ${heldAgeText(held)}前（最新一次两腿未同步，暂用这次读数）`
-    : (isNum(m.quoteAt) ? `报价 ${ago(m.quoteAt)}` : "报价时间未知")
-    + (m.quoteGaps.length ? `，${[...new Set(m.quoteGaps.map((g) => (/depth/.test(g) ? "盘口深度不足" : "报价有缺口")))].join("、")}` : "");
+  const quoteAge = isCont
+    ? (isNum(m.continuity?.updatedAtMs) ? `缓存快照于 ${clock(m.continuity.updatedAtMs)}` : "观察缓存")
+    : (held ? `报价 ${heldAgeText(held)}前（最新一次两腿未同步，暂用这次读数）`
+      : (isNum(m.quoteAt) ? `报价 ${ago(m.quoteAt)}` : "报价时间未知")
+      + (m.quoteGaps.length ? `，${[...new Set(m.quoteGaps.map((g) => (/depth/.test(g) ? "盘口深度不足" : "报价有缺口")))].join("、")}` : ""));
   const absDelta = isNum(m.delta) ? Math.abs(m.delta).toFixed(2) : null;
   const distanceSub = !isNum(m.shortOutsidePct) ? "距离未能计算"
     : `${usdOf(m.shortOutsidePct)} 美元，${m.shortOutsidePct >= 0 ? (tone === "bad" ? "贴近责任区" : "在责任区外") : "已进入责任区"}${absDelta ? `；短腿 Delta ${absDelta}` : ""}`;
-  const events = get(m, "candidate.exogenous_events.events") || [];
+  const exog = m.exogenousEvents ?? get(m, "candidate.exogenous_events");
+  const events = get(exog, "events") || [];
   const rows = deckRows(m);
   if (rows) {
     card.append(deckRowsView(rows));
-    const eventText = !get(m, "candidate.exogenous_events") ? "—" : events.length ? events.map((e) => e.name_cn).join("、")
-      : (get(m, "candidate.exogenous_events.gaps") || []).length ? "日历未完全覆盖本期" : "无";
+    const eventText = !exog ? "—" : events.length ? events.map((e) => e.name_cn).join("、")
+      : (get(exog, "gaps") || []).length ? "日历未完全覆盖本期" : "无";
     card.append(h("p", { class: "deck-note muted small", title: FIG_TIP["到期前事件"] },
       `到期前事件：${eventText}　·　`, held ? h("span", { class: "quote-held-tag", text: quoteAge }) : quoteAge));
     card.append(actions(m));
@@ -581,9 +629,9 @@ function deck(m, side, blockers) {
     fig(pct(m.shortOutsidePct, 2), "短腿距现价", tone, distanceSub),
     fig(beValue, "盈亏平衡距现价", "", beSub),
     fig(ratioPct(m.creditToWidth), "毛信用占宽度", "", quoteAge),
-    fig(get(m, "candidate.exogenous_events") ? `${events.length} 项` : "—", "到期前事件", events.length ? "warn" : "",
+    fig(exog ? `${events.length} 项` : "—", "到期前事件", events.length ? "warn" : "",
       events.length ? events.map((e) => e.name_cn).join("、")
-        : (get(m, "candidate.exogenous_events.gaps") || []).length ? "日历未完全覆盖本期" : "无已排期的重要宏观发布"),
+        : (get(exog, "gaps") || []).length ? "日历未完全覆盖本期" : "无已排期的重要宏观发布"),
   ));
   card.append(actions(m));
   return card;
@@ -655,6 +703,13 @@ function verifyOf(m) {
 /** Card actions: direct shadow lock tracking for the selected candidate. */
 function actions(m) {
   const wrap = h("div", { class: "actions", onclick: (e) => e.stopPropagation() });
+  if (m.isContinuity) {
+    wrap.append(
+      h("button", { class: "btn", type: "button", disabled: true, title: "观察连续性缓存，仅作参考，不可锁定" }, "直接锁定追踪"),
+      h("span", { class: "why", text: "非实时有效快照，暂不可锁定（新数据到达后自动恢复）" }),
+    );
+    return wrap;
+  }
   const lock = m.candidate.lock_availability || {};
   const pending = state.pending && state.pending.side === m.side && state.pending.kind === "lock" ? state.pending : null;
   if (pending && pending.stage === "confirm") {
@@ -687,7 +742,7 @@ function reviewActions(m) {
     const b = get(state.view, "manual_review_state.daily_http_budget") || {};
     const text = production
       ? `模型复核：用当时报价重新冻结本保单后调用一次模型（今日 ${b.http_calls_used ?? 0}/${b.http_calls_limit ?? "—"}），约 2–4 分钟，可离开页面，完成后自动刷新；回执附着本快照，仍不构成交易许可。`
-      : `观察复核：调用一次模型解释本快照（今日 ${b.http_calls_used ?? 0}/${b.http_calls_limit ?? "—"}），约 2–4 分钟，可离开页面，完成后自动刷新；报价、费用或 FMZ 事实未达生产复核条件，回执不附着生产。`;
+      : `观察复核：调用一次模型解释本快照（今日 ${b.http_calls_used ?? 0}/${b.http_calls_limit ?? "—"}），约 2–4 分钟，可离开页面，完成后自动刷新；报价、费用或信号层事实未达生产复核条件，回执不附着生产。`;
     wrap.append(h("span", { class: "confirm", text }),
       h("button", { class: "btn", type: "button", onclick: () => run("review", m) }, "确认复核"),
       h("button", { class: "btn secondary", type: "button", onclick: () => { state.pending = null; renderSides(); } }, "取消"));
@@ -984,48 +1039,6 @@ async function dpConclude(choice, extra = {}) {
 }
 
 // ── reasoning audit ──────────────────────────────
-/** Whether this contract was under lock tracking at a moment (any episode covering it). */
-function lockStateAt(candidateId, atMs) {
-  if (!candidateId || !isNum(atMs)) return null;
-  const eps = (get(state.view, "locked_candidates.episodes") || []).filter((e) => e.candidate_id === candidateId);
-  const hit = eps.find((e) => {
-    const end = e.stopped_at_ms ?? (e.status === "active" ? Infinity : get(e, "contract.expiry_ms") ?? Infinity);
-    return isNum(e.created_at_ms) && e.created_at_ms <= atMs && atMs < end;
-  });
-  return { locked: !!hit, episode: hit || null };
-}
-
-function lockChip(ls) {
-  if (!ls) return null;
-  return h("span", { class: `chip ${ls.locked ? "locked" : ""}`, title: ls.locked ? "复核发生时这张合约正在锁定追踪" : "复核发生时这张合约没有被锁定",
-    text: ls.locked ? "复核时：已锁定" : "复核时：未锁定" });
-}
-
-const LANE_CN = { L1: "短腿缓冲", L2: "盈亏平衡", L3: "补偿", L4: "Gamma 体制", L5: "锚定", L6: "流向" };
-
-/** Hold reviews (made while locked) of the focused side, newest first. */
-function holdAudit(side) {
-  const rows = (get(state.view, "hold_reviews") || []).filter((r) => r.side === side).slice(0, 3);
-  if (!rows.length) return null;
-  const box = h("section", { class: "hold-audit" }, h("h4", { text: "持有中复核（锁定后，模型对照依据账本）" }));
-  for (const r of rows) {
-    const token = String(r.short_instrument || "").split("-")[1] || "";
-    const a = r.answer || {};
-    box.append(h("div", { class: "hold-audit-item" },
-      h("div", { class: "hold-audit-head" },
-        h("b", { text: `${token} ${side === "put" ? "Put" : "Call"} 卖 ${usd(r.short_strike_usd)} / 买 ${usd(r.long_strike_usd)}` }),
-        h("span", { class: "muted small", text: `${clock(r.finished_at_ms)} 复核（锁定于 ${clock(r.locked_at_ms)}）` }),
-        lockChip({ locked: true }),
-        h("a", { href: "#lock-h", class: "dp-jump", onclick: (e) => { e.preventDefault(); state.lock.id = r.episode_id; renderLocks(); fetchLock(r.episode_id);
-          $("lock-h").scrollIntoView({ behavior: "smooth", block: "start" }); } }, "锁定追踪")),
-      a.summary ? h("p", { class: "hold-audit-sum", text: a.summary }) : null,
-      (a.points || []).length ? h("ul", { class: "q" }, ...a.points.map((p) => h("li", {},
-        h("span", { class: "chip", title: "依据账本中的这条依据", text: `${p.thesis_id} ${LANE_CN[p.thesis_id] || ""}`.trim() }), " ", p.text))) : null,
-      (a.watch || []).length ? h("p", { class: "muted small", text: `到期前留意：${a.watch.join("；")}` }) : null));
-  }
-  return box;
-}
-
 function renderAudit() {
   renderAuditMain();
 }
@@ -1035,7 +1048,7 @@ function renderAuditMain() {
   const available = Boolean(state.view?.player_audit_available);
   state.iq.mode = "player";
   const audit = $("audit");
-  $("audit-sub").textContent = "按期查阅当时冻结牌面、AI 牌手公开裁决、事中检查与到期判卷";
+  $("audit-sub").textContent = "按期查阅冻结牌面、AI 牌手公开裁决、持仓过程与到期判卷";
   const P = state.player;
   const tag = `${P.version}:${state.session.authenticated}:${state.view ? available : "pending"}`;
   if (audit.dataset.playerVersion !== tag) {
@@ -1645,7 +1658,6 @@ function renderLocks() {
         onAskStop: () => { L.confirm = "stop"; renderLocks(); },
         onCancel: () => { L.confirm = null; renderLocks(); },
         onStop: () => stopLock(e.episode_id),
-        onHoldReview: () => holdReview(e.episode_id), holdBusy: !!(L.holdBusy || {})[e.episode_id],
         onPlayerAudit: (origin) => showPlayerHand(playerRef(origin), true),
         onRelock: (ask) => { if (ask === "ask") { L.confirm = "relock"; renderLocks(); } else relock(e); },
       });
@@ -1674,19 +1686,6 @@ async function stopLock(id) {
   try { await api.post(`/locked-candidates/${encodeURIComponent(id)}/stop`, {}); notice("已停止追踪。"); }
   catch (err) { authFailed(err); notice(`停止失败：${errorText(err)}`); }
   await load(true); await fetchLock(id);
-}
-
-async function holdReview(id) {
-  const L = state.lock;
-  L.holdBusy = { ...(L.holdBusy || {}), [id]: true }; renderLocks();
-  try {
-    const res = await api.post(`/locked-candidates/${encodeURIComponent(id)}/hold-review`,
-      { idempotency_key: idempotencyKey("ui-hold") });
-    if (res.status !== "OK") notice(res.status === "BUDGET_EXHAUSTED" ? "今日模型额度已用完。"
-      : res.status === "INVALID_RESPONSE" ? "模型回答未通过校验，未采用。" : "持有中复核未完成。");
-  } catch (err) { authFailed(err); notice(`持有中复核失败：${errorText(err)}`); }
-  const busy = { ...(L.holdBusy || {}) }; delete busy[id]; L.holdBusy = busy;
-  await fetchLock(id, { quiet: true });
 }
 
 async function relock(e) {
@@ -1798,11 +1797,11 @@ function renderContext() {
 // ── records ──────────────────────────────────────
 const KIND_CN = {
   continuous: "工作台持续采集", map_service: "地图数据服务采集（本机，约每 5 分钟）",
-  on_demand: "按需记录（复核或锁定时写入）", fmz: "由 FMZ 采集，经 FMZ 事实消费",
+  on_demand: "按需记录（复核或锁定时写入）", fmz: "由信号生产服务采集，经信号快照消费",
   idle: "已登记、未消费（未接入或无来源）",
 };
 const KIND_NOTE = {
-  fmz: "这些原始行情在 FMZ 策略内部采集和计算，工作台不直接读取；量价路径、主动成交、TMV 等读数随 FMZ 事实送达，时效看 FMZ 事实本身。",
+  fmz: "这些行情在服务器信号生产服务（astra-signal-producer）内部采集与计算，工作台不直接读取；量价路径、主动成交、TMV 等读数随信号快照送达，时效看信号快照本身。",
   idle: "登记在数据目录中，但当前没有进入任何读数或判断。",
 };
 const GATE_STATE_CN = { STRUCTURE_BLOCKED: "关闭", STRUCTURE_ELIGIBLE: "放行" };
@@ -1834,7 +1833,7 @@ function renderRecords() {
       const viaFmz = kind === "fmz";
       const level = viaFmz ? fmzFact?.level : collected ? p.level : null;
       const text = collected ? sourceStatusCn(p.status) : kind === "on_demand" ? "按需写入"
-        : viaFmz ? (fmzFact?.level === "ok" ? "经 FMZ 消费中" : "FMZ 事实异常") : "未消费";
+        : viaFmz ? (fmzFact?.level === "ok" ? "经信号快照消费中" : "信号快照异常") : "未消费";
       const tone = level === "ok" ? "ok" : level === "warn" ? "warn" : level === "bad" ? "bad" : "";
       const age = viaFmz ? fmzFact?.age : p.age;
       tb.append(h("tr", { class: collected || viaFmz ? "" : "muted-row",
@@ -1856,7 +1855,7 @@ function renderRecords() {
   const right = h("div", { class: "sheet pad" });
   const gate = v.space_gate || {};
   right.append(h("h4", { text: "空间结构（评价）" }),
-    h("p", { class: "muted", text: `只作评价，不作准入：锚点 ${isNum(get(gate, "anchor.score")) ? `${gate.anchor.score.toFixed(1)} / 100` : "缺失"}，净 Gamma ${isNum(get(gate, "net_gamma.value")) ? compactUsd(gate.net_gamma.value) : "缺失"}${isNum(get(gate, "net_gamma.age_ms")) ? `（${dur(gate.net_gamma.age_ms)}前）` : ""}；FMZ 原生空间门${gate.producer_state === "STRUCTURE_ELIGIBLE" ? "放行" : gate.producer_state ? "关闭" : "缺失"}（仅参考）` }));
+    h("p", { class: "muted", text: `只作评价，不作准入：锚点 ${isNum(get(gate, "anchor.score")) ? `${gate.anchor.score.toFixed(1)} / 100` : "缺失"}，净 Gamma ${isNum(get(gate, "net_gamma.value")) ? compactUsd(gate.net_gamma.value) : "缺失"}${isNum(get(gate, "net_gamma.age_ms")) ? `（${dur(gate.net_gamma.age_ms)}前）` : ""}；信号核心空间评估${gate.producer_state === "STRUCTURE_ELIGIBLE" ? "放行" : gate.producer_state ? "关闭" : "缺失"}（仅参考）` }));
   // Anchor-utility rows (since 2026-10-13) and the older gate rows are different things: list them apart.
   const tr = v.transitions || [];
   const anchorRows = tr.filter((x) => x.kind === "anchor_utility");
@@ -1878,10 +1877,12 @@ function renderRecords() {
       h("p", { class: "muted small", text: "“旧口径”指 2026-10-13 之前空间门还是准入条件时的记录；之后空间结构只作评价，这里记锚点评分。" }))
     : h("p", { class: "muted", text: "还没有每日快照。" }));
   const ns = v.notification_state || {};
-  right.append(h("h4", { text: "邮件通知" }), h("p", { class: "muted",
-    text: (ns.last_status === "not_configured" || get(ns, "last_attempt.status") === "not_configured")
-      ? "工作台邮件未配置；通知目前走 FMZ 推送。"
-      : get(ns, "last_attempt.attempted_at_ms") ? `最近一次 ${clock(ns.last_attempt.attempted_at_ms)}，${ns.last_attempt.status === "sent" ? "已发送" : ns.last_attempt.status ? "未发送成功" : "状态未记录"}` : "还没有发送过锚点效用变迁通知。" }));
+  const nsAttempted = get(ns, "last_attempt.attempted_at_ms");
+  const nsStatus = get(ns, "last_attempt.status") || ns.last_status;
+  if (nsStatus && nsStatus !== "not_configured") {
+    right.append(h("h4", { text: "状态通知" }), h("p", { class: "muted",
+      text: nsAttempted ? `最近一次 ${clock(nsAttempted)}，${nsStatus === "sent" ? "已发送" : "未发送成功"}` : "还没有发送过锚点效用变迁通知。" }));
+  }
   right.append(versionsView(v));
   box.append(right);
   box.append(h("div", { class: "sheet pad audit-log", id: "audit-log" }));
@@ -1894,7 +1895,7 @@ function scheduleView(sr) {
   box.append(h("h4", { text: "定时模型复核" }));
   if (!sr || !(sr.hours_utc || []).length) { box.append(h("p", { class: "muted", text: "未启用定时复核，只有手动观察复核。" })); return box; }
   const hours = sr.hours_utc.map((x) => `UTC ${String(x).padStart(2, "0")}:00（北京 ${String((x + 8) % 24).padStart(2, "0")}:00）`).join("、");
-  box.append(h("p", { class: "muted", text: `每天 ${hours}，两侧各复核一次：报价、费用与 FMZ 事实当前时为模型复核，否则为观察复核；另可随时手动观察复核。下一次 ${clock(sr.next_due_ms)}。` }));
+  box.append(h("p", { class: "muted", text: `每天 ${hours}，两侧各复核一次：报价、费用与信号层事实当前时为模型复核，否则为观察复核；另可随时手动观察复核。下一次 ${clock(sr.next_due_ms)}。` }));
   const missed = missedSlot(sr);
   if (missed) box.append(h("p", { class: "muted", text: `${clock(missed)} 那一轮没有运行（服务当时不可用），已错过。` }));
   const last = sr.last;
@@ -1962,11 +1963,11 @@ function versionsView(v) {
       text: isNum(rr.deployed_at_ms) ? `${clockFull(rr.deployed_at_ms)}（Asia/Shanghai）` : "未记录部署时间（本地或未切换指针）",
     }));
   }
-  dl.append(h("dt", { text: "FMZ 运行中" }), h("dd", { text: observed || "未知" }));
+  dl.append(h("dt", { text: "信号核心版本" }), h("dd", { text: observed || "未知" }));
   dl.append(h("dt", { text: "读视图" }), h("dd", { title: `${v.schema || "—"} / ${v.display_projection || "—"}`,
     text: String(v.display_projection || "").startsWith("workbench_page") ? "工作台页面投影（精简读视图）" : "工作台完整读视图" }));
   if (observed && manifestFmz && observed !== manifestFmz) dl.append(h("dt", { text: "注意" }),
-    h("dd", { class: "warn-text", text: `发布清单记的 FMZ 是 ${manifestFmz}，与运行中的 ${observed} 不一致；清单需要更新。` }));
+    h("dd", { class: "warn-text", text: `发布清单记录的信号核心为 ${manifestFmz}，与运行中的 ${observed} 不一致；清单需要更新。` }));
   box.append(dl);
   const det = keepOpen(h("details", { class: "src-group", open: state.open.has("versions") },
     h("summary", { text: `发布清单 ${rel.release_id || ""}（${comps.length} 个组件）` })), "versions");
@@ -1993,7 +1994,7 @@ function renderFoot() {
       title: [rr.release_tag, rr.release_id, rr.source_commit].filter(Boolean).join(" · "),
       text: badge,
     }) : null,
-    h("span", { text: "本页不下单，不给交易许可；模型解释只针对冻结证据。" }),
+    h("span", { text: "本页只读观察，不下单、不干预执行；正式发牌与机械托管由独立核心服务运行。" }),
   ].filter(Boolean));
 }
 

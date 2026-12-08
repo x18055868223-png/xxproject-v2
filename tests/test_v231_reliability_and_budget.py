@@ -791,3 +791,72 @@ def test_v231_workbench_r16_ground_truth_pnl_and_error_classification(tmp_path: 
     assert wb_mod._upstream_code(cooldown.DeribitBudgetYieldError("yield", wait_ms=2000, max_wait_s=1.0, bucket="book_ticker")) == "deribit_budget_yield"
     assert wb_mod._upstream_code(ValueError("DERIBIT_SHARED_COOLDOWN active")) == "deribit_shared_cooldown"
     assert wb_mod._upstream_code(ValueError("DERIBIT_HTTP_429 too_many_requests")) == "deribit_rate_limited"
+
+
+def test_v231_workbench_display_continuity_and_boundary(tmp_path: Path) -> None:
+    """Display continuity preserves cards & map across 429/yield/expiry/partial-map faults without granting formal/lock eligibility."""
+    from tools import astra_workbench_reading_v1 as wb_reading
+    from tests import test_astra_workbench_v20 as wb_test
+
+    clk = [wb_test.T]
+    wb, _ = wb_test.make_workbench(tmp_path / "wb_cont", api_key=None, clock=lambda: clk[0])
+    t0 = clk[0]
+    res_live = wb.refresh(now_ms=t0, record_daily=False)
+    assert all("display_continuity" not in c for c in res_live["candidates"])
+    page_live = wb_reading.workbench_page(wb.cached_view(reading_only=True))
+    assert len(page_live["candidates"]) == 2
+    assert all(c["status"] == "snapshot" and "display_continuity" not in c for c in page_live["candidates"])
+    put_exp_ms = page_live["candidates"][0]["snapshot"]["contract"]["expiry_ms"]
+
+    # 1. Transient 429 / budget yield -> cached page retains display_continuity, strict result & lock stay blocked!
+    orig_discovery = wb.discovery_capture
+    def _raise_yield(*_a, **_kw):
+        raise cooldown.DeribitBudgetYieldError("yield", wait_ms=2000, max_wait_s=1.0, bucket="book_ticker")
+
+    wb.discovery_capture = _raise_yield
+    clk[0] = t0 + 30_000
+    res_fail = wb.refresh(now_ms=clk[0], record_daily=False)
+    assert all(c["status"] == "error" and c["snapshot"] is None and "display_continuity" not in c for c in res_fail["candidates"])
+    assert all(c["formal_evidence_eligible"] is False and c["live_lock_eligible"] is False for c in res_fail["candidates"])
+
+    page_fail = wb_reading.workbench_page(wb.cached_view(reading_only=True))
+    for c in page_fail["candidates"]:
+        assert c["status"] == "error" and c["snapshot"] is None
+        assert c["formal_evidence_eligible"] is False and c["live_lock_eligible"] is False
+        dc = c["display_continuity"]
+        assert dc["mode"] == "refresh_failed"
+        assert dc["upstream_code"] == "deribit_budget_yield"
+        assert dc["formal_evidence_eligible"] is False and dc["live_lock_eligible"] is False
+        assert dc["snapshot"]["contract"]["short_strike_usd"] > 0
+
+    # Locking a continuity-only view MUST stay refused
+    with pytest.raises(Exception):
+        wb.lock_candidate(page_fail["candidates"][0]["display_continuity"]["snapshot"]["candidate_id"], "snap_bad")
+
+    # 2. Partial btc_map failure while discovery recovers -> candidates recover cleanly, btc_map retains display_stale
+    orig_map = wb._build_btc_map_projection
+    wb.discovery_capture = orig_discovery
+    wb._build_btc_map_projection = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("map_down"))
+    clk[0] = t0 + 45_000
+    wb.refresh(now_ms=clk[0], record_daily=False)
+    page_map_fail = wb_reading.workbench_page(wb.cached_view(reading_only=True))
+    assert all(c["status"] == "snapshot" and "display_continuity" not in c for c in page_map_fail["candidates"])
+    assert page_map_fail["btc_map"].get("display_stale") is not None
+    assert "reference_pool" in page_map_fail["btc_map"]
+
+    # 3. Map recovery -> display_stale cleared automatically!
+    wb._build_btc_map_projection = orig_map
+    clk[0] = t0 + 60_000
+    wb.refresh(now_ms=clk[0], record_daily=False)
+    page_rec = wb_reading.workbench_page(wb.cached_view(reading_only=True))
+    assert all(c["status"] == "snapshot" and "display_continuity" not in c for c in page_rec["candidates"])
+    assert "display_stale" not in (page_rec.get("btc_map") or {})
+
+    # 4. Past expiry (cross-cycle) -> mode='previous_cycle', is_previous_cycle=True
+    clk[0] = int(put_exp_ms) + 60_000
+    wb.refresh(now_ms=clk[0], record_daily=False)
+    page_cross = wb_reading.workbench_page(wb.cached_view(reading_only=True))
+    for c in page_cross["candidates"]:
+        dc = c["display_continuity"]
+        assert dc["mode"] == "previous_cycle" and dc["is_previous_cycle"] is True and dc["expired"] is True
+        assert dc["expiry_token"]

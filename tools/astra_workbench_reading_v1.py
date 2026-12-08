@@ -103,7 +103,7 @@ _PAGE_CANDIDATE_KEYS = (
     "review_validity", "review_gate", "observation_review", "lock_availability", "current_usage",
     "remaining_to_expiry_ms", "review_display", "evidence_url", "space_gate", "decision_reduction", "market_marks", "upstream", "error_type", "spatial_position",
     "exogenous_events", "entry_warnings", "readings", "unsuitable",
-    "last_valid_candidate", "held_capture", "capture_gaps", "discovery_status", "formal_evidence_eligible", "live_lock_eligible",
+    "last_valid_candidate", "held_capture", "capture_gaps", "discovery_status", "formal_evidence_eligible", "live_lock_eligible", "display_continuity",
 )
 _PAGE_SNAPSHOT_DROP = {"data_identity", "origins", "llm_review"}
 _PAGE_DISPLAY_DROP = {"observation_lineage"}
@@ -117,7 +117,7 @@ def workbench_page(reading):
             if key not in {"discovery", "btc_map_current_usage", "btc_map", "data_health", "manual_review_state", "candidates"}}
     page["display_projection"] = "workbench_page@1.0.0"
     btc_map = reading.get("btc_map") or {}
-    page["btc_map"] = {key: btc_map.get(key) for key in ("current_price_usd", "background", "reference_pool") if key in btc_map}
+    page["btc_map"] = {key: btc_map.get(key) for key in ("current_price_usd", "background", "reference_pool", "display_stale") if key in btc_map}
     state = reading.get("manual_review_state") or {}
     page["manual_review_state"] = {
         **{key: value for key, value in state.items() if key not in {"last_result", "previous_valid_result"}},
@@ -174,6 +174,9 @@ def workbench_page(reading):
         discovery = candidate.get("discovery")
         if isinstance(discovery, dict):
             candidate["discovery"] = {key: value for key, value in discovery.items() if key != "metadata"}
+        dc = candidate.get("display_continuity")
+        if isinstance(dc, dict) and isinstance(dc.get("snapshot"), dict):
+            dc["snapshot"] = {key: value for key, value in dc["snapshot"].items() if key not in _PAGE_SNAPSHOT_DROP}
         candidates.append(candidate)
     page["candidates"] = candidates
     return page

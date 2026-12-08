@@ -171,9 +171,15 @@ export function renderMap(svg, tip, model, { focus = null, onPick = null } = {})
     const b = model.sides[side];
     if (!b || !isNum(b.short) || !isNum(b.long)) continue;
     const a = Math.max(lo, Math.min(b.short, b.long)), z = Math.min(hi, Math.max(b.short, b.long));
-    root.append(s("rect", { class: `zone-${side}`, x: x(a), y: L.y0 + 10, width: Math.max(0, x(z) - x(a)), height: L.h - 20, rx: 3,
+    root.append(s("rect", { class: `zone-${side}${b.continuity ? " zone-continuity" : ""}`, x: x(a), y: L.y0 + 10, width: Math.max(0, x(z) - x(a)), height: L.h - 20, rx: 3,
       fill: `url(#liab-${side})` }));
     const name = side === "put" ? "Put" : "Call";
+    const contTag = b.continuity
+      ? (b.continuity.isPreviousCycle ? `上一周期 ${b.continuity.expiryToken || ""} · 仅参考` : "暂留缓存 · 仅参考")
+      : null;
+    if (contTag) {
+      place(contTag, [{ x: (x(a) + x(z)) / 2, y: L.y1 - 12 }], { fill: "var(--ink-3)", "font-size": 10 });
+    }
     for (const [v, lab] of [[b.short, "短腿"], [b.long, "保护腿"]]) {
       if (!inView(v)) continue;
       root.append(s("line", { class: `strike-${side}`, x1: x(v), x2: x(v), y1: L.y0 + 6, y2: L.y1 - 6 }));

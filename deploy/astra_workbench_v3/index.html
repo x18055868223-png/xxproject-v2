@@ -21,7 +21,7 @@ try { const t = localStorage.getItem("astra-theme"); if (t === "dark" || t === "
     <div class="brand"><b>中性回路承保决策工作台</b><span>BTC 末日轮垂直价差</span></div>
     <div class="spot"><span class="figure" id="spot">—</span><small id="spot-age"></small></div>
     <div class="state" id="time-state"><i class="lamp"></i><span>时段</span></div>
-    <div class="state" id="fact-state"><i class="lamp"></i><span>FMZ 事实</span></div>
+    <div class="state" id="fact-state"><i class="lamp"></i><span>信号层</span></div>
     <a class="state" id="sources" href="#src-h"><i class="lamp"></i><span>来源</span></a>
     <a class="state" id="lock-state" href="#lock-h" hidden><i class="lamp"></i><span>追踪中</span></a>
     <a class="state" id="exec-state" href="#exec-h" hidden><i class="lamp"></i><span>执行</span></a>
@@ -121,7 +121,7 @@ try { const t = localStorage.getItem("astra-theme"); if (t === "dark" || t === "
   <section class="band" aria-labelledby="audit-h">
     <div class="band-head">
       <h2 id="audit-h">每日交割卷宗与 AI 牌手审计</h2>
-      <p id="audit-sub">按期查阅冻结牌面、AI 牌手公开裁决、事中检查与到期判卷</p>
+      <p id="audit-sub">按期查阅冻结牌面、AI 牌手公开裁决、持仓过程与到期判卷</p>
       <div class="right" id="audit-switch"></div>
     </div>
     <div class="sheet audit" id="audit"></div>
@@ -132,7 +132,7 @@ try { const t = localStorage.getItem("astra-theme"); if (t === "dark" || t === "
   <section class="band" aria-labelledby="src-h">
     <div class="band-head">
       <h2 id="src-h">数据与审计记录</h2>
-      <p>来源时效、锚点效用变迁、每日快照、通知与版本身份</p>
+      <p>来源时效、锚点效用变迁、每日快照与版本身份</p>
     </div>
     <div class="grid-2" id="records"></div>
   </section>

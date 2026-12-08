@@ -155,7 +155,7 @@ export const SOURCE_CN = {
   "deribit.btc.option.fee_schedule.v1": "Deribit 期权费率表", "deribit.btc.option.greeks_oi.v1": "Deribit 期权希腊值与持仓",
   "deribit.btc.option.instrument.v1": "Deribit 期权合约信息", "deribit.btc.option.order_book.v1": "Deribit 期权盘口",
   "deribit.btc.option.universe.v1": "Deribit 期权合约全集", "deribit.btc.vertical.two_leg_book.v1": "Deribit 垂直价差两腿盘口",
-  "fmz.bridge.snapshots.v1": "FMZ 信号快照", "fmz.spacegate.current.v1": "FMZ 当前空间门",
+  "fmz.bridge.snapshots.v1": "信号核心快照", "fmz.spacegate.current.v1": "信号核心空间评估",
   "gex.effective.accepted.v1": "GEX 已采纳读数", "gex.netgamma.proxy.v1": "GEX 净 Gamma 代理", "gex.pending.candidate.v1": "GEX 待定读数",
   "gex.raw.board.v1": "GEX 原始看板", "macro.dxy.close.v1": "美元指数 DXY 收盘", "macro.risk_state.components.v1": "宏观风险分项",
   "macro.us10y.nominal.v1": "美国 10 年期名义利率", "macro.us10y.real.v1": "美国 10 年期实际利率",
@@ -165,12 +165,12 @@ export const SOURCE_CN = {
 
 /** Release-manifest components. */
 export const COMPONENT_CN = {
-  fmz_producer: "FMZ 信号生产端", fmz_native_schema: "FMZ 原生数据格式", data_engine: "数据引擎", candidate_discovery: "候选发现",
+  fmz_producer: "信号核心生产端", fmz_native_schema: "信号核心数据格式", data_engine: "数据引擎", candidate_discovery: "候选发现",
   deterministic_accounting: "承保核算", financial_math: "金融计算规则", candidate_ledger: "候选账本", candidate_archive: "候选时点归档",
   wpem_native_qualification: "WPEM 原生资格", wpem_window_projection: "WPEM 窗口投影", wpem_product_evidence: "WPEM 产品证据",
   wpem_review_evidence: "WPEM 复核证据", wpem_product_protocol: "WPEM 产品协议", review_input: "复核输入", risk_qualification: "风险资格诊断",
   risk_reference_adapter: "风险参考适配", llm_transport: "模型调用通道", workbench_api: "工作台接口", workbench_wpem_adapter: "工作台 WPEM 适配",
-  map_source_consumer: "地图数据消费端", map_source_producer: "地图数据生产端", native_receiver: "FMZ 原生接收端",
+  map_source_consumer: "地图数据消费端", map_source_producer: "地图数据生产端", native_receiver: "信号快照接收端",
   result_attachment: "复核回执附着", frontend: "前端页面", frontend_identity: "前端身份", evidence_routing: "证据路由",
   locked_candidate_store: "锁定存储", locked_candidate_comparison: "锁定对照", locked_candidate_followup: "锁定追踪",
   public_observation_scrub: "公开观察脱敏", workbench_session: "工作台会话", workbench_reading: "工作台读视图",

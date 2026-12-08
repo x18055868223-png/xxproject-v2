@@ -4,7 +4,7 @@
 
 ## 页面结构（三层，自上而下）
 
-**状态条**：现价与事实时效、锚点、FMZ 版本、持续采集来源健康度、追踪中数量、今日复核额度、登录。
+**状态条**：现价与事实时效、时间风险灯、信号核心版本、持续采集来源健康度、追踪中数量、实盘执行状态、登录。
 
 ### 背景层：市场现在在哪里
 
@@ -32,7 +32,7 @@
 
 ### 数据与审计层
 
-9. **数据与审计记录**：来源时效、锚点效用变迁、每日快照、邮件通知、版本身份、主链路审计日志、定时模型复核。
+9. **数据与审计记录**：来源时效、锚点效用变迁、每日快照、版本身份、主链路审计日志。
 
 ## 接口
 
@@ -46,7 +46,7 @@
 | 复核进行中 | `GET /api/workbench/review-state`（只在有复核进行时每 5 秒查询） |
 | 会话 | `GET` / `POST`（`Authorization: Bearer`）/ `DELETE /api/workbench/session` |
 | 模型复核 | `POST /api/workbench/review` |
-| 锁定 / 重新追踪 / 停止 / 持有中复核 | `POST /api/workbench/locked-candidates`、`.../<id>/stop`、`.../<id>/hold-review` |
+| 锁定 / 停止 | `POST /api/workbench/locked-candidates`、`.../<id>/stop` |
 
 ## 本地预览
 

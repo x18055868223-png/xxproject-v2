@@ -10,7 +10,7 @@ const STATUS_CN = { active: "追踪中", expired: "已到期", stopped: "已停�
 const STOP_CN = {
   expired: "合约到期",
   observation_stopped_not_position_close: "手动停止观察（不是平仓）",
-  shadow_revoked_terminal: "AI 撤销 · 影子已退出（已停止主动追踪）",
+  shadow_revoked_terminal: "已停止追踪",
   live_episode_settled: "实盘已结清（停止采样）",
 };
 const GAP_CN = {
@@ -90,7 +90,7 @@ const FLOW_DIR_CN = { bullish: "主动买方占优", bearish: "主动卖方占�
   neutral_to_bullish: "略偏主动买方", neutral_to_bearish: "略偏主动卖方" };
 // Readings only, as in the fact layer (docs/opus/23 §1.1): no pinning, no tailwind / headwind.
 const GAMMA_CN = { POSITIVE_GAMMA_PINNING: "正 Gamma", NEGATIVE_GAMMA_AMPLIFYING: "负 Gamma", TRANSITION: "过渡", UNKNOWN: "未知" };
-const GATE_CN = { STRUCTURE_BLOCKED: "FMZ 空间门关闭（仅参考）", STRUCTURE_ELIGIBLE: "FMZ 空间门放行（仅参考）" };
+const GATE_CN = { STRUCTURE_BLOCKED: "信号空间评估关闭（仅参考）", STRUCTURE_ELIGIBLE: "信号空间评估放行（仅参考）" };
 
 const btcText = (v, d = 8) => (isNum(v) ? `${v < 0 ? "−" : ""}${Math.abs(v).toFixed(d).replace(/0+$/, "").replace(/\.$/, "") || "0"} BTC` : "—");
 const signedBtc = (v, d = 8) => (isNum(v) ? `${v > 0 ? "+" : ""}${btcText(v, d)}` : "—");
@@ -205,62 +205,15 @@ function episodeState(e) {
   return { text, tone, why };
 }
 
-const TRIGGER_CAT_CN = {
-  A: "A · 责任边界变化",
-  B: "B · 责任余量恶化",
-  C: "C · ARD/结构实质变化",
-  D: "D · 量价反转",
-};
-
-function aiVerdictChip(verdict, extraCls = "") {
-  const v = String(verdict || "").toUpperCase();
-  const cls = extraCls ? ` ${extraCls}` : "";
-  if (v === "HOLD" || v === "AI_HOLD") return h("span", { class: `chip ok${cls}`, text: "AI · HOLD" });
-  if (v === "REVOKE" || v === "AI_REVOKE") return h("span", { class: `chip bad${cls}`, text: "AI · REVOKE" });
-  if (v === "HOLD_REVIEW_FAILED" || v === "FAILED" || v === "ERROR" || v === "TIMEOUT") {
-    return h("span", { class: `chip warn${cls}`, text: "AI · 复核失败" });
-  }
-  if (v === "UNKNOWN" || v === "AI_HOLD_UNKNOWN") {
-    return h("span", { class: `chip warn${cls}`, text: "AI · UNKNOWN" });
-  }
-  return null;
-}
-
-function protocolChip(status, extraCls = "") {
-  const cls = extraCls ? ` ${extraCls}` : "";
-  if (status === "CONFLICT_WITH_FROZEN_INVALIDATION") {
-    return h("span", { class: `chip bad${cls}`, text: "与冻结规则冲突" });
-  }
-  if (status === "DISCRETIONARY_REVOKE") {
-    return h("span", { class: `chip warn${cls}`, text: "主动撤销" });
-  }
-  return null;
-}
-
 function aiMgmtChips(mgmt, { liveMode = false, shortCleared = false } = {}) {
   if (!mgmt) return [];
   const chips = [];
   const sm = mgmt.shadow_management || {};
-  const v = mgmt.latest_verdict ?? mgmt.latest_review?.verdict ?? mgmt.verdict
-    ?? (isNum(mgmt.ai_revoked_at_ms) || mgmt.ai_revoked ? "REVOKE" : null);
-  const vUpper = String(v || "").toUpperCase();
-  if (liveMode && shortCleared && (vUpper === "HOLD_REVIEW_FAILED" || vUpper === "FAILED" || vUpper === "ERROR" || vUpper === "TIMEOUT")) {
-    chips.push(h("span", { class: "chip ld-mgmt-chip", text: "历史复核记录" }));
-  } else {
-    const vChip = aiVerdictChip(v, "ld-mgmt-chip");
-    if (vChip) chips.push(vChip);
-  }
   const mechState = mgmt.mechanical_condition_state ?? sm.mechanical_condition_state;
   if (mechState === "TRIGGERED" || mgmt.condition_triggered || isNum(mgmt.condition_triggered_at_ms) || isNum(sm.condition_triggered_at_ms)) {
     chips.push(h("span", { class: "chip bad ld-mgmt-chip", text: "规则已触发" }));
   } else if (mechState === "DATA_GAP") {
     chips.push(h("span", { class: (liveMode && shortCleared) ? "chip ld-mgmt-chip" : "chip warn ld-mgmt-chip", text: (liveMode && shortCleared) ? "历史网格缺口" : "网格缺口" }));
-  }
-  const protoStatus = mgmt.protocol_status ?? sm.protocol_status ?? mgmt.latest_review?.protocol_status;
-  const pChip = protocolChip(protoStatus, "ld-mgmt-chip");
-  if (pChip) chips.push(pChip);
-  if (!liveMode && (mgmt.exit_terminal || sm.exit_terminal || mgmt.exit_state === "SHADOW_EXITED" || sm.exit_state === "SHADOW_EXITED")) {
-    chips.push(h("span", { class: "chip warn ld-mgmt-chip", text: "影子已退出" }));
   }
   return chips;
 }
@@ -410,7 +363,7 @@ function spotFrom(side, strike, dPct) {
   return side === "put" ? strike * (1 + k) : strike * (1 - k);
 }
 
-export function lockDetail(d, { loading, error, session, confirm, onStop, onAskStop, onCancel, onRelock, series, seriesError, refresh, onHoldReview, holdBusy, onPlayerAudit }) {
+export function lockDetail(d, { loading, error, session, confirm, onStop, onAskStop, onCancel, onRelock, series, seriesError, refresh, onPlayerAudit }) {
   const box = h("div", { class: "lock-detail" });
   if (!d) { box.append(h("p", { class: "empty", text: loading ? "正在读取锁定对照…" : error ? `读取失败：${error}` : "" })); return box; }
   if (error) box.append(h("p", { class: "banner", text: `刷新失败，显示的是上一次读取的结果（${error}）。` }));
@@ -457,112 +410,9 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
         : "理论信用与浮动估值，实际成交未发生。停止追踪只停止观察。" }),
       h("a", { href: hand, class: "dp-jump", onclick: onPlayerAudit ? (ev) => { ev.preventDefault(); onPlayerAudit(a); } : null }, "本局推理审计与卷宗")));
   }
-  const mgmtDetail = d.ai_dossier_management;
-  const smDetail = mgmtDetail?.shadow_management || mgmtDetail || {};
-  const sx = smDetail.shadow_exit || mgmtDetail?.shadow_exit || null;
-  const isShadowExited = !le && Boolean(
-    mgmtDetail?.exit_terminal
-    || smDetail.exit_terminal
-    || mgmtDetail?.exit_state === "SHADOW_EXITED"
-    || smDetail.exit_state === "SHADOW_EXITED"
-  );
-  if (mgmtDetail) {
-    const checkCount = mgmtDetail.frozen_check_count ?? mgmtDetail.grid_check_count ?? mgmtDetail.check_count ?? 0;
-    const sm = smDetail;
-    const mechState = mgmtDetail.mechanical_condition_state ?? sm.mechanical_condition_state;
-    const trigAt = mgmtDetail.condition_triggered_at_ms ?? sm.condition_triggered_at_ms;
-    const trigFlag = mechState === "TRIGGERED" || mgmtDetail.condition_triggered || isNum(trigAt);
-    const latest = mgmtDetail.latest_review || mgmtDetail;
-    const verdict = latest.verdict ?? mgmtDetail.latest_verdict;
-    const rawCats = Array.isArray(latest.trigger_categories) ? latest.trigger_categories
-      : Array.isArray(latest.triggers) ? latest.triggers.map((t) => (typeof t === "string" ? t : t?.category)).filter(Boolean)
-      : Array.isArray(mgmtDetail.latest_trigger_categories) ? mgmtDetail.latest_trigger_categories
-      : latest.trigger_category ? [latest.trigger_category] : [];
-    const cats = [...new Set(rawCats)];
-    const trigItems = Array.isArray(latest.triggers)
-      ? latest.triggers.filter((t) => t && (typeof t === "string" || t.summary_cn || t.code))
-      : [];
-    const revAt = latest.reviewed_at_ms ?? latest.decided_at_ms ?? latest.recorded_at_ms ?? mgmtDetail.latest_reviewed_at_ms;
-    const reply = latest.public_reply ?? mgmtDetail.latest_public_reply;
-    const revErr = latest.error ?? mgmtDetail.latest_error;
-    const exitStatus = sm.exit_status;
-    const checkStateText = isNum(trigAt)
-      ? ` · 已触发于 ${clock(trigAt)}`
-      : trigFlag
-        ? " · 规则已触发"
-        : mechState === "DATA_GAP"
-          ? " · 网格检查存在数据缺口"
-          : " · 未触发";
-    const mgmtBox = h("div", { class: "ld-sec small ld-ai-mgmt" },
-      h("h5", { text: le ? "历史 AI 持仓复核记录（已退役 · 只读审计）" : "AI 持仓复核与影子管理摘要" }),
-      isShadowExited ? h("p", { class: "banner warn", text: "AI 撤销 → 影子已退出（终态）→ 已停止主动追踪" }) : null,
-      h("p", { class: "muted num",
-        text: `冻结规则固定检查：${checkCount} 次${checkStateText}` }));
-    const vChip = aiVerdictChip(verdict);
-    const revProto = latest.protocol_status ?? (mgmtDetail.latest_review ? null : mgmtDetail.protocol_status ?? sm.protocol_status);
-    const revProtoChip = revProto === "CONFLICT_WITH_FROZEN_INVALIDATION"
-      ? h("span", { class: "chip bad", text: "与冻结规则冲突" })
-      : revProto === "DISCRETIONARY_REVOKE"
-        ? h("span", { class: "chip warn", text: "规则外主动撤销" })
-        : revProto && revProto !== "ALIGNED"
-          ? h("span", { class: "chip warn", text: revProto })
-          : null;
-    const revUnmappedChip = latest.condition_id_mapping_status === "UNMAPPED_CONDITION_ID"
-      ? h("span", { class: "chip warn", text: "条件 ID 未映射" })
-      : null;
-    const revModel = latest.model
-      ? `AI · ${latest.model}${latest.reasoning_effort ? ` · ${latest.reasoning_effort}` : ""}`
-      : null;
-    const hasReview = Boolean(
-      mgmtDetail.latest_review || vChip || cats.length || trigItems.length || isNum(revAt) || reply || revErr,
-    );
-    if (hasReview && (vChip || revProtoChip || revUnmappedChip || cats.length || trigItems.length || revModel || isNum(revAt) || reply || revErr)) {
-      mgmtBox.append(h("div", { class: "ld-ai-rev" },
-        h("div", { class: "ld-ai-head" },
-          vChip,
-          revProtoChip,
-          revUnmappedChip,
-          ...cats.map((cat) => h("span", { class: "chip", text: TRIGGER_CAT_CN[cat] || cat })),
-          revModel ? h("span", { class: "chip muted-chip", text: revModel }) : null,
-          isNum(revAt) ? h("span", { class: "muted small num", text: clock(revAt) }) : null),
-        trigItems.length ? h("ul", { class: "pa-trig-list" }, ...trigItems.map((t) => {
-          if (typeof t === "string") return h("li", { text: t });
-          const codeText = t.code || t.category || "";
-          const summaryText = t.summary_cn || t.summary || "";
-          return h("li", {},
-            codeText ? h("span", { text: codeText }) : null,
-            summaryText ? h("span", { text: summaryText }) : null);
-        })) : null,
-        reply ? h("p", { class: "ld-ai-reply", text: reply }) : (revErr ? h("p", { class: "ld-ai-reply muted", text: `复核失败：${revErr}` }) : null)));
-    }
-    if (!le && !isShadowExited) {
-      if (exitStatus === "SIMULATED_BUY_BACK_SHORT") {
-        const cost = sm.buyback_cost_btc ?? sm.short_buyback_cost_btc ?? sm.simulated_order?.cost_btc;
-        const fee = sm.buyback_fee_btc ?? sm.simulated_order?.fee_btc ?? sm.fees_btc?.buyback;
-        const qAt = sm.buyback_quote_at_ms ?? sm.quote_at_ms ?? sm.quoted_at_ms ?? sm.simulated_order?.quoted_at_ms;
-        const longInst = sm.retained_long_instrument ?? sm.long_instrument ?? c.long_instrument;
-        mgmtBox.append(h("p", { class: "muted num",
-          text: `影子模拟买回短腿（非实盘成交）：买回成本 ${isNum(cost) ? btcText(cost, 6) : "—"}${isNum(fee) ? `，手续费 ${btcText(fee, 6)}` : ""}${isNum(qAt) ? `，报价 ${clock(qAt)}` : ""}；保留保护腿${longInst ? `（${longInst}）` : ""}至到期。` }));
-      } else if (exitStatus === "REVOKE_NO_QUOTE") {
-        const longInst = sm.retained_long_instrument ?? sm.long_instrument ?? c.long_instrument;
-        mgmtBox.append(h("p", { class: "muted",
-          text: `REVOKE 时无可靠卖腿报价，仅记录撤销事实，未虚构止损收益；保留保护腿${longInst ? `（${longInst}）` : ""}至到期。` }));
-      }
-    }
-    box.append(mgmtBox);
-  }
-
   const settlement = d.settlement;
   if (le) {
     box.append(section("现在", liveResultView(le, series, seriesError, d), pathNowView(ov.path_now)));
-  } else if (isShadowExited) {
-    box.append(section("影子退出（终态）", shadowExitView(sx, c)));
-    box.append(h("details", { class: "ld-more ld-counterfactual" },
-      h("summary", { text: "反事实对照：若未撤销持有至到期（仅供研究，不计入本局影子退出盈亏）" }),
-      h("p", { class: "muted small", text: "以下为撤销后假设继续持有至到期的行情与结算对照，不影响上述已冻结的影子退出状态或盈亏。" }),
-      settlement ? settlementView(settlement, c) : null,
-      floatView(series, seriesError),
-      pathNowView(ov.path_now)));
   } else {
     // 0. settlement at expiry, from the exchange delivery price
     if (settlement) box.append(settlementView(settlement, c));
@@ -571,10 +421,10 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
     box.append(section("现在", floatView(series, seriesError), pathNowView(ov.path_now)));
   }
 
-  // The lock-time reasons, re-decided by fixed rules at every sample, and the hold review.
+  // The lock-time reasons, re-decided by fixed rules at every sample.
   if (series?.thesis_ledger && series.thesis_ledger.status !== "NO_SAMPLES") {
     box.append(section(e.ai_shadow ? "工作台对照 · 仅作参考" : "锁定时的依据，现在怎样",
-      ledgerView(series.thesis_ledger, series.hold_review, { session, busy: holdBusy, onHoldReview, aiShadow: Boolean(e.ai_shadow) })));
+      ledgerView(series.thesis_ledger, null, { aiShadow: Boolean(e.ai_shadow) })));
   }
 
   // 1. at lock (t0)
@@ -637,7 +487,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
     e.ai_shadow?.counter_excerpt ? h("p", { class: "muted small", text: `入场最强反证：${e.ai_shadow.counter_excerpt}` }) : null,
     livePartialEpOnly
       ? h("p", { class: "muted small", text: "保护腿部分成交，尚未形成卖方价差，暂不绘制双腿到期赔付曲线。" })
-      : payoffChart({ side, ks: c.short_strike_usd, kl: c.long_strike_usd, qty: scaleQty, net: netT0, be, t0Spot, t1Spot, settle: settlePrice })));
+      : payoffChart({ side, ks: c.short_strike_usd, kl: c.long_strike_usd, qty: scaleQty, net: netT0, be, t0Spot, t1Spot, settle: settlePrice, isLive: Boolean(le) })));
 
   // 1a. what the Decision Path verification committed to (limit price, plan when touched)
   const commit = commitmentView(d.verification_commitments, series, { t0: get(d, "baseline.asof_ms") ?? e.created_at_ms,
@@ -799,7 +649,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
           h("button", { class: "btn", type: "button", onclick: onStop }, "确认停止"),
           h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
         else acts.append(h("button", { class: "btn secondary", type: "button", onclick: onAskStop }, "停止追踪"));
-      } else if (e.status === "stopped" && e.stop_reason !== "expired" && e.stop_reason !== "shadow_revoked_terminal" && e.stop_reason !== "live_episode_settled" && !isShadowExited && isNum(c.expiry_ms) && c.expiry_ms > Date.now() && e.latest_snapshot_id) {
+      } else if (e.status === "stopped" && e.stop_reason !== "expired" && e.stop_reason !== "shadow_revoked_terminal" && e.stop_reason !== "live_episode_settled" && isNum(c.expiry_ms) && c.expiry_ms > Date.now() && e.latest_snapshot_id) {
         if (confirm === "relock") acts.append(h("span", { class: "confirm", text: `以最近一点（${clock(e.latest_decision_asof_ms)}）为新的锁定时，开始一条新追踪。` }),
           h("button", { class: "btn", type: "button", onclick: onRelock }, "确认重新追踪"),
           h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
@@ -902,107 +752,6 @@ function liveResultView(le, series, seriesError, d) {
     ].filter(Boolean).join("；") }));
 }
 
-function shadowGapText(code) {
-  const base = String(code || "").split(":")[0];
-  return GAP_CN[base] || (base ? `${gapCn(code)}（${base}）` : "原因未记录");
-}
-
-export function shadowExitView(sx, c) {
-  if (!sx || typeof sx !== "object") {
-    return h("div", { class: "ld-result" },
-      h("b", { text: "影子已退出（终态 · 已停止主动追踪）" }),
-      h("span", { class: "muted small", text: "暂无冻结退出估值明细。" }));
-  }
-  const tier = sx.valuation_tier
-    || (isNum(sx.exit_pnl_btc) ? "EXECUTABLE_TWO_LEG_QUOTE"
-      : isNum(sx.indicative_exit_pnl_btc) ? "INDICATIVE_MARK_ONLY" : "UNPRICED");
-  const q = sx.exit_quote || {};
-  const entry = sx.entry || {};
-  const contract = sx.contract || c || {};
-  const gaps = Array.isArray(sx.quote_gap_reasons) ? sx.quote_gap_reasons.filter(Boolean) : [];
-  const gapsText = gaps.length ? [...new Set(gaps.map(shadowGapText))].join("、") : "";
-  const exitAt = sx.shadow_exit_at_ms;
-  const spotUsd = sx.spot_usd;
-
-  if (tier === "EXECUTABLE_TWO_LEG_QUOTE") {
-    const pnl = sx.exit_pnl_btc;
-    const pnlUsd = isNum(sx.exit_pnl_usd) ? sx.exit_pnl_usd : (isNum(pnl) && isNum(spotUsd) ? pnl * spotUsd : null);
-    const usdPart = isNum(pnlUsd)
-      ? `（约 ${pnlUsd > 0 ? "+" : pnlUsd < 0 ? "−" : ""}${usd(Math.abs(pnlUsd))} 美元${isNum(spotUsd) ? `，冻结现货 ${usd(spotUsd)} USD` : ""}）`
-      : (isNum(spotUsd) ? `（冻结现货 ${usd(spotUsd)} USD）` : "");
-    const shortBuy = q.short_buy_btc ?? q.short_buyback_ask_btc;
-    const longSale = q.long_sale_btc ?? q.long_sale_bid_btc;
-    const closeDebit = q.close_debit_btc ?? q.debit_btc;
-    const entryAfterFee = entry.entry_after_fee_btc ?? entry.net_credit_after_entry_fee_btc;
-    const shortTs = q.short_ts_ms ?? q.exchange_times_ms?.short;
-    const longTs = q.long_ts_ms ?? q.exchange_times_ms?.long;
-    const legSkew = isNum(q.leg_skew_ms) ? q.leg_skew_ms
-      : (isNum(shortTs) && isNum(longTs) ? Math.abs(shortTs - longTs) : null);
-    const quoteTs = q.valuation_ts_ms
-      ?? (isNum(shortTs) && isNum(longTs) ? Math.max(shortTs, longTs) : (shortTs ?? longTs));
-    const ageAtRevoke = isNum(q.age_at_revoke_ms) ? q.age_at_revoke_ms
-      : (isNum(exitAt) && isNum(quoteTs) ? Math.max(0, exitAt - quoteTs) : null);
-    const detailParts = [
-      `买回短腿（Ask） ${btcText(shortBuy, 6)}`,
-      `卖出保护腿（Bid） ${btcText(longSale, 6)}`,
-      `双腿平仓借记 ${btcText(closeDebit, 6)}`,
-      `平仓费 ${btcText(q.close_fee_btc, 6)}`,
-      isNum(entryAfterFee) ? `入场扣费后信用 ${btcText(entryAfterFee, 6)}` : null,
-      isNum(legSkew) ? `两腿时差 ${legSkew} ms` : null,
-      `报价时钟 ${clock(quoteTs)} vs 撤销时钟 ${clock(exitAt)}`,
-      isNum(ageAtRevoke) ? `报价距撤销 ${Math.round(ageAtRevoke / 1000)} 秒` : null,
-      (sx.historical_compat_closure || sx.historical_compat) ? "历史兼容收敛补建终态" : null,
-    ].filter(Boolean).join("；");
-    return h("div", { class: `ld-result${isNum(pnl) ? (pnl >= 0 ? " ok" : " bad") : ""}` },
-      h("b", { text: "影子模拟双腿退出估值（非实盘成交）" }),
-      h("span", { class: "num", text: `${signedBtc(pnl, 6)}${usdPart}` }),
-      h("span", { class: "ld-cap", text: `退出时刻 ${clock(exitAt)} · 已冻结终态` }),
-      h("small", { text: detailParts }));
-  }
-
-  if (tier === "INDICATIVE_MARK_ONLY") {
-    const ind = sx.indicative_exit_pnl_btc;
-    const indUsd = isNum(sx.indicative_exit_pnl_usd) ? sx.indicative_exit_pnl_usd
-      : (isNum(ind) && isNum(spotUsd) ? ind * spotUsd : null);
-    const usdPart = isNum(indUsd)
-      ? `（约 ${indUsd > 0 ? "+" : indUsd < 0 ? "−" : ""}${usd(Math.abs(indUsd))} 美元${isNum(spotUsd) ? `，现货 ${usd(spotUsd)} USD` : ""}）`
-      : "";
-    const shortMark = q.short_mark_btc ?? sx.indicative_marks?.short_mark_btc;
-    const longMark = q.long_mark_btc ?? sx.indicative_marks?.long_mark_btc;
-    const markAsof = q.mark_asof_ms ?? sx.indicative_marks?.asof_ms ?? q.valuation_ts_ms;
-    const detailParts = [
-      isNum(shortMark) || isNum(longMark)
-        ? `短腿标记价 ${btcText(shortMark, 6)}，保护腿标记价 ${btcText(longMark, 6)}${isNum(markAsof) ? `（标记时钟 ${clock(markAsof)}）` : ""}`
-        : null,
-      `双腿可执行报价缺口：${gapsText || "缺少完整双腿可成交盘口"}`,
-      "仅作指示性标记参考，不构成可执行退出成交或实盘盈亏。",
-    ].filter(Boolean).join("；");
-    return h("div", { class: "ld-result" },
-      h("b", { text: "影子退出（指示性标记估值 · 非可执行报价）" }),
-      h("span", { class: "num", text: `指示性净盈亏（非成交）：${signedBtc(ind, 6)}${usdPart}` }),
-      h("span", { class: "ld-cap", text: `退出时刻 ${clock(exitAt)} · 无可执行退出盈亏` }),
-      h("small", { text: detailParts }));
-  }
-
-  const ref = sx.last_indicative_reference;
-  const wrap = h("div", { class: "ld-shadow-exit-wrap" },
-    h("div", { class: "ld-result" },
-      h("b", { text: "影子退出，退出价/收益暂不可核实（UNPRICED）" }),
-      h("span", { class: "ld-cap", text: `退出时刻 ${clock(exitAt)} · 退出净盈亏：不可核实` }),
-      h("small", { text: [
-        `缺口原因：${gapsText || "撤销时无可用双腿报价"}`,
-        `保留保护腿${contract.long_instrument ? `（${contract.long_instrument}）` : ""}，未虚构平仓成交盈亏`,
-        (sx.historical_compat_closure || sx.historical_compat) ? "历史兼容收敛补建终态" : null,
-      ].filter(Boolean).join("；") })));
-  if (ref && typeof ref === "object") {
-    wrap.append(h("p", {
-      class: "muted small num",
-      text: `撤销前最后有效指示值（非退出成交价）：${clock(ref.asof_ms)} · 现货 ${isNum(ref.spot_usd) ? usd(ref.spot_usd) : "—"} USD · 标记浮盈亏 ${isNum(ref.float_pnl_btc) ? signedBtc(ref.float_pnl_btc, 6) : "—"}`,
-    }));
-  }
-  return wrap;
-}
-
 function settlementView(st, c) {
   if (st.status !== "settled") {
     return h("div", { class: "ld-result" }, h("b", { text: "到期结算" }),
@@ -1044,23 +793,8 @@ function pathNowView(pn) {
     m.basis ? h("p", { class: "muted small", text: m.basis }) : null);
 }
 
-// ── lock-time reasons (thesis ledger) and the hold review ─────────
+// ── lock-time reasons (thesis ledger) ────────────────────────────
 const TONE_CLASS = { ok: "ok", warn: "warn", bad: "bad", muted: "skip" };
-const HOLD_BLOCK_CN = {
-  v22_legacy_path_retired: "AI 盘中持仓复核已退役（现由 M1 机械止损与 TP85 托管）",
-  ai_shadow_hold_review_unified: "AI 盘中持仓复核已退役（历史记录可在牌手审计查看）",
-  manual_review_service_not_configured: "模型复核未配置",
-  lock_not_active: "锁定已结束",
-  hold_review_inflight: "复核进行中",
-  hold_review_cooldown: "刚复核过",
-  hold_review_too_early: "锁定不足 15 分钟，过程太短",
-};
-const HOLD_FAIL_CN = {
-  ERROR: "复核出错，未完成",
-  INVALID_RESPONSE: "模型回答未通过校验，未采用",
-  CALL_FAILED: "模型调用失败",
-  BUDGET_EXHAUSTED: "今日模型额度已用完",
-};
 
 // Only the reasons with evidence (buffer, breakeven, compensation) are lock-time reasons; Gamma,
 // anchor and flow are background (C/X readings, docs/opus/23 §1.1). Ledgers without roles read
@@ -1087,7 +821,7 @@ export function splitTheses(led) {
 
 /** The lock-time reasons, each judged by fixed rules at every sample: what was assumed,
  * where it stands now, and what happened in between (lowest point, time in a worse state). */
-export function ledgerView(led, hold, { session, busy, onHoldReview, aiShadow = false } = {}) {
+export function ledgerView(led, _hold = null, _opts = {}) {
   const box = h("div", { class: "ledger" });
   if (!led || led.status !== "OK") {
     box.append(h("p", { class: "muted small", text: led?.status === "NO_SAMPLES" ? "还没有采样。" : "依据暂不可用。" }));
@@ -1129,50 +863,6 @@ export function ledgerView(led, hold, { session, busy, onHoldReview, aiShadow = 
     h("ul", { class: "small" }, ...rules.map((x) => h("li", { text: `${x.label_cn}：${x.rule_cn}` }))),
     h("p", { class: "small", text: `${p.note_cn || ""} 数值依据回到更好状态需多越过 10%。` })));
 
-  if (hold) box.append(holdView(led, hold, { session, busy, onHoldReview, aiShadow }));
-  return box;
-}
-
-function holdView(led, hold, { session, busy, onHoldReview, aiShadow = false }) {
-  const box = h("div", { class: "hold" });
-  box.append(h("h6", { text: "持有中复核（模型解读）" }));
-  const last = hold.last;
-  const reasons = hold.reasons || [];
-  const unified = Boolean(aiShadow || reasons.includes("ai_shadow_hold_review_unified"));
-  if (last && last.answer) {
-    const a = last.answer;
-    const byId = Object.fromEntries((led.theses || []).map((x) => [x.id, x.label_cn]));
-    box.append(h("p", { class: "hold-sum", text: a.summary }));
-    if ((a.points || []).length) box.append(h("ul", { class: "hold-points" },
-      ...a.points.map((pt) => h("li", {}, h("b", { text: `${byId[pt.thesis_id] || pt.thesis_id}：` }), pt.text))));
-    if ((a.watch || []).length) box.append(h("div", { class: "hold-watch" }, h("span", { class: "muted small", text: "到期前盯住" }),
-      h("ul", {}, ...a.watch.map((w) => h("li", { text: w })))));
-    const moved = isNum(last.ledger_at_ms) && isNum(get(led, "coverage.latest_ms")) && led.coverage.latest_ms - last.ledger_at_ms > 10 * 60000;
-    box.append(h("p", { class: "muted small", text: `基于 ${clock(last.ledger_at_ms)} 的依据，${clock(last.finished_at_ms)} 生成。${moved ? "之后依据已有更新。" : ""}只解读上面的判定，不改判、不给概率或交易建议。` }));
-  } else if (reasons.includes("lock_not_active")) {
-    box.append(h("p", { class: "muted small", text: "锁定已结束；持有中复核只用于仍在追踪的锁定。" }));
-  } else if (!unified) {
-    box.append(h("p", { class: "muted small", text: "还没有复核。复核让模型用几句话说明上面的依据现在怎样、到期前要盯什么，每次消耗 1 次模型额度。" }));
-  }
-  const failed = hold.last_failed;
-  if (failed && (!last || (failed.finished_at_ms || 0) > (last.finished_at_ms || 0))) {
-    box.append(h("p", { class: "muted small", text: `${clock(failed.finished_at_ms)} 的复核：${HOLD_FAIL_CN[failed.status] || "未完成"}。` }));
-  }
-  const retired = Boolean(reasons.includes("v22_legacy_path_retired") || unified);
-  if (retired) {
-    box.append(h("p", { class: "muted small ld-ai-unified-note", text: "AI 盘中持仓复核已退役；持仓期间由机械 M1 止损与 TP85 止盈管理，历史复核记录保留在「每日交割卷宗与 AI 牌手审计」供只读查阅。" }));
-    return box;
-  }
-  if (reasons.includes("lock_not_active")) return box;
-  const why = !session ? "登录后可复核" : busy ? "复核中…（约半分钟）"
-    : reasons.includes("hold_review_too_early") ? `锁定满 15 分钟后可复核（还差约 ${Math.max(1, Math.ceil((hold.history_needed_ms || 0) / 60000))} 分钟）`
-    : reasons.includes("hold_review_cooldown") ? `${Math.max(1, Math.ceil((hold.cooldown_remaining_ms || 0) / 60000))} 分钟后可再次复核`
-    : reasons.map((r) => HOLD_BLOCK_CN[r] || "暂不可用").join("、");
-  const enabled = session && !busy && hold.enabled;
-  box.append(h("div", { class: "hold-act" },
-    h("button", { class: "btn", type: "button", disabled: !enabled, onclick: () => onHoldReview && onHoldReview(),
-      text: last ? "重新复核" : "请求持有中复核" }),
-    !enabled && why ? h("span", { class: "muted small", text: ` ${why}` }) : null));
   return box;
 }
 
@@ -1461,7 +1151,7 @@ export function contextRow(r, extra = {}) {
 }
 
 /** Static payout at expiry for the locked book: x = settlement price, y = net BTC. */
-function payoffChart({ side, ks, kl, qty = 1, net, be, t0Spot, t1Spot, settle }) {
+function payoffChart({ side, ks, kl, qty = 1, net, be, t0Spot, t1Spot, settle, isLive = false }) {
   const wrap = h("div", { class: "payoff" });
   if (![ks, kl, net].every(isNum)) { wrap.append(h("p", { class: "muted small", text: "锁定时信用缺失，无法画出到期赔付。" })); return wrap; }
   const W = 560, H = 150, PL = 56, PR = 12, PT = 30, PB = 22;
@@ -1503,7 +1193,7 @@ function payoffChart({ side, ks, kl, qty = 1, net, be, t0Spot, t1Spot, settle })
   };
   mark(ks, `短腿 ${usd(ks)}`, "pm strike", false);
   mark(kl, `保护腿 ${usd(kl)}`, "pm strike", false);
-  mark(t0Spot, "锁定时价格", "pm t0", true);
+  mark(t0Spot, isLive ? "入场价格" : "锁定时价格", "pm t0", true);
   if (isNum(t1Spot) && Math.abs(t1Spot - (t0Spot || 0)) > (hi - lo) * 0.01) mark(t1Spot, "最新价格", "pm t1", true);
   mark(be, "盈亏平衡", "pm be", true);
   mark(settle, "交割价", "pm settle", true);
@@ -1626,7 +1316,7 @@ export function processView(series, c, { be }) {
 
   // lane 3: state strips
   const strips = [
-    ["FMZ 门（参）", (p) => (p.space_gate_state === "STRUCTURE_ELIGIBLE" ? "var(--ok)" : p.space_gate_state ? "var(--warn)" : null)],
+    ["空间评估（参）", (p) => (p.space_gate_state === "STRUCTURE_ELIGIBLE" ? "var(--ok)" : p.space_gate_state ? "var(--warn)" : null)],
     ["主动成交", (p) => {
       if (p.flow_ready === false || !p.flow_direction) return null;
       const sgn = FLOW_SIGN[p.flow_direction];
@@ -1672,7 +1362,7 @@ export function processView(series, c, { be }) {
     tip.textContent = [mdhm.format(new Date(T(p))),
       `现价 ${usd(p.spot_usd)}，短腿距离 ${signedPct(p.short_distance_pct)}`,
       isNum(p.float_pnl_btc) ? `浮动盈亏 ${signedBtc(p.float_pnl_btc)}，剩余可赚 ${btcText(p.remaining_credit_btc)}` : "浮动盈亏无法计算（早期样本已精简或缺标记价）",
-      `FMZ 空间门${gate}（仅参考），${p.flow_ready === false ? "主动成交未就绪" : FLOW_DIR_CN[p.flow_direction] || "主动成交方向不明"}`].join("\n");
+      `信号空间评估${gate}（仅参考），${p.flow_ready === false ? "主动成交未就绪" : FLOW_DIR_CN[p.flow_direction] || "主动成交方向不明"}`].join("\n");
     tip.hidden = false;
     tip.style.left = `${Math.min(box.width - 230, Math.max(0, ev.clientX - box.left + 12))}px`;
     tip.style.top = `${ev.clientY - box.top + 12}px`;
@@ -1685,7 +1375,7 @@ export function processView(series, c, { be }) {
     `${pts.length} 个点${series.thinned ? "（已均匀抽样显示）" : ""}`,
     isNum(med) ? `实测采样间隔中位数 ${dur(med)}` : null,
     (series.gaps || []).length ? `红色刻度为采样缺口（${series.gaps.length} 次）` : null,
-    "状态条只记读数：FMZ 原生门绿为放行、琥珀为关闭（只作参考，不是准入）；主动成交蓝为买方占优、深灰为卖方占优、浅灰为均衡；Gamma 蓝为正、紫为负、琥珀为过渡；空白为缺数据",
+    "状态条只记读数：空间评估绿为放行、琥珀为关闭（只作参考，不是准入）；主动成交蓝为买方占优、深灰为卖方占优、浅灰为均衡；Gamma 蓝为正、紫为负、琥珀为过渡；空白为缺数据",
   ].filter(Boolean).join("；") + "。" }));
   return wrap;
 }

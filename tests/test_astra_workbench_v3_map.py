@@ -103,3 +103,61 @@ def test_profile_carries_this_expiry_top_strikes_walls_and_max_pain():
     v = view()
     del v["expiry_gamma"]
     assert model(v)["profile"] is None
+
+
+def test_map_model_retains_continuity_zones_and_never_marks_live():
+    v = view()
+    put_cont = {
+        "side": "put",
+        "status": "error",
+        "snapshot": None,
+        "formal_evidence_eligible": False,
+        "live_lock_eligible": False,
+        "display_continuity": {
+            "mode": "previous_cycle",
+            "is_previous_cycle": True,
+            "expired": True,
+            "expiry_ms": 1_793_000_000_000,
+            "expiry_token": "27OCT26",
+            "updated_at_ms": 1_792_990_000_000,
+            "age_ms": 10_000,
+            "upstream_code": "deribit_rate_limited",
+            "snapshot": {
+                "contract": {
+                    "side": "put",
+                    "short_instrument": "BTC-27OCT26-80000-P",
+                    "long_instrument": "BTC-27OCT26-78000-P",
+                    "short_strike_usd": 80000,
+                    "long_strike_usd": 78000,
+                    "width_usd": 2000,
+                    "expiry_ms": 1_793_000_000_000,
+                },
+                "market": {"reference_price_usd": 80500.0, "valuation_ts_ms": 1_792_990_000_000},
+                "economics": {"visible_credit_btc": 0.002, "net_credit_after_fee_btc": 0.0018},
+                "liability": {"breakeven_usd": [79850.0]},
+                "fee": {"amount_btc": 0.0002},
+            },
+            "discovery": {"short_delta": -0.24, "short_delta_target_abs": 0.24},
+        },
+    }
+    out = run(
+        """(() => {
+        const sm = M.sideModel(p.v, p.cand);
+        const mm = M.mapModel(p.v, { put: sm, call: null });
+        return {
+          snapIsNull: sm.snap === null,
+          isContinuity: sm.isContinuity,
+          formalEligible: sm.formalEligible,
+          liveLockEligible: sm.liveLockEligible,
+          mapPut: mm.sides.put || null,
+          expiry: mm.expiry || null,
+        };
+        })()""",
+        {"v": v, "cand": put_cont},
+    )
+    assert out["snapIsNull"] is True
+    assert out["isContinuity"] is True
+    assert out["formalEligible"] is False and out["liveLockEligible"] is False
+    assert out["mapPut"]["short"] == 80000 and out["mapPut"]["long"] == 78000
+    assert out["mapPut"]["continuity"]["isPreviousCycle"] is True
+    assert out["expiry"]["expiry"] == "27OCT26"

@@ -1,5 +1,5 @@
 // Five core elements of the market, plus slow background: the fact layer.
-// Readings come from the FMZ producer's own models (TMV, CVD, M-DIE, macro)
+// Readings come from the server-native signal producer (TMV, CVD, M-DIE, macro)
 // and the MAP background. They are stated as readings with their basis, never
 // as verdicts: no favourable / unfavourable, no tailwind / headwind, no good or
 // bad colours (docs/opus/23 §1.1; the research behind it is 16, 17 and 20).
@@ -76,7 +76,7 @@ export function coreFactors(view, spot) {
       row("最近墙位", nearUp.length || nearDown.length
         ? `上 ${nearUp.length ? usd(Math.min(...nearUp)) : "—"}，下 ${nearDown.length ? usd(Math.max(...nearDown)) : "—"}` : null),
     ],
-    note: `空间结构只作评价，不作准入（2026-10-13 起）。锚点评分衡量现价被翻转位锚住的程度（越高越贴近）。${nativeState ? `FMZ 原生空间门此刻${nativeState === "STRUCTURE_ELIGIBLE" ? "放行" : `关闭${nativeWhy.length ? `（${nativeWhy.join("、")}）` : ""}`}，仅作参考。` : ""}空间不提供方向。`,
+    note: `空间结构只作评价，不作准入（2026-10-13 起）。锚点评分衡量现价被翻转位锚住的程度（越高越贴近）。${nativeState ? `信号核心空间评估此刻${nativeState === "STRUCTURE_ELIGIBLE" ? "放行" : `关闭${nativeWhy.length ? `（${nativeWhy.join("、")}）` : ""}`}，仅作参考。` : ""}空间不提供方向。`,
     missing: !gate.state,
   };
 
@@ -133,7 +133,7 @@ export function coreFactors(view, spot) {
     note: (comb.data_ready && flowDir && isNum(f4.cvd_sum) && isNum(f12.cvd_sum)
       && sign(f4.cvd_sum) === sign(f12.cvd_sum) && sign(f4.cvd_sum) !== 0
       && (flowDir.includes("bull") ? -1 : flowDir.includes("bear") ? 1 : 0) === sign(f4.cvd_sum))
-      ? "标题是 FMZ 的综合判定（含更短窗口与强度），与下方 4h/12h 净额方向相反；以原始净额核对。"
+      ? "标题是信号核心的综合判定（含更短窗口与强度），与下方 4h/12h 净额方向相反；以原始净额核对。"
       : "永续主动成交净额与同窗价格变化，只列数；与量价路径同源，不作方向证据。",
     missing: !comb.data_ready && !isNum(f4.coverage_hours),
   };
@@ -166,8 +166,8 @@ export function coreFactors(view, spot) {
   // and GEX has no dealer sign, so nothing here is called favourable or not (17 §3.4, §7.2).
   const lines = ["put", "call"].map((side) => {
     const cand = (view.candidates || []).find((c) => c.side === side);
-    const sp = cand?.spatial_position;
-    const em = get(cand, "readings.expected_move") || null;
+    const sp = cand?.spatial_position || cand?.display_continuity?.spatial_position;
+    const em = get(cand, "readings.expected_move") || get(cand, "display_continuity.readings.expected_move") || null;
     const usable = sp && !sp.error;
     if (!usable && !em) return null;
     const moves = isNum(em?.distance_in_moves) ? em.distance_in_moves : isNum(sp?.distance_in_moves) ? sp.distance_in_moves : null;
@@ -218,7 +218,7 @@ export function backgroundItems(view, spot) {
   const fund = vp.funding || {};
   const fm = get(bg, "financing.metrics.funding") || {};
   const settled = fm.window_24h || fm.previous_24h || {};
-  items.push({ group: "derivs", title: "资金费", source: "Binance BTCUSDT 永续：最新费率（FMZ 实时读取）与 24 小时已结算记录（地图数据服务）", state: get(fund, "semantics.fee_bias_cn") || null,
+  items.push({ group: "derivs", title: "资金费", source: "Binance BTCUSDT 永续：最新费率（信号服务实时读取）与 24 小时已结算记录（地图数据服务）", state: get(fund, "semantics.fee_bias_cn") || null,
     rows: [row("最新费率", isNum(fund.last_rate) ? `${signed(fund.last_rate * 100, 4)}%` : null,
         isNum(fund.last_rate) ? diverging(fund.last_rate, 0.0001) : null),
       row("24h 实际结算", isNum(settled.settled_rate_sum) ? `${signed(settled.settled_rate_sum * 100, 4)}%（${settled.settled_count} 次）` : null,

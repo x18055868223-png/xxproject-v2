@@ -208,10 +208,13 @@ def test_invariant_3_workbench_isolation_and_frontend_untouched() -> None:
         "deploy/astra_workbench_v3/api.js",
         "deploy/astra_workbench_v3/app.js",
         "deploy/astra_workbench_v3/execution.js",
+        "deploy/astra_workbench_v3/factors.js",
         "deploy/astra_workbench_v3/format.js",
         "deploy/astra_workbench_v3/glossary.js",
         "deploy/astra_workbench_v3/index.html",
         "deploy/astra_workbench_v3/locks.js",
+        "deploy/astra_workbench_v3/map.js",
+        "deploy/astra_workbench_v3/model.js",
         "deploy/astra_workbench_v3/player-audit.js",
         "deploy/astra_workbench_v3/styles.css",
     }

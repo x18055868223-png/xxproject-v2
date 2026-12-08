@@ -715,15 +715,11 @@ function renderEpisode(m) {
   // AI player: initial underwriting verdict only (V2.3.1 retired active intraday AI hold review).
   const dec = ep.decision || {};
   const decAt = dec.decided_at_ms ?? (isNum(ep.decided_at_ms) && ep.decided_at_ms > 0 ? ep.decided_at_ms : null);
-  const rev = ep.latest_review || null;
   const aiMain = [h("span", { class: "drow-v", text: "Accept（初始承保）" }),
     isNum(decAt) ? h("span", { class: "muted small num", text: clock(decAt) }) : null];
   if (ep.exit_latched && ep.exit_latch_reason === "AI_REVOKE") {
     aiMain.push(h("span", { class: "drow-v bad-text", text: "→ 历史 REVOKE" }),
       isNum(ep.exit_started_at_ms) ? h("span", { class: "muted small num", text: clock(ep.exit_started_at_ms) }) : null);
-  } else if (rev?.action) {
-    aiMain.push(h("span", { class: "chip", text: `历史复核 ${rev.action}（只读）` }),
-      isNum(rev.at_ms) ? h("span", { class: "muted small num", text: ago(rev.at_ms, m.refNow) }) : null);
   }
   const revokeDiffExit = ep.cashflow_settled === true && ep.exit_latched && ep.exit_latch_reason === "AI_REVOKE"
     && ep.actual_exit_reason && ep.actual_exit_reason !== "AI_REVOKE_EXIT";
@@ -922,7 +918,7 @@ function renderLockedUnfilled(m) {
 
 function renderMore(status, m) {
   const ep = m.ep;
-  const det = h("details", { class: "exec-more" }, h("summary", { text: ep ? "实盘账本、影子参照与原始编号" : "原始编号" }));
+  const det = h("details", { class: "exec-more" }, h("summary", { text: ep ? "实盘账本与原始编号" : "原始编号" }));
   const inner = h("div", { class: "exec-more-body" });
   if (ep) {
     const e = ep.ledger?.entry || {}, a = ep.ledger?.accounting || {};
@@ -952,11 +948,11 @@ function renderMore(status, m) {
     );
     inner.append(h("section", { class: "exec-book real" }, h("h4", { text: "实盘账本 · 交易所成交与流水" }), kv(bookRows)));
     const sh = ep.shadow_counterfactual;
-    const tier = sh?.valuation_tier ? (VALUATION_TIER_CN[sh.valuation_tier] || String(sh.valuation_tier)) : "未知";
-    inner.append(h("section", { class: "exec-book shadow" }, h("h4", { text: "影子参照 · 研究对比，不是实盘流水" }),
-      sh && typeof sh === "object" && Object.keys(sh).length
-        ? kv([["影子退出盈亏", fmtDec(sh.shadow_exit_pnl_btc ?? sh.exit_pnl_btc ?? sh.indicative_exit_pnl_btc ?? sh.pnl_btc, "BTC")], ["估值层级", tier]])
-        : h("p", { class: "muted small", text: "这一局暂无影子对照。" })));
+    if (sh && typeof sh === "object" && Object.keys(sh).length) {
+      const tier = sh.valuation_tier ? (VALUATION_TIER_CN[sh.valuation_tier] || String(sh.valuation_tier)) : "未知";
+      inner.append(h("section", { class: "exec-book shadow" }, h("h4", { text: "影子参照 · 研究对比，不是实盘流水" }),
+        kv([["影子退出盈亏", fmtDec(sh.shadow_exit_pnl_btc ?? sh.exit_pnl_btc ?? sh.indicative_exit_pnl_btc ?? sh.pnl_btc, "BTC")], ["估值层级", tier]])));
+    }
   }
   inner.append(h("pre", { class: "exec-trace-pre", text: JSON.stringify({
     schema: status.schema, mode: status.mode, health: status.health, subaccount_id: status.subaccount_id,
