@@ -719,6 +719,7 @@ class ExecConfig:
     entry_window_ms: int = 60_000
     es_rescue_window_ms: int = 20_000
     initial_qty_btc: Decimal = Decimal("0.1")
+    max_authorized_qty_btc: Decimal = Decimal("5.0")
     max_entry_slice_btc: Decimal = Decimal("0.1")
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
     max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0100")
@@ -956,6 +957,34 @@ class ExchangeFacts:
             object.__setattr__(self, "margin_model", "PM" if self.portfolio_margining_enabled else "SM")
 
 
+MAX_CONFIGURABLE_QTY_BTC = Decimal("5.0")
+QTY_STEP_BTC = Decimal("0.1")
+
+
+def resolve_configured_qty_btc(
+    raw_qty: Any,
+    *,
+    default: Decimal = Decimal("0.1"),
+    max_qty: Decimal = MAX_CONFIGURABLE_QTY_BTC,
+    step_btc: Decimal = QTY_STEP_BTC,
+) -> Decimal:
+    """Resolve and fail-closed validate the authoritative configured order quantity (ASTRA_EXEC_MAX_QTY_BTC)."""
+    if raw_qty is None or (isinstance(raw_qty, str) and not raw_qty.strip()):
+        qty = default
+    else:
+        try:
+            qty = D(raw_qty)
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise ValueError(f"INVALID_CONFIGURED_QTY_BTC:value={raw_qty!r}") from exc
+    if not qty.is_finite() or qty <= ZERO or qty > max_qty:
+        raise ValueError(f"INVALID_CONFIGURED_QTY_BTC:value={raw_qty!r}:allowed=(0,{dec_str(max_qty)}]")
+    if step_btc > ZERO and (qty % step_btc) != ZERO:
+        raise ValueError(
+            f"INVALID_CONFIGURED_QTY_STEP_BTC:value={dec_str(qty)}:step={dec_str(step_btc)}"
+        )
+    return qty
+
+
 def is_designated_mainnet_spm_single_episode_scope(
     *,
     mode: str,
@@ -966,7 +995,7 @@ def is_designated_mainnet_spm_single_episode_scope(
     max_qty_btc: Decimal,
     config: ExecConfig,
 ) -> bool:
-    """Return True only for designated Mainnet main-account S:PM 0.1 BTC single-episode controlled trials."""
+    """Return True for designated Mainnet main-account S:PM single-episode execution within configured sizing bounds."""
     sub_norm = str(subaccount_id or "").strip()
     return (
         mode == "LIVE"
@@ -977,9 +1006,9 @@ def is_designated_mainnet_spm_single_episode_scope(
         and bool(facts.portfolio_margining_enabled)
         and str(facts.margin_model or "").strip().lower() == "segregated_pm"
         and int(config.max_active_episodes) == 1
-        and config.initial_qty_btc <= Decimal("0.1")
-        and max_qty_btc <= Decimal("0.1")
-        and target_qty_btc <= Decimal("0.1")
+        and ZERO < config.initial_qty_btc <= config.max_authorized_qty_btc
+        and ZERO < max_qty_btc <= config.initial_qty_btc
+        and ZERO < target_qty_btc <= max_qty_btc
     )
 
 

@@ -860,3 +860,126 @@ def test_v231_workbench_display_continuity_and_boundary(tmp_path: Path) -> None:
         dc = c["display_continuity"]
         assert dc["mode"] == "previous_cycle" and dc["is_previous_cycle"] is True and dc["expired"] is True
         assert dc["expiry_token"]
+
+
+def test_authoritative_order_qty_config_scaling_and_spm_scope(tmp_path: Path) -> None:
+    """ASTRA_EXEC_MAX_QTY_BTC is the single authoritative sizing entry point with fail-closed bounds and Mainnet S:PM scaling."""
+    from tools import astra_exec_contracts_v1 as contracts
+    from tools import astra_exec_store_v1 as exec_store
+    from tools import astra_execution_coordinator_v1 as coord_mod
+    from tests import test_astra_exec_p2_integration as p2
+
+    # 1. Fail-closed validation on resolve_configured_qty_btc
+    assert contracts.resolve_configured_qty_btc(None) == Decimal("0.1")
+    assert contracts.resolve_configured_qty_btc("") == Decimal("0.1")
+    assert contracts.resolve_configured_qty_btc("0.2") == Decimal("0.2")
+    assert contracts.resolve_configured_qty_btc("0.5") == Decimal("0.5")
+    assert contracts.resolve_configured_qty_btc("5.0") == Decimal("5.0")
+    for bad in ("0", "-0.1", "0.15", "5.1", "10", "NaN", "abc"):
+        with pytest.raises(ValueError):
+            contracts.resolve_configured_qty_btc(bad)
+
+    # 2. Mainnet segregated_pm scope scales cleanly with configured_qty up to max_authorized_qty_btc
+    facts_spm = contracts.ExchangeFacts(
+        asof_ms=1_796_700_000_000,
+        server_time_ms=1_796_700_000_000,
+        spot_usd=Decimal("47500"),
+        account_type="main",
+        portfolio_margining_enabled=True,
+        margin_model="segregated_pm",
+        balance_btc=Decimal("0.015"),
+        equity_btc=Decimal("0.015"),
+        available_funds_btc=Decimal("0.015"),
+        initial_margin_btc=Decimal("0"),
+        maintenance_margin_btc=Decimal("0"),
+        positions=(),
+        open_orders=(),
+        open_orders_complete=True,
+        history_complete=True,
+        recent_orders_by_label={},
+        recent_trades=(),
+        tx_logs=(),
+        tx_logs_complete=True,
+        short_book=None,
+        long_book=None,
+        short_spec=None,
+        long_spec=None,
+    )
+    cfg_02 = contracts.ExecConfig(initial_qty_btc=Decimal("0.2"))
+    assert contracts.is_designated_mainnet_spm_single_episode_scope(
+        mode="LIVE",
+        subaccount_id="284895",
+        allow_main_account=True,
+        facts=facts_spm,
+        target_qty_btc=Decimal("0.2"),
+        max_qty_btc=Decimal("0.2"),
+        config=cfg_02,
+    ) is True
+    # Exceeding configured ceiling or max_authorized_qty_btc fails closed (reverts to fixed floor)
+    assert contracts.is_designated_mainnet_spm_single_episode_scope(
+        mode="LIVE",
+        subaccount_id="284895",
+        allow_main_account=True,
+        facts=facts_spm,
+        target_qty_btc=Decimal("0.3"),
+        max_qty_btc=Decimal("0.2"),
+        config=cfg_02,
+    ) is False
+    assert contracts.is_designated_mainnet_spm_single_episode_scope(
+        mode="LIVE",
+        subaccount_id="284895",
+        allow_main_account=True,
+        facts=facts_spm,
+        target_qty_btc=Decimal("6.0"),
+        max_qty_btc=Decimal("6.0"),
+        config=contracts.ExecConfig(initial_qty_btc=Decimal("6.0")),
+    ) is False
+
+    # 3. End-to-end startup_init + capital_policy ceiling + 0.2 BTC dynamic PM scope on Mainnet S:PM
+    venue, adp, _ = p2._make_live_spm_wire_adapter(balance_btc=Decimal("0.015"))
+    st = exec_store.ExecutionStore(tmp_path / "exec_02.sqlite")
+    status_path = tmp_path / "public_status.json"
+    dos_root = tmp_path / "dossiers"
+    dos_root.mkdir(parents=True, exist_ok=True)
+    try:
+        coord = coord_mod.ExecutionCoordinator(
+            mode="LIVE",
+            env_tag="live",
+            subaccount_id="900001",
+            allow_main_account=True,
+            store=st,
+            adapter=adp,
+            status_path=status_path,
+            dossier_root=dos_root,
+            config=cfg_02,
+        )
+        coord.startup_init(
+            initial_entry_armed=True,
+            initial_max_qty_btc=Decimal("0.2"),
+            now_ms=venue.server_time_ms,
+        )
+        auth = st.get_capital_auth()
+        assert auth.entry_armed is True
+        assert auth.max_qty_btc == Decimal("0.2")
+        pub = json.loads(status_path.read_text(encoding="utf-8"))
+        assert pub["capital_policy"]["max_qty_btc"] == "0.2"
+        assert pub["capital_policy"]["configured_qty_btc"] == "0.2"
+        assert pub["capital_policy"]["max_entry_slice_btc"] == "0.1"
+        assert pub["account"]["candidate_min_cash_fixed_floor_applied"] is False
+
+        # Runtime API cannot exceed configured ceiling (0.3 > 0.2), but can scale down (0.1 <= 0.2)
+        with pytest.raises(ValueError, match="max_qty_exceeds_configured_qty:0.2"):
+            coord.handle_capital_policy(
+                {"entry_armed": True, "max_qty_btc": "0.3", "operator": "op"},
+                now_ms=venue.server_time_ms + 1000,
+                run_tick_after=False,
+            )
+        down = coord.handle_capital_policy(
+            {"entry_armed": True, "max_qty_btc": "0.1", "operator": "op"},
+            now_ms=venue.server_time_ms + 2000,
+            run_tick_after=False,
+        )
+        assert down["ok"] is True and st.get_capital_auth().max_qty_btc == Decimal("0.1")
+    finally:
+        coord.close_evidence()
+        st.close()

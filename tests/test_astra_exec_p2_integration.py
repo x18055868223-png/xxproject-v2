@@ -4034,19 +4034,23 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
     for case_name, kw, max_qty in (
         ("subaccount", {"acct_type": "subaccount", "allow_main_account": False}, "0.1"),
         ("cross_pm", {"margin_model": "cross_pm"}, "0.1"),
-        ("qty_0_2", {}, "0.2"),
+        ("qty_over_ceiling", {}, "5.1"),
         ("testnet", {"mode": "TESTNET", "base_url": "https://test.deribit.com", "acct_type": "subaccount", "allow_main_account": False}, "0.1"),
     ):
         sub_dir = tmp_path / f"scope_{case_name}"
         sub_dir.mkdir()
-        bal_s = D("0.015") if max_qty == "0.2" else D("0.0065")
+        bal_s = D("0.30") if max_qty == "5.1" else D("0.0065")
         v_s, adp_s, _ = _make_live_spm_wire_adapter(balance_btc=bal_s, **kw)
         dos_s = sub_dir / "dos"
         _build_nov29_dossier(dos_s, v_s)
         st_s = store.ExecutionStore(sub_dir / "s.sqlite3")
         try:
             mode_s = str(kw.get("mode", "LIVE"))
-            cfg_s = contracts.ExecConfig(initial_qty_btc=D(max_qty), max_entry_slice_btc=D(max_qty))
+            cfg_s = contracts.ExecConfig(
+                initial_qty_btc=D(max_qty),
+                max_entry_slice_btc=D(max_qty),
+                max_authorized_qty_btc=D("5.0"),
+            )
             c_s = coord_mod.ExecutionCoordinator(
                 mode=mode_s,
                 env_tag="tn" if mode_s == "TESTNET" else "live",
@@ -4059,16 +4063,19 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
                 config=cfg_s,
             )
             c_s.startup_init(now_ms=v_s.server_time_ms)
-            c_s.handle_capital_policy(
-                {"entry_armed": True, "budget_cap_btc": str(bal_s), "max_qty_btc": max_qty, "operator": "op"},
-                now_ms=v_s.server_time_ms,
-                run_tick_after=False,
-            )
+            if max_qty == "5.1":
+                st_s.set_capital_policy(entry_armed=True, budget_cap_btc=bal_s, max_qty_btc=D(max_qty), operator="op", now_ms=v_s.server_time_ms)
+            else:
+                c_s.handle_capital_policy(
+                    {"entry_armed": True, "budget_cap_btc": str(bal_s), "max_qty_btc": max_qty, "operator": "op"},
+                    now_ms=v_s.server_time_ms,
+                    run_tick_after=False,
+                )
             tick_s = c_s.run_tick(now_ms=v_s.server_time_ms)
             assert c_s._last_reject_reason == "BALANCE_BELOW_CANDIDATE_MIN_CASH", case_name
             assert st_s.get_active_episode() is None, case_name
             assert tick_s["account"]["candidate_min_cash_fixed_floor_applied"] is True, case_name
-            expected_floor = "0.03" if max_qty == "0.2" else "0.015"
+            expected_floor = "0.765" if max_qty == "5.1" else "0.015"
             assert tick_s["account"]["candidate_min_cash_btc"] == expected_floor, case_name
         finally:
             st_s.close()

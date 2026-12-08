@@ -67,6 +67,7 @@ if __package__:
         matches_episode_future,
         opt_dec,
         quant_qty,
+        resolve_configured_qty_btc,
         short_mark_from_book,
         sweep_ask_price,
     )
@@ -121,6 +122,7 @@ else:
         matches_episode_future,
         opt_dec,
         quant_qty,
+        resolve_configured_qty_btc,
         short_mark_from_book,
         sweep_ask_price,
     )
@@ -6309,6 +6311,8 @@ class ExecutionCoordinator:
                 "pnl_settled_btc": dec_str(pnl_settled),
                 "grant_baseline_pnl_btc": dec_str(auth.grant_baseline_pnl_btc),
                 "max_qty_btc": dec_str(auth.max_qty_btc),
+                "configured_qty_btc": dec_str(self.config.initial_qty_btc),
+                "max_entry_slice_btc": dec_str(self.config.max_entry_slice_btc),
                 "max_active_episodes": self.config.max_active_episodes,
                 "min_net_credit_per_btc": dec_str(self.config.min_net_credit_per_btc),
                 "max_zero_rec_ep_unit_btc": dec_str(self.config.max_zero_rec_ep_unit_btc),
@@ -6597,8 +6601,10 @@ class ExecutionCoordinator:
                     if not self.writes_permitted_by_mode() or self._pending_exit_all > 0 or self._pending_disarm_entry > 0:
                         disabled, reason = self.store.writes_disabled()
                         raise ValueError(f"writes_not_permitted:mode={self.mode}:disabled={disabled}:{reason or ''}")
-                    if new_qty != self.config.initial_qty_btc:
-                        raise ValueError(f"initial_phase_fixed_qty_required:{dec_str(self.config.initial_qty_btc)}")
+                    if new_qty > self.config.initial_qty_btc or new_qty > self.config.max_authorized_qty_btc:
+                        raise ValueError(
+                            f"max_qty_exceeds_configured_qty:{dec_str(min(self.config.initial_qty_btc, self.config.max_authorized_qty_btc))}"
+                        )
 
                 if not disarm:
                     self._leave_control_op(disarm_entry=False)
@@ -7482,6 +7488,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_main_account=args.allow_main_account,
         read_only_token_file=ro_tok_path,
     )
+    configured_qty = resolve_configured_qty_btc(args.max_qty_btc)
+    explicit_qty_given = args.max_qty_btc is not None and bool(str(args.max_qty_btc).strip())
+    coord_config = ExecConfig(initial_qty_btc=configured_qty)
     store = ExecutionStore(args.db)
     try:
         coord = ExecutionCoordinator(
@@ -7493,9 +7502,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             adapter=adapter,
             status_path=args.status_path,
             dossier_root=args.dossier_root,
+            config=coord_config,
         )
         init_armed = None if args.entry_armed is None else (args.entry_armed == "1")
-        init_qty = opt_dec(args.max_qty_btc)
+        init_qty = configured_qty if explicit_qty_given else None
         coord.startup_init(
             initial_entry_armed=init_armed,
             initial_max_qty_btc=init_qty,
