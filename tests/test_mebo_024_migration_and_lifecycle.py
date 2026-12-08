@@ -295,21 +295,24 @@ def test_discovery_024_core_tiebreak_monthly_grid_single_side_and_override() -> 
     assert tie_res["candidates"]["put"]["candidate"]["short_instrument"] == "BTC-8DEC26-45000-P"
     assert tie_res["candidates"]["call"]["candidate"]["short_instrument"] == "BTC-8DEC26-49000-C"
 
-    # Strict OTM + $1,000 monthly grid skips strike without exact $2,000 wing; week/month accepted
+    # Strict OTM + $1,000 monthly grid uses Delta-first flexible width (2000 -> 2500 -> 1500):
+    # 46500 (delta=-0.24) lacks 44500 (-$2k) so expands to 44000 (-$2.5k); week/month accepted
     monthly = [
         {**disc_rel._opt(44000, "put", expiry=exp_month, label="25DEC26", delta=-0.11, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
         {**disc_rel._opt(46000, "put", expiry=exp_month, label="25DEC26", delta=-0.31, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
-        # 46500 has NO 44500 wing on $1k grid so must skip even though delta=-0.24
+        # 46500 has NO 44500 wing (-$2k), but HAS 44000 (-$2.5k) -> Delta priority selects 46500/44000 ($2,500)
         {**disc_rel._opt(46500, "put", expiry=exp_month, label="25DEC26", delta=-0.24, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
         {**disc_rel._opt(47000, "put", expiry=exp_month, label="25DEC26", delta=-0.42, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
         # Strict OTM guard: 47500 Put >= spot 47265.42 cannot be short even if paired
         {**disc_rel._opt(47500, "put", expiry=exp_month, label="25DEC26", delta=-0.48, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
-        # Call missing any 2k wing -> proven single-side market absence with full delta pool
+        # Call missing any allowed wing (2000/2500/1500) -> proven single-side market absence with full delta pool
         {**disc_rel._opt(49000, "call", expiry=exp_month, label="25DEC26", delta=0.24, obs_ms=LIVE_NOW_MS), "settlement_period": "month"},
     ]
     m_res = discovery.discover(monthly, float(LIVE_SPOT_USD), LIVE_NOW_MS, target_hours=428.0)
     assert m_res["candidates"]["put"]["status"] == "candidate"
-    assert m_res["candidates"]["put"]["candidate"]["short_instrument"] == "BTC-25DEC26-46000-P"
+    assert m_res["candidates"]["put"]["candidate"]["short_instrument"] == "BTC-25DEC26-46500-P"
+    assert m_res["candidates"]["put"]["candidate"]["long_instrument"] == "BTC-25DEC26-44000-P"
+    assert m_res["candidates"]["put"]["width_usd"] == pytest.approx(2500.0)
     assert m_res["candidates"]["call"]["status"] == "gap"
     assert m_res["candidates"]["call"]["delta_population"]["total_qualified"] == 0
     # Paired wing present but short |delta| > 0.50 -> complete=True, verified_eligible=0 (MARKET_SINGLE_SIDE_ONLY proof)

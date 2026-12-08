@@ -765,17 +765,25 @@ def _v(frame: Mapping[str, Any], g: Mapping[str, Any], steps: Mapping[str, Any],
 
 
 def _contract_lines(d1: Mapping[str, Any], g: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """D1 as one line: the liability zone, the worst shape and the time left; a width other than
-    the usual 2,000 USD is flagged."""
+    """D1 as one line: the liability zone, the worst shape and the time left; flexible widths are
+    noted neutrally while widths outside the allowed ladder are flagged."""
     by = {l.get("k"): l.get("v") for l in d1.get("lines") or [] if isinstance(l, Mapping)}
     if not {"方向", "责任区"} <= set(by):          # a failed D1: its own lines
         return [_src(l, "D1") for l in d1.get("lines") or [] if isinstance(l, Mapping)]
     width = abs(g["short"] - g["long"]) if g["short"] is not None and g["long"] is not None else None
-    odd = width is not None and abs(width - unsuitable.STANDARD_WIDTH_USD) > 0.5
+    is_std = width is not None and abs(width - unsuitable.STANDARD_WIDTH_USD) <= 0.5
+    is_allowed = width is not None and any(abs(width - w) <= 0.5 for w in unsuitable.ALLOWED_WIDTHS_USD)
     text = f"{by['方向']}；责任区 {by['责任区']}；最坏形状：{by.get('最坏形状') or '—'}；剩余 {by.get('剩余') or '—'}"
-    if odd:
-        text += f"；宽度不是常用的 {_usd(unsuitable.STANDARD_WIDTH_USD)} 美元"
-    return [_src(_line("合约", text, "warn" if odd else ""), "D1")]
+    tone = ""
+    if width is not None and not is_std:
+        if is_allowed:
+            kind = "外扩" if width > unsuitable.STANDARD_WIDTH_USD else "内缩"
+            text += f"；弹性保护腿宽度 {_usd(width)} 美元（{kind}）"
+        else:
+            allowed_txt = " / ".join(_usd(w) for w in unsuitable.ALLOWED_WIDTHS_USD)
+            text += f"；宽度不在允许档位（{allowed_txt} 美元）"
+            tone = "warn"
+    return [_src(_line("合约", text, tone), "D1")]
 
 
 def _r(frame: Mapping[str, Any], g: Mapping[str, Any], steps: Mapping[str, Any]) -> dict[str, Any]:

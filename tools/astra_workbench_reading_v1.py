@@ -133,14 +133,14 @@ def workbench_page(reading):
             primary = [
                 e for e in entries
                 if isinstance(e, dict) and isinstance(e.get("scope"), dict)
-                and e["scope"].get("capture_contract") == "complete_delta_population@1"
+                and e["scope"].get("capture_contract") == _discovery.DEFAULT_CAPTURE_CONTRACT
                 and isinstance(e["scope"].get("delta_target"), (int, float))
                 and not isinstance(e["scope"].get("delta_target"), bool)
                 and abs(float(e["scope"]["delta_target"]) - _discovery.DEFAULT_SHORT_DELTA_TARGET_ABS) <= 1e-6
             ]
             has_contract_entry = any(
                 isinstance(e, dict) and isinstance(e.get("scope"), dict)
-                and e["scope"].get("capture_contract") == "complete_delta_population@1"
+                and e["scope"].get("capture_contract") == _discovery.DEFAULT_CAPTURE_CONTRACT
                 for e in entries
             )
             if primary:

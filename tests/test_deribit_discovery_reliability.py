@@ -86,11 +86,11 @@ def _book_payload(name: str, now_ms: int, delta: float, index_price: float = 100
         "state": "open",
         "timestamp": now_ms - 100,
         "index_price": index_price,
-        "mark_price": 0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.004,
+        "mark_price": 0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C", "-105000-C")) else 0.004,
         "mark_iv": 52.0,
         "greeks": {"delta": delta, "gamma": 0.0001, "vega": 10.0, "theta": -200.0, "rho": -0.3},
-        "bids": [[0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.004, 2.0]],
-        "asks": [[0.014 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C")) else 0.005, 2.0]],
+        "bids": [[0.012 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C", "-105000-C")) else 0.004, 2.0]],
+        "asks": [[0.014 if name.endswith(("-97000-P", "-103000-C", "-96000-P", "-104000-C", "-105000-C")) else 0.005, 2.0]],
     }
 
 
@@ -1573,7 +1573,7 @@ def test_nov26_27nov26_46_call_strikes_tail_pruning_and_zero_delta_cache():
         delta_cache_put=lambda n, entry: cache_store.__setitem__(n, dict(entry)),
     )
     call_wire_1 = [n for n in wire_books if n.endswith("-C")]
-    assert len(call_wire_1) == 11 and len(call_wire_1) <= 12
+    assert len(call_wire_1) == 12 and len(call_wire_1) <= 12
     assert res1["capture_state"] == "COMPLETE"
     call1 = res1["candidates"]["call"]
     put1 = res1["candidates"]["put"]
@@ -1607,7 +1607,7 @@ def test_nov26_27nov26_46_call_strikes_tail_pruning_and_zero_delta_cache():
     assert res2["capture_state"] == "COMPLETE"
     assert res2["candidates"]["call"]["candidate"]["short_instrument"] == "BTC-27NOV26-61000-C"
     assert res2["data_identity"]["delta_capture"]["wire_requests_total"] == 0
-    assert res2["data_identity"]["delta_capture"]["cache_hits"] == 15  # 11 Call + 4 Put
+    assert res2["data_identity"]["delta_capture"]["cache_hits"] == 16  # 12 Call + 4 Put
 
     # Direct discover() even with ultra-low delta_target_abs never selects a zero-delta worthless wing
     direct_rows = []

@@ -23,10 +23,91 @@ SCHEMA = "astra_underwriting_discovery@2.0.0"
 DERIBIT_BASE_URL = "https://www.deribit.com/api/v2"
 TARGET_HOURS = 24.0
 DEFAULT_WIDTH_USD = 2_000.0
+DEFAULT_ALLOWED_WIDTHS_USD: tuple[float, ...] = (2_000.0, 2_500.0, 1_500.0)
+DEFAULT_CAPTURE_CONTRACT = "complete_delta_population@2"
+DEFAULT_MAX_QUOTE_PROBES = 6
 DEFAULT_QUANTITY_BTC = 1.0
 DEFAULT_SHORT_DELTA_TARGET_ABS = 0.24
 DEFAULT_SHORT_DELTA_MAX_ABS = 0.5
 DEFAULT_DELTA_MAX_AGE_MS = 300_000
+
+_TRANSIENT_QUOTE_GAP_CODES = frozenset({
+    "local_receipt_missing",
+    "local_receipt_outside_freshness",
+    "short_book_missing",
+    "long_book_missing",
+    "short_book_timestamp_missing",
+    "long_book_timestamp_missing",
+    "short_receipt_missing",
+    "long_receipt_missing",
+    "short_book_stale_or_future",
+    "long_book_stale_or_future",
+    "leg_book_time_skew",
+    "leg_index_mismatch",
+    "leg_index_missing",
+    "short_book_instrument_mismatch",
+    "long_book_instrument_mismatch",
+})
+_SHORT_LEG_DISQUALIFIER_CODES = frozenset({
+    "short_depth_insufficient",
+    "short_book_not_open",
+    "short_crossed_book",
+})
+_LONG_LEG_DISQUALIFIER_CODES = frozenset({
+    "long_depth_insufficient",
+    "long_book_not_open",
+    "long_crossed_book",
+})
+
+
+def resolve_allowed_widths_usd(
+    width_usd: float = DEFAULT_WIDTH_USD,
+    allowed_widths_usd: Sequence[float] | None = None,
+) -> tuple[float, ...]:
+    """Return priority-ordered positive widths; default 2000 uses (2000, 2500, 1500)."""
+    base = _number("width_usd", width_usd, positive=True)
+    if allowed_widths_usd is not None:
+        raw_list = list(allowed_widths_usd)
+        if not raw_list:
+            raise ValueError("allowed_widths_usd must be non-empty")
+        out: list[float] = []
+        for idx, item in enumerate(raw_list):
+            val = _number(f"allowed_widths_usd[{idx}]", item, positive=True)
+            if not any(math.isclose(val, existing, rel_tol=0, abs_tol=1e-9) for existing in out):
+                out.append(val)
+        return tuple(out)
+    if math.isclose(base, DEFAULT_WIDTH_USD, rel_tol=0, abs_tol=1e-9):
+        return DEFAULT_ALLOWED_WIDTHS_USD
+    return (base,)
+
+
+def _matching_protection_legs(
+    side: str,
+    side_chain: Mapping[float, Mapping[str, Any]],
+    short: Mapping[str, Any],
+    *,
+    quantity_btc: float,
+    allowed_widths: Sequence[float],
+) -> tuple[list[tuple[int, float, Mapping[str, Any]]], list[str]]:
+    """Return [(width_priority_idx, actual_width_usd, long_meta), ...] in priority order."""
+    short_strike = float(short["strike"])
+    matches: list[tuple[int, float, Mapping[str, Any]]] = []
+    reasons: list[str] = []
+    for width_idx, width in enumerate(allowed_widths):
+        long_strike = short_strike - width if side == "put" else short_strike + width
+        long = side_chain.get(long_strike)
+        if long is None:
+            reasons.append(
+                "protection_leg_missing_exact_width"
+                if len(allowed_widths) == 1
+                else "protection_leg_missing_allowed_widths"
+            )
+            continue
+        if quantity_btc + 1e-12 < max(short["min_trade_amount"], long["min_trade_amount"]):
+            reasons.append("quantity_below_min_trade")
+            continue
+        matches.append((width_idx, abs(short_strike - float(long["strike"])), long))
+    return matches, reasons
 
 _NAME_RE = re.compile(r"BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?)-([PC])")
 _MONTHS = {name: index for index, name in enumerate(
@@ -339,18 +420,37 @@ def _candidate(side: str, short: Mapping[str, Any], long: Mapping[str, Any],
                quantity_btc: float, width_usd: float, index_price: float,
                remaining_hours: float, delta: Mapping[str, Any],
                delta_target_abs: float, delta_max_abs: float, *,
-               delta_population: Mapping[str, Any] | None = None) -> dict[str, Any]:
+               delta_population: Mapping[str, Any] | None = None,
+               standard_width_usd: float = DEFAULT_WIDTH_USD,
+               allowed_widths_usd: Sequence[float] = DEFAULT_ALLOWED_WIDTHS_USD,
+               width_rank: int = 1,
+               ranked_candidates: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    actual_width = abs(float(short["strike"]) - float(long["strike"]))
     candidate = {"short_instrument": short["instrument_name"],
                  "long_instrument": long["instrument_name"],
                  "quantity_btc": quantity_btc,
                  "exit_policy": "hold_to_expiry"}
+    selection_basis = (
+        "short_abs_delta_closest_to_target_with_flexible_width_priority"
+        if len(allowed_widths_usd) > 1
+        else "short_abs_delta_closest_to_target_with_exact_width_and_abs_delta_lte_max"
+    )
     out = {"status": "candidate", "side": side, "candidate": candidate,
            "metadata": {"short": dict(short), "long": dict(long)},
            "expiry_ms": short["expiration_timestamp"],
            "remaining_hours": remaining_hours,
            "short_strike_usd": short["strike"],
            "long_strike_usd": long["strike"],
-           "width_usd": width_usd,
+           "width_usd": actual_width,
+           "width_policy": {
+               "standard_width_usd": float(standard_width_usd),
+               "allowed_widths_usd": [float(w) for w in allowed_widths_usd],
+               "selected_width_usd": actual_width,
+               "width_rank": int(width_rank),
+               "is_standard_width": math.isclose(actual_width, float(standard_width_usd), rel_tol=0, abs_tol=1e-6),
+               "fallback_applied": False,
+               "rejected_candidates": [],
+           },
            "strict_otm_reference_price_usd": index_price,
            "short_delta": delta["delta"],
            "short_abs_delta": delta["abs_delta"],
@@ -358,9 +458,11 @@ def _candidate(side: str, short: Mapping[str, Any], long: Mapping[str, Any],
            "short_delta_source": delta["source"],
            "short_delta_target_abs": delta_target_abs,
            "short_delta_max_abs": delta_max_abs,
-           "selection_basis": "short_abs_delta_closest_to_target_with_exact_width_and_abs_delta_lte_max",
+           "selection_basis": selection_basis,
            "gap_reasons": [],
            "execution_allowed": False}
+    if ranked_candidates is not None:
+        out["ranked_candidates"] = [dict(item) for item in ranked_candidates]
     if delta_population is not None:
         out["delta_population"] = dict(delta_population)
     return out
@@ -371,7 +473,9 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
                    quantity_btc: float, width_usd: float, captured_ts_ms: int,
                    delta_target_abs: float, delta_max_abs: float,
                    delta_max_age_ms: int,
+                   allowed_widths_usd: Sequence[float] | None = None,
                    failed_names: set[str] | frozenset[str] = frozenset()) -> dict[str, Any]:
+    allowed_widths = resolve_allowed_widths_usd(width_usd, allowed_widths_usd)
     side_chain = by_side.get(side, {})
     empty_pop = {"total_qualified": 0, "verified_eligible": 0, "verified_above_max": 0,
                  "verified_far_otm_zero": 0, "pruned_far_otm_count": 0, "pruned_far_otm_tail": [],
@@ -382,11 +486,9 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
                     short_delta_target_abs=delta_target_abs)
     if side == "put":
         short_strikes = [strike for strike in side_chain if strike < index_price]
-        target_long_strike = lambda strike: strike - width_usd
         missing_reason = "short_put_strict_otm_missing"
     else:
         short_strikes = [strike for strike in side_chain if strike > index_price]
-        target_long_strike = lambda strike: strike + width_usd
         missing_reason = "short_call_strict_otm_missing"
     if not short_strikes:
         return _gap(side, [missing_reason], expiry_ms=selected_expiry_ms,
@@ -399,18 +501,21 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
     pruned_far_otm_tail: list[str] = []
     verified_above_max = 0
     verified_far_otm_zero = 0
-    choices: list[tuple[float, float, float, float, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]] = []
+    verified_eligible_shorts = 0
+    choices: list[tuple[float, float, float, float, int, float, Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]] = []
     qualified_count = 0
-    tracker = _SideTailTracker(index_price=index_price, width_usd=width_usd)
+    tracker = _SideTailTracker(index_price=index_price, width_usd=max(allowed_widths))
     for short_strike in short_strikes:
         short = side_chain[short_strike]
-        long_strike = target_long_strike(short_strike)
-        long = side_chain.get(long_strike)
-        if long is None:
-            rejected_reasons.append("protection_leg_missing_exact_width")
-            continue
-        if quantity_btc + 1e-12 < max(short["min_trade_amount"], long["min_trade_amount"]):
-            rejected_reasons.append("quantity_below_min_trade")
+        matches, match_reasons = _matching_protection_legs(
+            side,
+            side_chain,
+            short,
+            quantity_btc=quantity_btc,
+            allowed_widths=allowed_widths,
+        )
+        if not matches:
+            rejected_reasons.extend(match_reasons)
             continue
         qualified_count += 1
         if tracker.pruned:
@@ -437,14 +542,25 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
             verified_far_otm_zero += 1
             continue
         assert delta is not None
-        # Tie order: closest to requested |delta|, then more conservative lower
-        # |delta|, then closer-to-index strike, then numeric strike for stability.
-        choices.append((abs(delta["abs_delta"] - delta_target_abs), delta["abs_delta"],
-                        abs(short_strike - index_price), short_strike, short, long, delta))
+        verified_eligible_shorts += 1
+        # Delta-first priority: closest |delta| to target, then lower |delta| on tie,
+        # then closer-to-index strike, then numeric strike, then width priority (2000 -> 2500 -> 1500).
+        for width_idx, actual_width, long in matches:
+            choices.append((
+                abs(delta["abs_delta"] - delta_target_abs),
+                delta["abs_delta"],
+                abs(short_strike - index_price),
+                short_strike,
+                width_idx,
+                actual_width,
+                short,
+                long,
+                delta,
+            ))
     complete = (not unacquired and not delta_missing_or_invalid and qualified_count > 0)
     population = {
         "total_qualified": qualified_count,
-        "verified_eligible": len(choices),
+        "verified_eligible": verified_eligible_shorts,
         "verified_above_max": verified_above_max,
         "verified_far_otm_zero": verified_far_otm_zero,
         "pruned_far_otm_count": len(pruned_far_otm_tail),
@@ -467,15 +583,344 @@ def _discover_side(side: str, by_side: Mapping[str, Mapping[float, Mapping[str, 
         return _gap(side, rejected_reasons or ["short_delta_candidate_missing"],
                     expiry_ms=selected_expiry_ms, remaining_hours=remaining_hours,
                     delta_population=population, short_delta_target_abs=delta_target_abs)
-    _, _, _, _, short, long, delta = min(choices, key=lambda item: item[:4])
-    return _candidate(side, short, long, quantity_btc, width_usd, index_price,
+    choices.sort(key=lambda item: item[:5])
+    ranked_candidates = [
+        {
+            "short_instrument": s["instrument_name"],
+            "long_instrument": l["instrument_name"],
+            "short_strike_usd": s["strike"],
+            "long_strike_usd": l["strike"],
+            "width_usd": aw,
+            "width_rank": w_idx + 1,
+            "short_delta": d["delta"],
+            "short_abs_delta": d["abs_delta"],
+            "short_delta_observed_at_ms": d["observed_at_ms"],
+            "short_delta_source": d["source"],
+            "quantity_btc": quantity_btc,
+        }
+        for _, _, _, _, w_idx, aw, s, l, d in choices
+    ]
+    _, _, _, _, win_width_idx, win_width, short, long, delta = choices[0]
+    return _candidate(side, short, long, quantity_btc, win_width, index_price,
                       remaining_hours, delta, delta_target_abs, delta_max_abs,
-                      delta_population=population)
+                      delta_population=population,
+                      standard_width_usd=width_usd,
+                      allowed_widths_usd=allowed_widths,
+                      width_rank=win_width_idx + 1,
+                      ranked_candidates=ranked_candidates)
+
+
+def classify_snapshot_qualification(
+    snapshot: Mapping[str, Any],
+    capture_gaps: Sequence[str] = (),
+) -> tuple[str, list[str], bool]:
+    """Classify one evaluated snapshot for pre-deal candidate selection.
+
+    Returns ``(verdict, reasons, short_leg_failed)`` where verdict is:
+    - ``"qualified"``: valid synchronized quote, sufficient depth, positive net credit, valid fee.
+    - ``"transient"``: stale/skewed quote, index mismatch, or capture gap (NEVER silently fall back).
+    - ``"disqualified"``: genuine liquidity/spec/credit/fee disqualifier (safe to fall back).
+    """
+    gaps = [str(g) for g in (capture_gaps or ()) if g]
+    if gaps:
+        return "transient", gaps, False
+    quote = ((snapshot.get("market") or {}).get("quote") or {}) if isinstance(snapshot, Mapping) else {}
+    quote_gaps = [str(g) for g in (quote.get("gap_reasons") or ()) if g]
+    transient_hits = [g for g in quote_gaps if g in _TRANSIENT_QUOTE_GAP_CODES]
+    if transient_hits:
+        return "transient", sorted(set(transient_hits)), False
+    disq: list[str] = []
+    short_failed = False
+    for g in quote_gaps:
+        if g in _SHORT_LEG_DISQUALIFIER_CODES:
+            short_failed = True
+            disq.append(g)
+        elif g in _LONG_LEG_DISQUALIFIER_CODES:
+            disq.append(g)
+        else:
+            # Unknown quote gap fails closed as transient so plumbing issues never silently downgrade width.
+            return "transient", [g], False
+    if disq:
+        return "disqualified", sorted(set(disq)), short_failed
+    credit = quote.get("credit_btc")
+    if not isinstance(credit, (int, float)) or isinstance(credit, bool) or not math.isfinite(float(credit)) or float(credit) <= 0:
+        return "disqualified", ["non_positive_visible_credit"], False
+    fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
+    econ = snapshot.get("economics") if isinstance(snapshot.get("economics"), Mapping) else {}
+    fee_btc: float | None = None
+    net_btc: float | None = None
+    if fee.get("amount_btc") is not None:
+        try:
+            fee_btc = float(fee["amount_btc"])
+            net_btc = float(econ["net_credit_after_fee_btc"]) if econ.get("net_credit_after_fee_btc") is not None else float(credit) - fee_btc
+        except (TypeError, ValueError):
+            fee_btc = net_btc = None
+    elif fee.get("delivery_fee_status") == "conditional_itm" and fee.get("entry_fee_btc") is not None:
+        try:
+            fee_btc = float(fee["entry_fee_btc"])
+            net_btc = float(econ["net_credit_after_entry_fee_btc"]) if econ.get("net_credit_after_entry_fee_btc") is not None else float(credit) - fee_btc
+        except (TypeError, ValueError):
+            fee_btc = net_btc = None
+    if fee_btc is None or not math.isfinite(fee_btc):
+        fee_gaps = [str(g) for g in (fee.get("gap_reasons") or ()) if g]
+        return "disqualified", sorted(set(fee_gaps or ["fee_unknown"])), False
+    if net_btc is None or not math.isfinite(net_btc) or net_btc <= 0:
+        return "disqualified", ["non_positive_net_credit"], False
+    return "qualified", [], False
+
+
+def apply_ranked_candidate(
+    candidate_info: Mapping[str, Any],
+    entry: Mapping[str, Any],
+    *,
+    payload_metadata: Mapping[str, Any] | None = None,
+    rejected_candidates: Sequence[Mapping[str, Any]] = (),
+    all_ranked_disqualified: bool = False,
+    fallback_applied: bool | None = None,
+) -> dict[str, Any]:
+    """Return a copy of side discovery dict synced to the actually selected (short, long) entry."""
+    updated = dict(candidate_info)
+    raw_short_s = entry.get("short_strike_usd") if entry.get("short_strike_usd") is not None else candidate_info.get("short_strike_usd")
+    raw_long_s = entry.get("long_strike_usd") if entry.get("long_strike_usd") is not None else candidate_info.get("long_strike_usd")
+    short_strike = float(raw_short_s) if raw_short_s is not None else None
+    long_strike = float(raw_long_s) if raw_long_s is not None else None
+    actual_width = (
+        abs(short_strike - long_strike)
+        if short_strike is not None and long_strike is not None
+        else (float(entry["width_usd"]) if entry.get("width_usd") is not None else candidate_info.get("width_usd"))
+    )
+    updated["candidate"] = {
+        "short_instrument": str(entry["short_instrument"]),
+        "long_instrument": str(entry["long_instrument"]),
+        "quantity_btc": float(entry["quantity_btc"]),
+        "exit_policy": "hold_to_expiry",
+    }
+    if isinstance(payload_metadata, Mapping) and isinstance(payload_metadata.get("short"), Mapping) and isinstance(payload_metadata.get("long"), Mapping):
+        updated["metadata"] = {
+            "short": dict(payload_metadata["short"]),
+            "long": dict(payload_metadata["long"]),
+        }
+    if short_strike is not None:
+        updated["short_strike_usd"] = short_strike
+    if long_strike is not None:
+        updated["long_strike_usd"] = long_strike
+    if actual_width is not None:
+        updated["width_usd"] = actual_width
+    if "short_delta" in entry:
+        updated["short_delta"] = entry["short_delta"]
+    if "short_abs_delta" in entry:
+        updated["short_abs_delta"] = entry["short_abs_delta"]
+    if "short_delta_observed_at_ms" in entry:
+        updated["short_delta_observed_at_ms"] = entry["short_delta_observed_at_ms"]
+    if "short_delta_source" in entry:
+        updated["short_delta_source"] = entry["short_delta_source"]
+    prev_policy = dict(candidate_info.get("width_policy") or {}) if isinstance(candidate_info.get("width_policy"), Mapping) else {}
+    std_w = float(prev_policy.get("standard_width_usd") or DEFAULT_WIDTH_USD)
+    allowed_w = list(prev_policy.get("allowed_widths_usd") or DEFAULT_ALLOWED_WIDTHS_USD)
+    eff_fallback = (
+        bool(fallback_applied)
+        if fallback_applied is not None
+        else (bool(rejected_candidates) and not all_ranked_disqualified)
+    )
+    updated["width_policy"] = {
+        "standard_width_usd": std_w,
+        "allowed_widths_usd": allowed_w,
+        "selected_width_usd": actual_width,
+        "width_rank": int(entry.get("width_rank") or prev_policy.get("width_rank") or 1),
+        "is_standard_width": (actual_width is not None and math.isclose(actual_width, std_w, rel_tol=0, abs_tol=1e-6)),
+        "fallback_applied": eff_fallback,
+        "rejected_candidates": [dict(r) for r in rejected_candidates],
+        **({"all_ranked_disqualified": True} if all_ranked_disqualified else {}),
+    }
+    return updated
+
+
+def select_qualified_candidate(
+    candidate_info: Mapping[str, Any],
+    *,
+    evaluate_entry: Callable[[Mapping[str, Any]], tuple[dict[str, Any], dict[str, Any], list[str]]],
+    allow_fallback: bool = True,
+    max_probes: int = DEFAULT_MAX_QUOTE_PROBES,
+) -> dict[str, Any]:
+    """Shared lazy on-demand quote qualification across ranked (short, width) candidates.
+
+    - Probes the top-ranked candidate first (0 extra API calls when #1 passes).
+    - Propagates any exception from ``evaluate_entry`` immediately (429 / timeout / API error never triggers fallback).
+    - Stops immediately on transient quote issues (stale / skew / capture_gaps) without downgrading width/short.
+    - Advances only on genuine liquidity/spec/credit/fee disqualifiers; skips remaining widths of a short leg
+      when the short leg itself fails depth/book checks.
+    """
+    raw_ranked = candidate_info.get("ranked_candidates")
+    if allow_fallback and isinstance(raw_ranked, Sequence) and not isinstance(raw_ranked, (str, bytes)) and len(raw_ranked) > 0:
+        ladder = [dict(r) for r in raw_ranked if isinstance(r, Mapping)]
+    else:
+        cand = candidate_info.get("candidate") if isinstance(candidate_info.get("candidate"), Mapping) else {}
+        short_s = candidate_info.get("short_strike_usd") if candidate_info.get("short_strike_usd") is not None else cand.get("short_strike_usd")
+        long_s = candidate_info.get("long_strike_usd") if candidate_info.get("long_strike_usd") is not None else cand.get("long_strike_usd")
+        ladder = [{
+            "short_instrument": cand.get("short_instrument"),
+            "long_instrument": cand.get("long_instrument"),
+            "short_strike_usd": short_s,
+            "long_strike_usd": long_s,
+            "width_usd": abs(float(short_s) - float(long_s)) if short_s is not None and long_s is not None else candidate_info.get("width_usd"),
+            "width_rank": (candidate_info.get("width_policy") or {}).get("width_rank", 1) if isinstance(candidate_info.get("width_policy"), Mapping) else 1,
+            "short_delta": candidate_info.get("short_delta"),
+            "short_abs_delta": candidate_info.get("short_abs_delta"),
+            "short_delta_observed_at_ms": candidate_info.get("short_delta_observed_at_ms"),
+            "short_delta_source": candidate_info.get("short_delta_source"),
+            "quantity_btc": cand.get("quantity_btc", DEFAULT_QUANTITY_BTC),
+        }]
+    if not allow_fallback:
+        ladder = ladder[:1]
+
+    rejected: list[dict[str, Any]] = []
+    failed_shorts: set[str] = set()
+    first_result: tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str]] | None = None
+    probes = 0
+    probe_limit = max(1, int(max_probes))
+    skipped_for_budget = False
+
+    for entry in ladder:
+        short_name = str(entry.get("short_instrument") or "")
+        if short_name in failed_shorts:
+            continue
+        if probes >= probe_limit:
+            skipped_for_budget = True
+            break
+        probes += 1
+        try:
+            payload, snapshot, capture_gaps = evaluate_entry(entry)
+        except ValueError as exc:
+            msg = str(exc)
+            if msg in {"instrument is not open", "quantity is below an instrument minimum"} and allow_fallback:
+                rejected.append({
+                    "short_instrument": short_name,
+                    "long_instrument": str(entry.get("long_instrument") or ""),
+                    "width_usd": entry.get("width_usd"),
+                    "reasons": ["contract_spec_unmet:" + msg.replace(" ", "_")],
+                })
+                continue
+            raise
+        if first_result is None:
+            first_result = (entry, payload, snapshot, list(capture_gaps or []))
+        if not allow_fallback:
+            return {
+                "outcome": "selected",
+                "entry": entry,
+                "payload": payload,
+                "snapshot": snapshot,
+                "capture_gaps": list(capture_gaps or []),
+                "discovery": dict(candidate_info),
+                "rejected_candidates": [],
+                "probes": probes,
+                "probe_budget_exhausted": False,
+            }
+        verdict, reasons, short_failed = classify_snapshot_qualification(snapshot, capture_gaps)
+        if verdict == "qualified":
+            disc_out = (
+                dict(candidate_info)
+                if not rejected and probes == 1
+                else apply_ranked_candidate(
+                    candidate_info,
+                    entry,
+                    payload_metadata=payload.get("metadata"),
+                    rejected_candidates=rejected,
+                )
+            )
+            return {
+                "outcome": "qualified",
+                "entry": entry,
+                "payload": payload,
+                "snapshot": snapshot,
+                "capture_gaps": list(capture_gaps or []),
+                "discovery": disc_out,
+                "rejected_candidates": rejected,
+                "probes": probes,
+                "probe_budget_exhausted": False,
+            }
+        if verdict == "transient":
+            disc_out = (
+                dict(candidate_info)
+                if not rejected and probes == 1
+                else apply_ranked_candidate(
+                    candidate_info,
+                    entry,
+                    payload_metadata=payload.get("metadata"),
+                    rejected_candidates=rejected,
+                )
+            )
+            return {
+                "outcome": "transient",
+                "entry": entry,
+                "payload": payload,
+                "snapshot": snapshot,
+                "capture_gaps": list(capture_gaps or []),
+                "discovery": disc_out,
+                "rejected_candidates": rejected,
+                "reasons": reasons,
+                "probes": probes,
+                "probe_budget_exhausted": False,
+            }
+        # Genuine disqualifier: record and advance.
+        if short_failed and short_name:
+            failed_shorts.add(short_name)
+        rejected.append({
+            "short_instrument": short_name,
+            "long_instrument": str(entry.get("long_instrument") or ""),
+            "width_usd": entry.get("width_usd"),
+            "reasons": reasons,
+        })
+
+    # No candidate qualified (either all ranked candidates genuinely disqualified or probe budget exhausted).
+    if first_result is not None:
+        e0, p0, s0, g0 = first_result
+        disc_out = apply_ranked_candidate(
+            candidate_info,
+            e0,
+            payload_metadata=p0.get("metadata"),
+            rejected_candidates=rejected,
+            all_ranked_disqualified=not skipped_for_budget,
+            fallback_applied=False,
+        )
+        return {
+            "outcome": "probe_budget_exhausted" if skipped_for_budget else "disqualified_all",
+            "entry": e0,
+            "payload": p0,
+            "snapshot": s0,
+            "capture_gaps": g0,
+            "discovery": disc_out,
+            "rejected_candidates": rejected,
+            "reasons": sorted({r for item in rejected for r in item.get("reasons", [])})
+            + (["fallback_probe_budget_exhausted"] if skipped_for_budget else []),
+            "probes": probes,
+            "probe_budget_exhausted": skipped_for_budget,
+        }
+    disc_out = apply_ranked_candidate(
+        candidate_info,
+        ladder[0],
+        rejected_candidates=rejected,
+        all_ranked_disqualified=not skipped_for_budget,
+        fallback_applied=False,
+    )
+    return {
+        "outcome": "probe_budget_exhausted" if skipped_for_budget else "disqualified_all",
+        "entry": ladder[0],
+        "payload": None,
+        "snapshot": None,
+        "capture_gaps": [],
+        "discovery": disc_out,
+        "rejected_candidates": rejected,
+        "reasons": sorted({r for item in rejected for r in item.get("reasons", [])})
+        + (["fallback_probe_budget_exhausted"] if skipped_for_budget else []),
+        "probes": probes,
+        "probe_budget_exhausted": skipped_for_budget,
+    }
 
 
 def discover(instruments: Any, index_price: Any, captured_ts_ms: Any, *,
              quantity_btc: float = DEFAULT_QUANTITY_BTC,
              width_usd: float = DEFAULT_WIDTH_USD,
+             allowed_widths_usd: Sequence[float] | None = None,
              target_hours: float = TARGET_HOURS,
              short_delta_target_abs: float = DEFAULT_SHORT_DELTA_TARGET_ABS,
              short_delta_max_abs: float = DEFAULT_SHORT_DELTA_MAX_ABS,
@@ -488,6 +933,7 @@ def discover(instruments: Any, index_price: Any, captured_ts_ms: Any, *,
     index = _number("index_price", index_price, positive=True)
     quantity = _number("quantity_btc", quantity_btc, positive=True)
     width = _number("width_usd", width_usd, positive=True)
+    allowed_widths = resolve_allowed_widths_usd(width, allowed_widths_usd)
     target_ms = _number("target_hours", target_hours, positive=True) * 3_600_000
     delta_target = _number("short_delta_target_abs", short_delta_target_abs, positive=True)
     delta_max = _number("short_delta_max_abs", short_delta_max_abs, positive=True)
@@ -509,7 +955,8 @@ def discover(instruments: Any, index_price: Any, captured_ts_ms: Any, *,
     if not expiries:
         body = {"captured_ts_ms": captured, "index_price_usd": index,
                 "target_hours": target_hours, "quantity_btc": quantity,
-                "width_usd": width, "short_delta_target_abs": delta_target,
+                "width_usd": width, "allowed_widths_usd": list(allowed_widths),
+                "short_delta_target_abs": delta_target,
                 "short_delta_max_abs": delta_max, "delta_max_age_ms": delta_age,
                 "selected_expiry_ms": None,
                 "remaining_hours": None, "entry_mode": "parallel_read_only_no_side_selection",
@@ -529,19 +976,22 @@ def discover(instruments: Any, index_price: Any, captured_ts_ms: Any, *,
         "put": _discover_side("put", by_side, selected_expiry_ms=selected_expiry,
                               remaining_hours=remaining_hours, index_price=index,
                               quantity_btc=quantity, width_usd=width,
+                              allowed_widths_usd=allowed_widths,
                               captured_ts_ms=captured, delta_target_abs=delta_target,
                               delta_max_abs=delta_max, delta_max_age_ms=delta_age,
                               failed_names=failed_names),
         "call": _discover_side("call", by_side, selected_expiry_ms=selected_expiry,
                                remaining_hours=remaining_hours, index_price=index,
                                quantity_btc=quantity, width_usd=width,
+                               allowed_widths_usd=allowed_widths,
                                captured_ts_ms=captured, delta_target_abs=delta_target,
                                delta_max_abs=delta_max, delta_max_age_ms=delta_age,
                                failed_names=failed_names),
     }
     body = {"captured_ts_ms": captured, "index_price_usd": index,
             "target_hours": target_hours, "quantity_btc": quantity,
-            "width_usd": width, "selected_expiry_ms": selected_expiry,
+            "width_usd": width, "allowed_widths_usd": list(allowed_widths),
+            "selected_expiry_ms": selected_expiry,
             "short_delta_target_abs": delta_target,
             "short_delta_max_abs": delta_max,
             "delta_max_age_ms": delta_age,
@@ -577,11 +1027,13 @@ def _ordered_short_candidates(
     index_price: float,
     quantity_btc: float,
     width_usd: float,
+    allowed_widths_usd: Sequence[float] | None = None,
     start_side: str = "put",
 ) -> tuple[list[str], set[str], dict[str, int], dict[str, list[str]]]:
     """Return side-grouped near-OTM short candidate names with alternating Put/Call priority."""
     if selected_expiry is None:
         return [], set(), {"put": 0, "call": 0}, {"put": [], "call": []}
+    allowed_widths = resolve_allowed_widths_usd(width_usd, allowed_widths_usd)
     valid: list[dict[str, Any]] = []
     for raw in instruments:
         normalized, _ = _normalize(raw, captured)
@@ -595,18 +1047,20 @@ def _ordered_short_candidates(
         side_chain = by_side[side]
         if side == "put":
             short_strikes = [strike for strike in side_chain if strike < index_price]
-            target_long_strike = lambda strike: strike - width_usd
         else:
             short_strikes = [strike for strike in side_chain if strike > index_price]
-            target_long_strike = lambda strike: strike + width_usd
         # Nearest OTM strikes first so priority legs cover the target delta zone early.
         short_strikes.sort(key=lambda strike: (abs(strike - index_price), strike))
         for short_strike in short_strikes:
             short = side_chain[short_strike]
-            long = side_chain.get(target_long_strike(short_strike))
-            if long is None:
-                continue
-            if quantity_btc + 1e-12 < max(short["min_trade_amount"], long["min_trade_amount"]):
+            matches, _ = _matching_protection_legs(
+                side,
+                side_chain,
+                short,
+                quantity_btc=quantity_btc,
+                allowed_widths=allowed_widths,
+            )
+            if not matches:
                 continue
             side_lists[side].append(short["instrument_name"])
     first = "call" if start_side == "call" else "put"
@@ -620,10 +1074,12 @@ def _ordered_short_candidates(
 
 def _delta_short_candidate_names(instruments: list[Any], selected_expiry: int | None, *,
                                  captured: int, index_price: float,
-                                 quantity_btc: float, width_usd: float) -> tuple[set[str], dict[str, Any]]:
+                                 quantity_btc: float, width_usd: float,
+                                 allowed_widths_usd: Sequence[float] | None = None) -> tuple[set[str], dict[str, Any]]:
     _ordered, selected, counts, _side_lists = _ordered_short_candidates(
         instruments, selected_expiry, captured=captured,
         index_price=index_price, quantity_btc=quantity_btc, width_usd=width_usd,
+        allowed_widths_usd=allowed_widths_usd,
     )
     return selected, counts
 
@@ -1151,6 +1607,7 @@ def capture_public_deribit_discovery(
     captured_ts_ms: int | None = None,
     quantity_btc: float = DEFAULT_QUANTITY_BTC,
     width_usd: float = DEFAULT_WIDTH_USD,
+    allowed_widths_usd: Sequence[float] | None = None,
     short_delta_target_abs: float = DEFAULT_SHORT_DELTA_TARGET_ABS,
     transport: Callable | None = None,
     pacer: DeribitPacer | None = None,
@@ -1181,11 +1638,13 @@ def capture_public_deribit_discovery(
     index_price = _number("index_price", index_result.get("index_price"), positive=True)
     quantity = _number("quantity_btc", quantity_btc, positive=True)
     width = _number("width_usd", width_usd, positive=True)
+    allowed_widths = resolve_allowed_widths_usd(width, allowed_widths_usd)
     delta_target = _number("short_delta_target_abs", short_delta_target_abs, positive=True)
     selected_expiry = _selected_expiry(instruments, selection_clock_ms, TARGET_HOURS)
     ordered_names, short_names, short_counts, _side_lists = _ordered_short_candidates(
         instruments, selected_expiry, captured=selection_clock_ms,
         index_price=index_price, quantity_btc=quantity, width_usd=width,
+        allowed_widths_usd=allowed_widths,
         start_side=start_side,
     )
     enriched, delta_identity = _with_public_greeks(
@@ -1204,7 +1663,7 @@ def capture_public_deribit_discovery(
         ordered_names=ordered_names,
         captured_ts_ms=selection_clock_ms,
         index_price=index_price,
-        width_usd=width,
+        width_usd=max(allowed_widths),
         sleep=sleep,
     )
     order_book_receipts = list(delta_identity.get("order_book_received_ms", {}).values())
@@ -1216,6 +1675,7 @@ def capture_public_deribit_discovery(
         capture_completed_ms,
         quantity_btc=quantity,
         width_usd=width,
+        allowed_widths_usd=allowed_widths,
         short_delta_target_abs=delta_target,
         failed_names=failed_names,
     )

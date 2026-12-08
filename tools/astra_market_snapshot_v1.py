@@ -61,6 +61,7 @@ _CAPTURE_ERR_CODES = frozenset({
     "delta_population_capture_incomplete",
     "delta_population_greeks_incomplete",
     "discovery_refresh_error",
+    "fallback_probe_budget_exhausted",
 })
 
 
@@ -187,10 +188,24 @@ def extract_proven_absent_sides_from_view(
             and disc_status.get("upstream_code") is None
             and disc_side_status == "gap"
         )
+        item_width_policy = (
+            (item.get("discovery") or {}).get("width_policy")
+            if isinstance(item, Mapping) and isinstance(item.get("discovery"), Mapping)
+            else None
+        )
+        all_disqualified_complete = (
+            isinstance(d_pop, Mapping)
+            and d_pop.get("complete") is True
+            and isinstance(item_width_policy, Mapping)
+            and item_width_policy.get("all_ranked_disqualified") is True
+            and disc_status.get("upstream_code") is None
+            and item_status == "gap"
+        )
         structural_by_side[side] = structural_no_spread
         market_absent = (
             pop_complete_zero
             or structural_no_spread
+            or all_disqualified_complete
             or (capture_state == "COMPLETE" and disc_side_status != "candidate" and item_status == "gap")
         )
         if market_absent:
@@ -654,7 +669,9 @@ def capture_foreground_deal_cases(
 
     cases_by_side: dict[str, dict[str, Any]] = {}
     candidate_items: list[dict[str, Any]] = []
-    disc_cands = discovered.get("candidates") if isinstance(discovered.get("candidates"), Mapping) else {}
+    discovered = dict(discovered)
+    disc_cands = dict(discovered.get("candidates") or {}) if isinstance(discovered.get("candidates"), Mapping) else {}
+    discovered["candidates"] = disc_cands
 
     for side in ("put", "call"):
         cand_info = disc_cands.get(side)
@@ -686,16 +703,52 @@ def capture_foreground_deal_cases(
             )
             continue
         try:
-            cand_contract = cand_info.get("candidate") if isinstance(cand_info.get("candidate"), Mapping) else {}
-            short_inst = str(cand_contract["short_instrument"])
-            long_inst = str(cand_contract["long_instrument"])
-            payload = public_quote.capture_candidate(
-                short_inst,
-                long_inst,
-                discovery.DEFAULT_QUANTITY_BTC,
-                transport=_make_quote_transport(),
-                clock_ms=eval_now,
+            def _probe_deal_entry(entry: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+                probe_payload = public_quote.capture_candidate(
+                    str(entry["short_instrument"]),
+                    str(entry["long_instrument"]),
+                    float(entry.get("quantity_btc") or discovery.DEFAULT_QUANTITY_BTC),
+                    transport=_make_quote_transport(),
+                    clock_ms=eval_now,
+                )
+                probe_payload["origins"] = ["fixed_round"]
+                probe_snap = underwriting_core.evaluate(probe_payload)
+                return probe_payload, probe_snap, list(probe_payload.get("capture_gaps") or [])
+
+            selected = discovery.select_qualified_candidate(
+                cand_info,
+                evaluate_entry=_probe_deal_entry,
+                allow_fallback=True,
             )
+            eff_cand_info = dict(selected["discovery"])
+            disc_cands[side] = eff_cand_info
+            if selected.get("rejected_candidates"):
+                cap_diag[f"{side}_width_fallback"] = {
+                    "selected_short": (eff_cand_info.get("candidate") or {}).get("short_instrument"),
+                    "selected_long": (eff_cand_info.get("candidate") or {}).get("long_instrument"),
+                    "selected_width_usd": eff_cand_info.get("width_usd"),
+                    "outcome": selected.get("outcome"),
+                    "probes": selected.get("probes"),
+                    "rejected": list(selected.get("rejected_candidates") or []),
+                }
+            if selected["outcome"] in {"disqualified_all", "probe_budget_exhausted"}:
+                reasons = list(selected.get("reasons") or ["all_ranked_candidates_disqualified"])
+                cap_diag[f"{side}_selection_outcome"] = selected["outcome"]
+                candidate_items.append(
+                    {
+                        "side": side,
+                        "status": "gap",
+                        "discovery": eff_cand_info,
+                        "snapshot": None,
+                        "formal_evidence_eligible": False,
+                        "live_lock_eligible": False,
+                        "capture_gaps": ["fallback_probe_budget_exhausted"] if selected["outcome"] == "probe_budget_exhausted" else [],
+                        "review_gate": {"enabled": False, "reasons": reasons},
+                    }
+                )
+                continue
+
+            payload = selected["payload"]
             quote_val_ms = int(payload["market"]["valuation_ts_ms"])
             payload["origins"] = ["fixed_round"]
             if snapshots_jsonl:
@@ -724,7 +777,7 @@ def capture_foreground_deal_cases(
                 "side": side,
                 "status": "snapshot",
                 "snapshot": snapshot,
-                "discovery": dict(cand_info),
+                "discovery": eff_cand_info,
                 "exogenous_events": exog_events,
                 "capture_gaps": list(payload.get("capture_gaps") or []),
                 "formal_evidence_eligible": True,

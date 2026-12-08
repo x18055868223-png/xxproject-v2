@@ -561,7 +561,12 @@ function deck(m, side, blockers) {
     const isYield = upCode === "deribit_budget_yield";
     const isSharedCd = upCode === "deribit_shared_cooldown";
     const isReal429 = upCode === "deribit_rate_limited";
-    const isConfirmedNone = dpComplete && (discSt === "no_eligible_candidate" || discSt === "no_candidate" || m?.candidate?.discovery?.delta_population?.verified_eligible === 0);
+    const isConfirmedNone = dpComplete && (
+      discSt === "no_eligible_candidate"
+      || discSt === "no_candidate"
+      || m?.candidate?.discovery?.delta_population?.verified_eligible === 0
+      || m?.candidate?.discovery?.width_policy?.all_ranked_disqualified === true
+    );
     const badgeTxt = isYield ? "预算让行" : isSharedCd ? "共享冷却" : isReal429 ? "429 限流" : isConfirmedNone ? "无合格候选" : "数据暂缺";
     const explain = isYield
       ? "本地配额预算让行（优先保障核心发牌/执行额度，非交易所 429）。"
@@ -570,7 +575,7 @@ function deck(m, side, blockers) {
         : isReal429
           ? "Deribit 公共接口真实限流（HTTP 429），正在退避恢复。"
           : isConfirmedNone
-            ? "已完成本期完整采集，市场当前无符合 0.24Δ / 2,000 USD 腿宽的合格候选。"
+            ? "已完成本期完整采集，市场当前无符合 0.24Δ 及允许保护腿宽度（2,000 / 2,500 / 1,500 USD）的合格候选。"
             : (blockers.length ? `数据缺失或采集未完成：${blockers.join("、")}。` : "本轮暂无可用实时候选（采集未完成或数据缺失）。");
     card.append(h("div", { class: "deck-head" }, h("h3", { text: name }), h("span", { class: `seal ${isReal429 ? "bad" : isYield || isSharedCd ? "warn" : "none"}`, text: badgeTxt })));
     card.append(h("p", { class: "empty", text: explain }));
@@ -591,7 +596,7 @@ function deck(m, side, blockers) {
   }
   card.append(h("div", { class: "deck-head" },
     h("h3", { text: name }),
-    h("span", { class: "legs", text: `${(m.shortName || "").split("-")[1] || ""}  卖 ${usd(m.short)} / 买 ${usd(m.long)}，${remainingText(m)}` })));
+    h("span", { class: "legs", text: `${(m.shortName || "").split("-")[1] || ""}  卖 ${usd(m.short)} / 买 ${usd(m.long)}${isNum(m.width) ? `（宽 ${usd(m.width)}）` : ""}，${remainingText(m)}` })));
   const cBar = isCont ? continuityBar(m) : null;
   if (cBar) card.append(cBar);
   // a held reading (the newest capture is only out of step): the age tag below

@@ -24,9 +24,15 @@ import math
 from typing import Any, Mapping, Sequence
 
 try:
-    from .astra_underwriting_discovery_v20 import DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS
+    from .astra_underwriting_discovery_v20 import (
+        DEFAULT_ALLOWED_WIDTHS_USD as ALLOWED_WIDTHS_USD,
+        DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS,
+    )
 except ImportError:
-    from astra_underwriting_discovery_v20 import DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS
+    from astra_underwriting_discovery_v20 import (
+        DEFAULT_ALLOWED_WIDTHS_USD as ALLOWED_WIDTHS_USD,
+        DEFAULT_SHORT_DELTA_TARGET_ABS as STANDARD_DELTA_TARGET_ABS,
+    )
 
 SCHEMA = "unsuitable@0.2"   # 0.2: net-income veto, reasons without counterparty attribution, unknown fee (docs/opus/27, 28)
 # Under a simplified normal approx, 0.24Δ sits near 0.71 expected moves (descriptive reference only,

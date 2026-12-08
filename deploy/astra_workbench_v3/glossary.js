@@ -40,7 +40,7 @@ export const TERM_CN = {
   deribit_budget_yield: "本地预算让行（非 429）",
   upstream_deribit_shared_cooldown: "共享冷却避让（其他后台进程触发冷却，等待窗口结束）",
   deribit_shared_cooldown: "共享冷却避让",
-  MARKET_NO_ELIGIBLE_CANDIDATES: "市场已完整采集，当前无符合 0.24Δ/2000 腿宽的合格候选",
+  MARKET_NO_ELIGIBLE_CANDIDATES: "市场已完整采集，当前无符合 0.24Δ 及允许腿宽（2,000/2,500/1,500）的合格候选",
   MARKET_SINGLE_SIDE_ONLY: "市场已完整采集，仅单侧存在合格候选",
   NO_EXECUTABLE_BID: "保护腿盘口无买单（即时变现下限 0，非真实零价值）",
   NO_EXECUTABLE_ASK: "短腿盘口无卖单（暂无法即时买回）",

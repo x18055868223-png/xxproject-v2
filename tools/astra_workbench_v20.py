@@ -225,7 +225,7 @@ DISCOVERY_CAPTURE_SCOPE = {
     "quantity_btc": 1,
     "delta_target": discovery.DEFAULT_SHORT_DELTA_TARGET_ABS,
     "delta_max": 0.5,
-    "capture_contract": "complete_delta_population@1",
+    "capture_contract": discovery.DEFAULT_CAPTURE_CONTRACT,
 }
 
 
@@ -2898,7 +2898,7 @@ class AstraWorkbench:
             contract_entries = [
                 e for e in entries
                 if isinstance(e.get("scope"), Mapping)
-                and (e["scope"] or {}).get("capture_contract") == "complete_delta_population@1"
+                and (e["scope"] or {}).get("capture_contract") == DISCOVERY_CAPTURE_SCOPE["capture_contract"]
             ]
             primary = [
                 e for e in contract_entries
@@ -3308,23 +3308,48 @@ class AstraWorkbench:
                     "review_gate": {"enabled": False, "reasons": sorted(set(reasons + ["snapshot_missing"]))},
                     "reading_guidance": guidance.build_reading_guidance(None, fmz_fact)}
         try:
-            raw_candidate = candidate_info["candidate"]
             quote_options = {"now_ms": now_ms}
             if tracking and getattr(self.quote_capture, "__func__", None) is AstraWorkbench._default_quote_capture:
                 quote_options["allow_partial"] = True
-            payload = dict(self.quote_capture(
-                raw_candidate["short_instrument"],
-                raw_candidate["long_instrument"],
-                raw_candidate["quantity_btc"],
-                **quote_options,
-            ))
+            allow_fallback = not tracking and not financial_quote
+
+            def _probe_entry(entry: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+                probe_payload = dict(self.quote_capture(
+                    entry["short_instrument"],
+                    entry["long_instrument"],
+                    entry["quantity_btc"],
+                    **quote_options,
+                ))
+                probe_payload["origins"] = ["state_refresh"]
+                probe_snap = underwriting_core.evaluate(probe_payload)
+                return probe_payload, probe_snap, list(probe_payload.get("capture_gaps") or [])
+
+            selected = discovery.select_qualified_candidate(
+                candidate_info,
+                evaluate_entry=_probe_entry,
+                allow_fallback=allow_fallback,
+            )
+            effective_discovery = selected["discovery"]
+            payload = selected["payload"]
+            if payload is None or (allow_fallback and selected["outcome"] in {"disqualified_all", "probe_budget_exhausted"}):
+                reasons = list(selected.get("reasons") or ["candidate_quote_disqualified"])
+                cap_gaps = ["fallback_probe_budget_exhausted"] if selected["outcome"] == "probe_budget_exhausted" else []
+                return {
+                    "side": side,
+                    "status": "gap",
+                    "discovery": deepcopy(effective_discovery),
+                    "snapshot": None,
+                    "capture_gaps": cap_gaps,
+                    "review": {"status": "not_attached"},
+                    "review_gate": {"enabled": False, "reasons": sorted(set(reasons + ["snapshot_missing"]))},
+                    "reading_guidance": None if financial_quote else guidance.build_reading_guidance(None, fmz_fact),
+                }
             quote_valuation_ms = int((payload.get("market") or {})["valuation_ts_ms"])
             if financial_quote:
                 # The raw instrument metadata, books and collection clocks are
                 # retained in the lock packet. Research/cache projections are
                 # not needed to acquire or attest this financial quote.
-                payload["origins"] = ["state_refresh"]
-                snapshot = underwriting_core.evaluate(payload)
+                snapshot = selected["snapshot"]
                 if sink is not None:
                     sink[snapshot["snapshot_id"]] = payload
                 return {"side": side, "status": "snapshot", "snapshot": snapshot,
@@ -3338,8 +3363,14 @@ class AstraWorkbench:
                 risk = self.risk_provider(payload, candidate_fact, quote_valuation_ms)
                 if risk is not None:
                     payload["risk"] = dict(risk)
+            eff_wp = effective_discovery.get("width_policy") if isinstance(effective_discovery, Mapping) else None
+            effective_discovered = (
+                {**discovered, "candidates": {**(discovered.get("candidates") or {}), side: effective_discovery}}
+                if isinstance(eff_wp, Mapping) and eff_wp.get("fallback_applied")
+                else discovered
+            )
             manifest, source_gaps = data_projection.candidate_manifest(
-                self.data_engine, payload, candidate_fact, discovered, quote_valuation_ms)
+                self.data_engine, payload, candidate_fact, effective_discovered, quote_valuation_ms)
             payload.setdefault("data_identity", {})["source_manifest"] = manifest
             # Routine refreshes replace only the current cache. Persist actual
             # day/manual freezes, rather than every page/collector observation.
@@ -3406,7 +3437,7 @@ class AstraWorkbench:
             return {
                 "side": side,
                 "status": "snapshot",
-                "discovery": deepcopy(candidate_info),
+                "discovery": deepcopy(effective_discovery),
                 "snapshot": snapshot,
                 "remaining_to_expiry_ms": max(0, int(snapshot["contract"]["expiry_ms"]) - quote_valuation_ms),
                 "space_gate": candidate_gate,
@@ -3499,15 +3530,28 @@ class AstraWorkbench:
                     for side in ("put", "call")
                 ]
             if discovered is not None:
+                discovered = dict(discovered)
+                discovered_cands = dict(discovered.get("candidates") or {})
                 for side in ("put", "call"):
-                    candidates.append(self._capture_candidate(
+                    captured_item = self._capture_candidate(
                         side,
                         discovered,
                         fmz_fact,
                         gate,
                         now,
                         btc_map_projection=None,
-                    ))
+                    )
+                    cap_disc = captured_item.get("discovery")
+                    cap_wp = cap_disc.get("width_policy") if isinstance(cap_disc, Mapping) else None
+                    if (
+                        isinstance(cap_disc, Mapping)
+                        and cap_disc.get("status") == "candidate"
+                        and isinstance(cap_wp, Mapping)
+                        and (cap_wp.get("fallback_applied") or cap_wp.get("all_ranked_disqualified") or cap_wp.get("rejected_candidates"))
+                    ):
+                        discovered_cands[side] = deepcopy(dict(cap_disc))
+                    candidates.append(captured_item)
+                discovered["candidates"] = discovered_cands
             mark("candidates")
             # Run display/observation BTC MAP AFTER candidate discovery & quote capture so slow or failing
             # KPF/MAP observation sources never delay or prevent valid candidate publication.
@@ -7037,6 +7081,7 @@ class AstraWorkbench:
             "delta_population_capture_incomplete",
             "delta_population_greeks_incomplete",
             "discovery_refresh_error",
+            "fallback_probe_budget_exhausted",
         }
 
         def _evaluate(now: int) -> dict[str, Any]:
@@ -7151,6 +7196,19 @@ class AstraWorkbench:
                     and absent_target_ok
                     and structural_no_spread
                 )
+                item_width_policy = (
+                    (item.get("discovery") or {}).get("width_policy")
+                    if isinstance(item, Mapping) and isinstance(item.get("discovery"), Mapping)
+                    else None
+                )
+                all_disqualified_complete = (
+                    isinstance(d_pop, Mapping)
+                    and d_pop.get("complete") is True
+                    and isinstance(item_width_policy, Mapping)
+                    and item_width_policy.get("all_ranked_disqualified") is True
+                    and disc_status.get("upstream_code") is None
+                    and item_status == "gap"
+                )
                 market_absent_by_side[side] = (
                     (not formal_ok)
                     and (not has_capture_err)
@@ -7158,6 +7216,7 @@ class AstraWorkbench:
                     and (
                         pop_complete_zero
                         or structural_no_spread
+                        or all_disqualified_complete
                         or (capture_state == "COMPLETE" and disc_side_status != "candidate" and item_status == "gap")
                     )
                 )
@@ -9641,7 +9700,17 @@ class AstraWorkbench:
                         cached["candidates"] = [item if entry.get("side") == item["side"] else entry
                                                  for entry in cached["candidates"]]
                         if refetched_discovery:
-                            cached["discovery"] = deepcopy(discovered)
+                            synced_disc = deepcopy(discovered)
+                            item_disc = item.get("discovery") if isinstance(item, Mapping) else None
+                            if (
+                                isinstance(synced_disc, dict)
+                                and isinstance(synced_disc.get("candidates"), dict)
+                                and isinstance(item_disc, Mapping)
+                                and isinstance(item_disc.get("width_policy"), Mapping)
+                                and item_disc["width_policy"].get("fallback_applied")
+                            ):
+                                synced_disc["candidates"][item["side"]] = deepcopy(dict(item_disc))
+                            cached["discovery"] = synced_disc
                     cached.update({"updated_at_ms": self.clock_ms(), "market_context": fact,
                                    "space_gate": gate, "btc_map_projection": deepcopy(btc_projection),
                                    "btc_map": deepcopy((btc_projection or {}).get("btc_map")),
