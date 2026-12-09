@@ -836,7 +836,9 @@ def capture_foreground_deal_cases(
 DEFAULT_VOL_REGIME_RATIO_THRESHOLD = 1.40
 RV_4H_RETURNS_COUNT = 240
 RV_4H_CLOSES_COUNT = 241
+RV_4H_MIN_CLOSES_COUNT = 200
 RV_4H_BAR_MS = 60_000
+RV_4H_MIN_ELAPSED_MS = 180 * RV_4H_BAR_MS
 RV_4H_ANNUALIZATION_FACTOR = 365.0 * 6.0
 DVOL_PCT_MIN_SANITY = 5.0
 DVOL_PCT_MAX_SANITY = 500.0
@@ -854,7 +856,7 @@ def compute_rv_4h_from_1m_chart(
     slot_ms: int,
     now_ms: int,
 ) -> tuple[float | None, dict[str, Any] | None, str | None]:
-    """Compute annualized 4h realized vol (%) from 240 finalized 1m log returns in [slot_ms - 4h, slot_ms]."""
+    """Compute annualized 4h realized vol (%) from finalized 1m closes in [slot_ms - 4h, slot_ms]."""
     anchor_ms = _slot_minute_ms(slot_ms)
     if int(now_ms) < anchor_ms:
         return None, None, "rv_4h_window_not_finalized"
@@ -865,6 +867,8 @@ def compute_rv_4h_from_1m_chart(
     if not isinstance(ticks, Sequence) or not isinstance(closes, Sequence) or len(ticks) != len(closes):
         return None, None, "rv_4h_chart_malformed"
     cutoff_ms = min(anchor_ms, int(now_ms))
+    first_bar_ts = anchor_ms - RV_4H_CLOSES_COUNT * RV_4H_BAR_MS
+    last_bar_ts = anchor_ms - RV_4H_BAR_MS
     by_ts: dict[int, float] = {}
     for raw_t, raw_c in zip(ticks, closes):
         if isinstance(raw_t, bool) or isinstance(raw_c, bool):
@@ -876,19 +880,24 @@ def compute_rv_4h_from_1m_chart(
             continue
         if not math.isfinite(c_val) or c_val <= 0.0:
             continue
-        if (t_ms + RV_4H_BAR_MS) <= cutoff_ms:
+        if (
+            first_bar_ts <= t_ms <= last_bar_ts
+            and (t_ms - first_bar_ts) % RV_4H_BAR_MS == 0
+            and (t_ms + RV_4H_BAR_MS) <= cutoff_ms
+        ):
             by_ts[t_ms] = c_val
-    first_bar_ts = anchor_ms - RV_4H_CLOSES_COUNT * RV_4H_BAR_MS
-    expected_ts = [first_bar_ts + i * RV_4H_BAR_MS for i in range(RV_4H_CLOSES_COUNT)]
-    missing = [ts for ts in expected_ts if ts not in by_ts]
-    if missing:
-        return None, None, f"rv_4h_1m_bars_incomplete:missing={len(missing)}"
-    series = [by_ts[ts] for ts in expected_ts]
+    avail_ts = sorted(by_ts.keys())
+    if len(avail_ts) < RV_4H_MIN_CLOSES_COUNT:
+        return None, None, f"rv_4h_1m_bars_insufficient:count={len(avail_ts)}"
+    elapsed_ms = avail_ts[-1] - avail_ts[0]
+    if elapsed_ms < RV_4H_MIN_ELAPSED_MS:
+        return None, None, f"rv_4h_1m_span_insufficient:elapsed_ms={elapsed_ms}"
     sum_sq = 0.0
-    for i in range(1, RV_4H_CLOSES_COUNT):
-        r = math.log(series[i] / series[i - 1])
+    for i in range(1, len(avail_ts)):
+        r = math.log(by_ts[avail_ts[i]] / by_ts[avail_ts[i - 1]])
         sum_sq += r * r
-    rv_4h_pct = 100.0 * math.sqrt(sum_sq * RV_4H_ANNUALIZATION_FACTOR)
+    annualization_factor = (365.0 * 86_400_000.0) / float(elapsed_ms)
+    rv_4h_pct = 100.0 * math.sqrt(sum_sq * annualization_factor)
     if not math.isfinite(rv_4h_pct):
         return None, None, "rv_4h_non_finite"
     window = {
@@ -897,11 +906,13 @@ def compute_rv_4h_from_1m_chart(
         "anchor_slot_ms": anchor_ms,
         "start_ms": anchor_ms - RV_4H_RETURNS_COUNT * RV_4H_BAR_MS,
         "end_ms": anchor_ms,
-        "first_bar_ts_ms": expected_ts[0],
-        "last_bar_ts_ms": expected_ts[-1],
-        "closes_count": RV_4H_CLOSES_COUNT,
-        "returns_count": RV_4H_RETURNS_COUNT,
-        "annualization_factor": RV_4H_ANNUALIZATION_FACTOR,
+        "first_bar_ts_ms": avail_ts[0],
+        "last_bar_ts_ms": avail_ts[-1],
+        "elapsed_ms": elapsed_ms,
+        "closes_count": len(avail_ts),
+        "returns_count": len(avail_ts) - 1,
+        "missing_bars": RV_4H_CLOSES_COUNT - len(avail_ts),
+        "annualization_factor": round(annualization_factor, 4),
     }
     return round(rv_4h_pct, 4), window, None
 

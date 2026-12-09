@@ -176,6 +176,7 @@ def test_vol_regime_gate_formula_boundaries_scale_guard_and_missing_evidence() -
     assert err_pass is None and rv_pass is not None and win_pass is not None
     assert abs(rv_pass - 69.95) < 0.01
     assert win_pass["returns_count"] == 240 and win_pass["closes_count"] == 241
+    assert win_pass["missing_bars"] == 0 and win_pass["annualization_factor"] == 2190.0
     assert win_pass["start_ms"] == slot_ms - 4 * HOUR and win_pass["end_ms"] == slot_ms
     g_pass = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=rv_pass, dvol_pct=50.0, rv_4h_window=win_pass, slot_ms=slot_ms)
     assert g_pass["status"] == "ok" and g_pass["rv_4h_dvol_ratio"] < 1.40
@@ -197,10 +198,27 @@ def test_vol_regime_gate_formula_boundaries_scale_guard_and_missing_evidence() -
     g_unit = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=75.0, dvol_pct=52.3, rv_4h_unit="decimal")
     assert g_unit["status"] == "transient" and g_unit["reason"] == "vol_unit_mismatch_expected_pct"
 
-    # Missing 1m bar, unfinalized window, or missing DVOL -> transient/DATA_BLOCKED (never skip gate)
-    chart_gap = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=40.0, drop_indices={120})
-    rv_g, _, err_g = market_snap.compute_rv_4h_from_1m_chart(chart_gap, slot_ms=slot_ms, now_ms=now_ms)
-    assert rv_g is None and err_g is not None and "incomplete" in err_g
+    # Minor 1-5 missing 1m bars compute RV_4h & ratio cleanly (no unnecessary DATA_BLOCKED)
+    chart_gap1 = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=40.0, drop_indices={120})
+    rv_g1, win_g1, err_g1 = market_snap.compute_rv_4h_from_1m_chart(chart_gap1, slot_ms=slot_ms, now_ms=now_ms)
+    assert err_g1 is None and rv_g1 is not None and win_g1 is not None
+    assert win_g1["closes_count"] == 240 and win_g1["missing_bars"] == 1
+    g_g1 = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=rv_g1, dvol_pct=50.0, rv_4h_window=win_g1, slot_ms=slot_ms)
+    assert g_g1["status"] == "ok" and g_g1["rv_4h_dvol_ratio"] is not None
+
+    chart_gap5 = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=50.0, drop_indices={5, 50, 100, 150, 220})
+    rv_g5, win_g5, err_g5 = market_snap.compute_rv_4h_from_1m_chart(chart_gap5, slot_ms=slot_ms, now_ms=now_ms)
+    assert err_g5 is None and rv_g5 is not None and win_g5 is not None
+    assert win_g5["closes_count"] == 236 and win_g5["missing_bars"] == 5
+    g_g5 = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=rv_g5, dvol_pct=50.0, rv_4h_window=win_g5, slot_ms=slot_ms)
+    assert g_g5["status"] == "ok" and g_g5["rv_4h_dvol_ratio"] is not None
+
+    # Severe shortage (< 200 bars), empty chart, unfinalized window, or missing DVOL -> transient/DATA_BLOCKED
+    chart_severe = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=40.0, drop_indices=set(range(10, 55)))
+    rv_s, _, err_s = market_snap.compute_rv_4h_from_1m_chart(chart_severe, slot_ms=slot_ms, now_ms=now_ms)
+    assert rv_s is None and err_s is not None and "insufficient" in err_s
+    rv_empty, _, err_empty = market_snap.compute_rv_4h_from_1m_chart({"status": "ok", "ticks": [], "close": []}, slot_ms=slot_ms, now_ms=now_ms)
+    assert rv_empty is None and err_empty is not None and "insufficient" in err_empty
     rv_u, _, err_u = market_snap.compute_rv_4h_from_1m_chart(chart_pass, slot_ms=slot_ms, now_ms=slot_ms - 1_000)
     assert rv_u is None and err_u == "rv_4h_window_not_finalized"
     dv_m, _, err_dv = market_snap.extract_dvol_pct_at_slot({"data": []}, slot_ms=slot_ms, now_ms=now_ms)
