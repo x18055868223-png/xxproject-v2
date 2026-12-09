@@ -145,6 +145,9 @@ def _live_deribit_fixture(expiry_ms: int, now_ms: int, *, include_call: bool = T
     last_hr = ((now_ms - HOUR) // HOUR) * HOUR
     tv_ticks = [last_hr - i * HOUR for i in range(40, -1, -1)]
     tv_close = [spot_usd * (1.0 + (0.002 if i % 2 == 0 else -0.002)) for i in range(len(tv_ticks))]
+    tv_1m_ticks = [last_min - i * MINUTE for i in range(260, -1, -1)]
+    tv_1m_close = [spot_usd * (1.0 + (0.0002 if i % 2 == 0 else -0.0002)) for i in range(len(tv_1m_ticks))]
+    dvol_rows = [[last_min - i * MINUTE, 55.0, 55.2, 54.8, 55.0] for i in range(20, -1, -1)]
     return {
         "instruments": instruments,
         "by_name": by_name,
@@ -152,6 +155,8 @@ def _live_deribit_fixture(expiry_ms: int, now_ms: int, *, include_call: bool = T
         "book_summary": book_summary,
         "index_points": index_points,
         "tv_chart": {"status": "ok", "ticks": tv_ticks, "close": tv_close},
+        "tv_chart_1m": {"status": "ok", "ticks": tv_1m_ticks, "close": tv_1m_close},
+        "dvol_data": {"data": dvol_rows, "continuation": None},
         "put_short": put_short,
         "put_long": put_long,
         "call_short": call_short,
@@ -199,7 +204,16 @@ def _full_deribit_http_server(state: dict[str, Any]):
             elif method == "public/get_book_summary_by_currency":
                 self._send_result(state["book_summary"])
             elif method == "public/get_tradingview_chart_data":
-                self._send_result(state["tv_chart"])
+                res_param = (qs.get("resolution") or [""])[0]
+                if res_param == "1" and "tv_chart_1m" in state:
+                    self._send_result(state["tv_chart_1m"])
+                else:
+                    self._send_result(state["tv_chart"])
+            elif method == "public/get_volatility_index_data":
+                if "dvol_data" in state:
+                    self._send_result(state["dvol_data"])
+                else:
+                    self._send_result({"error": "dvol_missing"}, status=404)
             elif method == "public/get_delivery_prices":
                 self._send_result({"data": list(state.get("delivery_prices") or []), "records_total": len(state.get("delivery_prices") or [])})
             else:

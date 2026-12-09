@@ -3056,7 +3056,12 @@ def _serialize_commands(cmds: Sequence[ExecCommand]) -> list[dict[str, Any]]:
     ]
 
 
-def _merge_m1_alerts(ep: EpisodeState, uncheckable_state: Mapping[str, Any] | None) -> list[str]:
+def _merge_m1_alerts(
+    ep: EpisodeState,
+    uncheckable_state: Mapping[str, Any] | None,
+    *,
+    stopped_reason: str | None = None,
+) -> list[str]:
     alerts = [a for a in ep.alerts if not str(a).startswith("M1_DATA_GAP_UNCHECKABLE:")]
     if (
         uncheckable_state
@@ -3065,6 +3070,7 @@ def _merge_m1_alerts(ep: EpisodeState, uncheckable_state: Mapping[str, Any] | No
         and not ep.short_liability_cleared
         and not ep.exit_latched
         and ep.m1_triggered_at_ms is None
+        and stopped_reason != "m1_expiry_silence"
     ):
         gap_code = str(uncheckable_state.get("gap_kind") or uncheckable_state.get("reason") or "unknown")
         alerts.append(f"M1_DATA_GAP_UNCHECKABLE:{gap_code[:48]}")
@@ -3095,20 +3101,24 @@ def _compute_m1_grid_stats(
             uncheckable_logged += 1
         elif st == "awaiting_finalization":
             awaiting_logged += 1
+    stopped_reason = grid_log.get("stopped_reason") if isinstance(grid_log, Mapping) else None
+    stopped_at_ms = grid_log.get("stopped_at_ms") if isinstance(grid_log, Mapping) else None
+    silenced_or_cleared = bool(
+        stopped_reason == "m1_expiry_silence"
+        or (ep is not None and (ep.short_liability_cleared or ep.cashflow_settled))
+    )
     active_uncheckable = (
         len(list(uncheckable_state.get("due_checkpoints") or ()))
-        if (uncheckable_state and (ep is None or (not ep.short_liability_cleared and not ep.cashflow_settled and ep.m1_triggered_at_ms is None)))
+        if (uncheckable_state and not silenced_or_cleared and (ep is None or ep.m1_triggered_at_ms is None))
         else 0
     )
-    eff_uncheckable = max(active_uncheckable, uncheckable_logged if (ep is None or not ep.short_liability_cleared) else 0)
-    eff_awaiting = max(len(awaiting_finalization), awaiting_logged if (ep is None or not ep.short_liability_cleared) else 0)
+    eff_uncheckable = max(active_uncheckable, uncheckable_logged if not silenced_or_cleared else 0)
+    eff_awaiting = max(len(awaiting_finalization), awaiting_logged if not silenced_or_cleared else 0)
     hist_cps = set(grid_log.get("historical_uncheckable_cps") or ()) if isinstance(grid_log, Mapping) else set()
     if uncheckable_state:
         for cp in (uncheckable_state.get("due_checkpoints") or ()):
             if isinstance(cp, int):
                 hist_cps.add(cp)
-    stopped_reason = grid_log.get("stopped_reason") if isinstance(grid_log, Mapping) else None
-    stopped_at_ms = grid_log.get("stopped_at_ms") if isinstance(grid_log, Mapping) else None
     if not stopped_reason and ep is not None:
         if ep.m1_triggered_at_ms is not None:
             stopped_reason = "m1_triggered"
@@ -3156,11 +3166,14 @@ def _build_m1_status_block(
     carry_forward_grace_ms: int = 180_000,
     history_file: str | None = None,
 ) -> dict[str, Any]:
+    stopped_reason_log = grid_log.get("stopped_reason") if isinstance(grid_log, Mapping) else None
+    is_silenced = stopped_reason_log == "m1_expiry_silence"
     if ep.m1_triggered_at_ms is not None:
         m1_health = "TRIGGERED"
     elif (
         ep.short_liability_cleared
         or ep.cashflow_settled
+        or is_silenced
         or ep.m1_invalidation not in {"new_entry", "entry_not_returned"}
         or ep.m1_entry_at_ms is None
     ):
@@ -3200,7 +3213,7 @@ def _build_m1_status_block(
         outside = (spot_usd > ep.short_strike_usd) if ep.side == "put" else (spot_usd < ep.short_strike_usd)
         block["auxiliary_spot_usd"] = dec_str(spot_usd)
         block["auxiliary_spot_outside_short"] = bool(outside)
-    if uncheckable_state and ep.m1_triggered_at_ms is None and not ep.short_liability_cleared and not ep.cashflow_settled:
+    if uncheckable_state and ep.m1_triggered_at_ms is None and not ep.short_liability_cleared and not ep.cashflow_settled and not is_silenced:
         block["uncheckable"] = {
             "since_ms": uncheckable_state.get("since_ms"),
             "last_at_ms": uncheckable_state.get("last_at_ms"),
@@ -3861,11 +3874,11 @@ class ExecutionCoordinator:
             stop_why = (
                 "m1_triggered" if ep.m1_triggered_at_ms is not None
                 else "cashflow_settled" if ep.cashflow_settled
-                else "short_liability_cleared" if ep.short_liability_cleared
-                else "exit_latched" if ep.exit_latched
+                else "short_liability_cleared" if (ep.short_liability_cleared and ep.entry_closed)
+                else "exit_latched" if (ep.exit_latched and ep.m1_entry_at_ms is not None)
                 else None
             )
-            if ep.short_liability_cleared and not ep.cashflow_settled:
+            if ep.short_liability_cleared and ep.entry_closed and not ep.cashflow_settled:
                 # Stop active polling & clear transient uncheckable, but keep finalized bars & grid log until settlement.
                 self.store.clear_m1_uncheckable_state(ep.episode_id)
                 self._clear_ep_m1_runtime(
@@ -3891,12 +3904,14 @@ class ExecutionCoordinator:
             else (self._estimated_server_ms(self._last_facts, t_now) if self._last_facts is not None else t_now)
         )
         interval_ms = ep.m1_check_interval_ms if ep.m1_check_interval_ms >= 60_000 else 300_000
+        silence_ms = max(0, int(getattr(self.config, "m1_expiry_silence_ms", 0) or 0))
+        m1_cutoff_ms = ep.expiry_ms - silence_ms
         first_at_ms = (ep.m1_entry_at_ms // 60_000 + 1) * 60_000
         last_checked = ep.m1_last_checked_at_ms
         due: list[int] = []
         maturing: list[int] = []
         cp = first_at_ms
-        while cp < ep.expiry_ms and (cp + 5_000) <= eff_srv_ms:
+        while cp < m1_cutoff_ms and (cp + 5_000) <= eff_srv_ms:
             if last_checked is None or cp > last_checked:
                 if (cp + self._m1_bar_finalize_ms) <= eff_srv_ms:
                     due.append(cp)
@@ -3906,6 +3921,16 @@ class ExecutionCoordinator:
         self._m1_maturing_checkpoints[ep.episode_id] = maturing
         if not due:
             self._m1_awaiting_finalization.pop(ep.episode_id, None)
+            if not maturing and silence_ms > 0 and eff_srv_ms >= m1_cutoff_ms:
+                # Smoothly stop active M1 polling once pre-expiry silence begins and all < cutoff checkpoints are resolved.
+                self.store.clear_m1_uncheckable_state(ep.episode_id)
+                self._clear_ep_m1_runtime(
+                    ep.episode_id,
+                    clear_persisted=False,
+                    ep=ep,
+                    now_ms=t_now,
+                    stopped_reason="m1_expiry_silence",
+                )
             return ep
 
         prev_fail = self._m1_last_failed_fetch.get(ep.episode_id)
@@ -4038,7 +4063,9 @@ class ExecutionCoordinator:
                 self._export_m1_history_snapshot(ep, now_ms=t_now)
                 return self.store.get_episode(ep.episode_id) or ep
 
-            res = player_condition.check_condition_record(record, index_path, check_at_ms)
+            res = player_condition.check_condition_record(
+                record, index_path, check_at_ms, expiry_silence_ms=silence_ms
+            )
             st = res.get("status")
             cp_px_dec = bars_now.get(check_at_ms)
             cp_px_f = float(cp_px_dec) if cp_px_dec is not None else None
@@ -4129,7 +4156,16 @@ class ExecutionCoordinator:
                 now_ms=t_now,
             )
             ep_updated = self.store.get_episode(ep.episode_id) or ep
-            self._export_m1_history_snapshot(ep_updated, now_ms=t_now)
+            if not maturing and silence_ms > 0 and eff_srv_ms >= m1_cutoff_ms:
+                self._clear_ep_m1_runtime(
+                    ep.episode_id,
+                    clear_persisted=False,
+                    ep=ep_updated,
+                    now_ms=t_now,
+                    stopped_reason="m1_expiry_silence",
+                )
+            else:
+                self._export_m1_history_snapshot(ep_updated, now_ms=t_now)
             self._emit_critical_evidence(
                 "M1_CHECK",
                 now_ms=t_now,
@@ -4675,7 +4711,9 @@ class ExecutionCoordinator:
                 avail_prot = max(ZERO, prot_pos - pending_lx)
                 res_short = short_qty + pending_es
                 rev_kind_send, _ = classify_p5_revoke_for_episode(p5c_send, ep_cur)
-                exit_pending = rev_kind_send == "EXIT" or mechanical_condition_active(ep_cur, p5c_send, send_now_ms)
+                exit_pending = rev_kind_send == "EXIT" or mechanical_condition_active(
+                    ep_cur, p5c_send, send_now_ms, m1_expiry_silence_ms=self.config.m1_expiry_silence_ms
+                )
 
                 if purpose in {"EP", "ES"}:
                     auth_cur = self.store.get_capital_auth()
@@ -5648,6 +5686,7 @@ class ExecutionCoordinator:
                 ep.m1_triggered_at_ms,
                 bool(prev_unck.get("persistent")),
                 prev_unck.get("gap_kind") or prev_unck.get("reason"),
+                (self._get_m1_grid_log(ep.episode_id) or {}).get("stopped_reason"),
             )
             m1_obs_srv = self._estimated_server_ms(facts, t_now) if facts.api_error is None else t_now
             ep = self._run_in_process_m1_check(ep, t_now, obs_server_ms=m1_obs_srv)
@@ -5657,6 +5696,7 @@ class ExecutionCoordinator:
                 ep.m1_triggered_at_ms,
                 bool(cur_unck.get("persistent")),
                 cur_unck.get("gap_kind") or cur_unck.get("reason"),
+                (self._get_m1_grid_log(ep.episode_id) or {}).get("stopped_reason"),
             )
             if cur_m1_sig != prev_m1_sig:
                 self._emit_status(
@@ -5815,7 +5855,11 @@ class ExecutionCoordinator:
                     facts=facts,
                     detail=detail_ms,
                 )
-            if res.episode_patch.short_liability_cleared and not res.episode_patch.cashflow_settled:
+            if (
+                res.episode_patch.short_liability_cleared
+                and res.episode_patch.entry_closed
+                and not res.episode_patch.cashflow_settled
+            ):
                 self._m1_uncheckable_state.pop(ep.episode_id, None)
                 self.store.clear_m1_uncheckable_state(ep.episode_id)
                 ep_slc = self.store.get_episode(ep.episode_id) or ep
@@ -6143,7 +6187,11 @@ class ExecutionCoordinator:
                 "actual_exit_reason": derive_actual_exit_reason(ep, ledger),
                 "step_notes": list(self._last_step_notes),
                 "entry_diag": dict(self._last_entry_wait_diag) if (ep.phase == LifecyclePhase.ENTRY and self._last_entry_wait_diag) else None,
-                "alerts": _merge_m1_alerts(ep, self._get_m1_uncheckable_state(ep.episode_id)),
+                "alerts": _merge_m1_alerts(
+                    ep,
+                    self._get_m1_uncheckable_state(ep.episode_id),
+                    stopped_reason=(self._get_m1_grid_log(ep.episode_id) or {}).get("stopped_reason"),
+                ),
                 "m1_status": _build_m1_status_block(
                     ep,
                     self._get_m1_uncheckable_state(ep.episode_id),
@@ -6905,7 +6953,9 @@ class ExecutionCoordinator:
         triggered = False
         if p5c is not None:
             if (not active.exit_latched and active.entry_halt_reason != "M1_MECHANICAL"
-                    and mechanical_condition_active(active, p5c, now_ms)):
+                    and mechanical_condition_active(
+                        active, p5c, now_ms, m1_expiry_silence_ms=self.config.m1_expiry_silence_ms
+                    )):
                 triggered = True
             elif (
                 (p5c.condition_triggered or not p5c.facts_readable)

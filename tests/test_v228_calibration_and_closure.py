@@ -855,6 +855,7 @@ def test_v228_m1_exact_dedup_cache_recovery_and_persistent_alert(tmp_path: Path)
         coord2 = coord_mod.ExecutionCoordinator(
             mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
             store=st2, adapter=adp2, status_path=tmp_path / "m1" / "public_status.json", dossier_root=dos,
+            config=contracts.ExecConfig(tp_enabled=True),
         )
         coord2.startup_init(now_ms=c1 + 125_000)
 

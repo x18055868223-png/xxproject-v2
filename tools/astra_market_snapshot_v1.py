@@ -831,3 +831,276 @@ def capture_foreground_deal_cases(
         "expiry_gamma": eg_view,
         "diagnostics": cap_diag,
     }
+
+
+DEFAULT_VOL_REGIME_RATIO_THRESHOLD = 1.40
+RV_4H_RETURNS_COUNT = 240
+RV_4H_CLOSES_COUNT = 241
+RV_4H_BAR_MS = 60_000
+RV_4H_ANNUALIZATION_FACTOR = 365.0 * 6.0
+DVOL_PCT_MIN_SANITY = 5.0
+DVOL_PCT_MAX_SANITY = 500.0
+RV_4H_PCT_MIN_POSITIVE_SANITY = 2.0
+RV_4H_PCT_MAX_SANITY = 1000.0
+
+
+def _slot_minute_ms(slot_ms: int) -> int:
+    return (int(slot_ms) // RV_4H_BAR_MS) * RV_4H_BAR_MS
+
+
+def compute_rv_4h_from_1m_chart(
+    chart: Mapping[str, Any] | None,
+    *,
+    slot_ms: int,
+    now_ms: int,
+) -> tuple[float | None, dict[str, Any] | None, str | None]:
+    """Compute annualized 4h realized vol (%) from 240 finalized 1m log returns in [slot_ms - 4h, slot_ms]."""
+    anchor_ms = _slot_minute_ms(slot_ms)
+    if int(now_ms) < anchor_ms:
+        return None, None, "rv_4h_window_not_finalized"
+    if not isinstance(chart, Mapping) or str(chart.get("status") or "").lower() != "ok":
+        return None, None, "rv_4h_chart_status_not_ok"
+    ticks = chart.get("ticks")
+    closes = chart.get("close")
+    if not isinstance(ticks, Sequence) or not isinstance(closes, Sequence) or len(ticks) != len(closes):
+        return None, None, "rv_4h_chart_malformed"
+    cutoff_ms = min(anchor_ms, int(now_ms))
+    by_ts: dict[int, float] = {}
+    for raw_t, raw_c in zip(ticks, closes):
+        if isinstance(raw_t, bool) or isinstance(raw_c, bool):
+            continue
+        try:
+            t_ms = int(raw_t)
+            c_val = float(raw_c)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            continue
+        if (t_ms + RV_4H_BAR_MS) <= cutoff_ms:
+            by_ts[t_ms] = c_val
+    first_bar_ts = anchor_ms - RV_4H_CLOSES_COUNT * RV_4H_BAR_MS
+    expected_ts = [first_bar_ts + i * RV_4H_BAR_MS for i in range(RV_4H_CLOSES_COUNT)]
+    missing = [ts for ts in expected_ts if ts not in by_ts]
+    if missing:
+        return None, None, f"rv_4h_1m_bars_incomplete:missing={len(missing)}"
+    series = [by_ts[ts] for ts in expected_ts]
+    sum_sq = 0.0
+    for i in range(1, RV_4H_CLOSES_COUNT):
+        r = math.log(series[i] / series[i - 1])
+        sum_sq += r * r
+    rv_4h_pct = 100.0 * math.sqrt(sum_sq * RV_4H_ANNUALIZATION_FACTOR)
+    if not math.isfinite(rv_4h_pct):
+        return None, None, "rv_4h_non_finite"
+    window = {
+        "instrument": "BTC-PERPETUAL",
+        "resolution": "1",
+        "anchor_slot_ms": anchor_ms,
+        "start_ms": anchor_ms - RV_4H_RETURNS_COUNT * RV_4H_BAR_MS,
+        "end_ms": anchor_ms,
+        "first_bar_ts_ms": expected_ts[0],
+        "last_bar_ts_ms": expected_ts[-1],
+        "closes_count": RV_4H_CLOSES_COUNT,
+        "returns_count": RV_4H_RETURNS_COUNT,
+        "annualization_factor": RV_4H_ANNUALIZATION_FACTOR,
+    }
+    return round(rv_4h_pct, 4), window, None
+
+
+def extract_dvol_pct_at_slot(
+    dvol_payload: Mapping[str, Any] | None,
+    *,
+    slot_ms: int,
+    now_ms: int,
+    max_staleness_ms: int = 900_000,
+) -> tuple[float | None, int | None, str | None]:
+    """Extract finalized BTC DVOL (%) anchored at or immediately preceding slot_ms."""
+    anchor_ms = _slot_minute_ms(slot_ms)
+    if int(now_ms) < anchor_ms:
+        return None, None, "dvol_window_not_finalized"
+    if not isinstance(dvol_payload, Mapping):
+        return None, None, "dvol_payload_missing"
+    rows = dvol_payload.get("data")
+    if not isinstance(rows, Sequence) or not rows:
+        return None, None, "dvol_data_empty"
+    cutoff_ms = min(anchor_ms, int(now_ms))
+    best_ts: int | None = None
+    best_val: float | None = None
+    for row in rows:
+        if not isinstance(row, Sequence) or len(row) < 5:
+            continue
+        raw_t, raw_c = row[0], row[4]
+        if isinstance(raw_t, bool) or isinstance(raw_c, bool):
+            continue
+        try:
+            t_ms = int(raw_t)
+            c_val = float(raw_c)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            continue
+        # Bar timestamp t_ms covers [t_ms, t_ms + 60s), closing at t_ms + 60s <= anchor_ms.
+        bar_close_ms = t_ms + RV_4H_BAR_MS
+        if bar_close_ms <= cutoff_ms and (anchor_ms - bar_close_ms) <= max_staleness_ms:
+            if best_ts is None or t_ms > best_ts:
+                best_ts = t_ms
+                best_val = c_val
+    if best_val is None or best_ts is None:
+        return None, None, "dvol_no_finalized_bar_at_slot"
+    return round(best_val, 4), best_ts, None
+
+
+def evaluate_vol_regime_ratio(
+    *,
+    rv_4h_pct: float | None,
+    dvol_pct: float | None,
+    threshold: float = DEFAULT_VOL_REGIME_RATIO_THRESHOLD,
+    rv_4h_unit: str = "pct",
+    dvol_unit: str = "pct",
+    rv_4h_window: Mapping[str, Any] | None = None,
+    dvol_ts_ms: int | None = None,
+    dvol_source: str | None = None,
+    slot_ms: int | None = None,
+    checked_at_ms: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate RV_4h / DVOL hard skip gate with explicit percentage-unit anti-100x guards."""
+    base: dict[str, Any] = {
+        "slot_ms": int(slot_ms) if slot_ms is not None else None,
+        "checked_at_ms": int(checked_at_ms) if checked_at_ms is not None else None,
+        "threshold": float(threshold),
+        "rv_4h_pct": None,
+        "dvol_pct": None,
+        "rv_4h_dvol_ratio": None,
+        "rv_4h_unit": str(rv_4h_unit),
+        "dvol_unit": str(dvol_unit),
+        "rv_4h_window": dict(rv_4h_window) if isinstance(rv_4h_window, Mapping) else None,
+        "dvol_ts_ms": int(dvol_ts_ms) if dvol_ts_ms is not None else None,
+        "dvol_source": dvol_source,
+    }
+    if rv_4h_unit != "pct" or dvol_unit != "pct":
+        return {**base, "status": "transient", "reason": "vol_unit_mismatch_expected_pct"}
+    if (
+        isinstance(rv_4h_pct, bool)
+        or isinstance(dvol_pct, bool)
+        or rv_4h_pct is None
+        or dvol_pct is None
+    ):
+        return {**base, "status": "transient", "reason": "vol_regime_inputs_missing"}
+    try:
+        rv_val = float(rv_4h_pct)
+        dv_val = float(dvol_pct)
+    except (TypeError, ValueError):
+        return {**base, "status": "transient", "reason": "vol_regime_inputs_invalid"}
+    if not (math.isfinite(rv_val) and math.isfinite(dv_val)) or rv_val < 0.0 or dv_val <= 0.0:
+        return {**base, "status": "transient", "reason": "vol_regime_inputs_non_finite_or_non_positive"}
+    # Explicit 100x scale guard: BTC DVOL in % is always in [5, 500]; decimal 0.52 fails closed.
+    if dv_val < DVOL_PCT_MIN_SANITY or dv_val > DVOL_PCT_MAX_SANITY:
+        return {
+            **base,
+            "rv_4h_pct": round(rv_val, 4),
+            "dvol_pct": round(dv_val, 4),
+            "status": "transient",
+            "reason": "dvol_scale_invalid_expected_pct",
+        }
+    if rv_val < RV_4H_PCT_MIN_POSITIVE_SANITY or rv_val > RV_4H_PCT_MAX_SANITY:
+        return {
+            **base,
+            "rv_4h_pct": round(rv_val, 4),
+            "dvol_pct": round(dv_val, 4),
+            "status": "transient",
+            "reason": "rv_4h_scale_invalid_expected_pct",
+        }
+    ratio = rv_val / dv_val
+    ratio_r = round(ratio, 6)
+    base.update({
+        "rv_4h_pct": round(rv_val, 4),
+        "dvol_pct": round(dv_val, 4),
+        "rv_4h_dvol_ratio": ratio_r,
+    })
+    if ratio >= float(threshold):
+        return {**base, "status": "blocked_vol_regime", "reason": "HAND_NOT_DEALT_VOL_REGIME"}
+    return {**base, "status": "ok", "reason": None}
+
+
+def capture_vol_regime_gate(
+    client: Any,
+    *,
+    slot_ms: int,
+    now_ms: int,
+    threshold: float = DEFAULT_VOL_REGIME_RATIO_THRESHOLD,
+    fallback_dvol_pct: float | None = None,
+    fallback_dvol_ts_ms: int | None = None,
+    max_dvol_staleness_ms: int = 900_000,
+) -> dict[str, Any]:
+    """Fetch slot-anchored 1m BTC-PERPETUAL RV_4h and BTC DVOL via Deribit Pool B and evaluate gate."""
+    anchor_ms = _slot_minute_ms(slot_ms)
+    base_fail = {
+        "slot_ms": int(slot_ms),
+        "checked_at_ms": int(now_ms),
+        "threshold": float(threshold),
+        "rv_4h_pct": None,
+        "dvol_pct": None,
+        "rv_4h_dvol_ratio": None,
+        "rv_4h_unit": "pct",
+        "dvol_unit": "pct",
+        "rv_4h_window": None,
+        "dvol_ts_ms": None,
+        "dvol_source": None,
+    }
+    try:
+        chart = client.get_tradingview_chart_data(
+            instrument_name="BTC-PERPETUAL",
+            resolution="1",
+            start_timestamp=anchor_ms - (RV_4H_CLOSES_COUNT + 5) * RV_4H_BAR_MS,
+            end_timestamp=anchor_ms,
+        )
+    except Exception as exc:
+        return {**base_fail, "status": "transient", "reason": f"rv_4h_fetch_error:{type(exc).__name__}"}
+    rv_4h_pct, rv_window, rv_err = compute_rv_4h_from_1m_chart(chart, slot_ms=slot_ms, now_ms=now_ms)
+    if rv_err is not None or rv_4h_pct is None:
+        return {**base_fail, "status": "transient", "reason": rv_err or "rv_4h_unavailable"}
+
+    dvol_pct: float | None = None
+    dvol_ts_ms: int | None = None
+    dvol_source: str | None = None
+    dvol_err: str | None = None
+    try:
+        dvol_raw = client.get_volatility_index_data(
+            currency="BTC",
+            start_timestamp=anchor_ms - max_dvol_staleness_ms,
+            end_timestamp=anchor_ms,
+            resolution="60",
+        )
+        dvol_pct, dvol_ts_ms, dvol_err = extract_dvol_pct_at_slot(
+            dvol_raw, slot_ms=slot_ms, now_ms=now_ms, max_staleness_ms=max_dvol_staleness_ms
+        )
+        if dvol_pct is not None:
+            dvol_source = "deribit_public/get_volatility_index_data"
+    except Exception as exc:
+        dvol_err = f"dvol_fetch_error:{type(exc).__name__}"
+
+    if dvol_pct is None and fallback_dvol_pct is not None and fallback_dvol_ts_ms is not None:
+        age = anchor_ms - int(fallback_dvol_ts_ms)
+        if 0 <= age <= max_dvol_staleness_ms:
+            dvol_pct = float(fallback_dvol_pct)
+            dvol_ts_ms = int(fallback_dvol_ts_ms)
+            dvol_source = "snapshots_jsonl_fallback"
+            dvol_err = None
+
+    if dvol_pct is None:
+        return {
+            **base_fail,
+            "rv_4h_pct": rv_4h_pct,
+            "rv_4h_window": rv_window,
+            "status": "transient",
+            "reason": dvol_err or "dvol_unavailable",
+        }
+    return evaluate_vol_regime_ratio(
+        rv_4h_pct=rv_4h_pct,
+        dvol_pct=dvol_pct,
+        threshold=threshold,
+        rv_4h_window=rv_window,
+        dvol_ts_ms=dvol_ts_ms,
+        dvol_source=dvol_source,
+        slot_ms=slot_ms,
+        checked_at_ms=now_ms,
+    )

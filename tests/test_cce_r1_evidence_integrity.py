@@ -62,6 +62,33 @@ class _FakeDeribitPublicClient:
         self.calls.append(("get_index_chart_data", {"index_name": index_name, "range_name": range_name}))
         return self._index_points
 
+    def get_tradingview_chart_data(
+        self,
+        *,
+        instrument_name: str = "BTC-PERPETUAL",
+        resolution: str = "1",
+        start_timestamp: int,
+        end_timestamp: int,
+    ) -> dict[str, Any]:
+        self.calls.append(("get_tradingview_chart_data", {"instrument_name": instrument_name, "resolution": resolution}))
+        anchor = (int(end_timestamp) // MINUTE) * MINUTE
+        ticks = [anchor - i * MINUTE for i in range(250, 0, -1)]
+        closes = [62_000.0 * (1.0 + (0.0002 if i % 2 == 0 else -0.0002)) for i in range(len(ticks))]
+        return {"status": "ok", "ticks": ticks, "close": closes}
+
+    def get_volatility_index_data(
+        self,
+        *,
+        currency: str = "BTC",
+        start_timestamp: int,
+        end_timestamp: int,
+        resolution: str = "60",
+    ) -> dict[str, Any]:
+        self.calls.append(("get_volatility_index_data", {"currency": currency, "resolution": resolution}))
+        anchor = (int(end_timestamp) // MINUTE) * MINUTE
+        rows = [[anchor - i * MINUTE, 55.0, 55.1, 54.9, 55.0] for i in range(15, 0, -1)]
+        return {"data": rows, "continuation": None}
+
 
 def _make_rich_p0_case(
     *,
@@ -865,7 +892,8 @@ def test_p0_2_financial_semantics_p0_strict_vs_legacy_parity() -> None:
     assert "（1）机械M1止损" in p0_text
     assert "独立触发机械退出，无须C条款破坏证据，也不等待模型确认" in p0_text
     assert "仅精确触及短腿不算M1触发" in p0_text
-    assert "（2）TP85止盈" in p0_text
+    assert "（2）止盈与交割：默认不挂TP85止盈单" in p0_text
+    assert "交割前60分钟静默" in p0_text
     assert "不构成主动退出权限" in p0_text
     assert "不再调用LLM进行Hold/Revoke复核" in p0_text
 

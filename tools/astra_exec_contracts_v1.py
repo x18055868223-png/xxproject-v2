@@ -723,7 +723,9 @@ class ExecConfig:
     max_entry_slice_btc: Decimal = Decimal("0.1")
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
     max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0100")
+    tp_enabled: bool = False
     tp_profit_capture_ratio: Decimal = Decimal("0.85")
+    m1_expiry_silence_ms: int = 3_600_000
     min_residual_bid_btc: Decimal = Decimal("0.0002")
     lx_retry_interval_ms: int = 5_000
     rx_stage1_window_ms: int = 3_000

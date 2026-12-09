@@ -282,7 +282,7 @@ def test_real_coordinator_public_status_contract_renders_honestly(tmp_path: Path
         coord = coord_mod.ExecutionCoordinator(
             mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1",
             store=st, adapter=adp, status_path=st_path, dossier_root=dos_root,
-            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1")),
+            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1"), tp_enabled=True),
         )
         coord.startup_init(now_ms=venue.server_time_ms)
         st_idle = coord.handle_capital_policy(

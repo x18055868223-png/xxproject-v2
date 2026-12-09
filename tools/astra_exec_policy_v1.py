@@ -115,12 +115,19 @@ def _matches_frozen_condition(episode, contract, digest):
     )
 
 
-def mechanical_condition_active(episode, contract, now_ms):
+def mechanical_condition_active(
+    episode,
+    contract,
+    now_ms,
+    *,
+    m1_expiry_silence_ms: int = ExecConfig.m1_expiry_silence_ms,
+):
     if episode.entry_halt_reason == "M1_MECHANICAL" or episode.m1_triggered_at_ms is not None:
         return True
+    cutoff_ms = episode.expiry_ms - max(0, int(m1_expiry_silence_ms or 0))
     return contract is not None and any(
         episode.created_at_ms <= recorded <= now_ms
-        and 0 < observed <= recorded and observed >= episode.decided_at_ms and observed < episode.expiry_ms
+        and 0 < observed <= recorded and observed >= episode.decided_at_ms and observed < cutoff_ms
         and _matches_frozen_condition(episode, contract, digest)
         for digest, observed, recorded in contract.mechanical_checks
     )
@@ -754,19 +761,23 @@ def _freeze_entry_closure(
     tp_target_capture_ratio: Decimal | None = None
     tp_substate: str | None = None
     if matched_qty > ZERO and not exit_latched and short_spec is not None:
-        plan = compute_tp_plan(
-            matched_net_credit_btc=matched_net_credit,
-            short_qty_btc=matched_qty,
-            short_spec=short_spec,
-            tp_spent_btc=ZERO,
-            profit_capture_ratio=config.tp_profit_capture_ratio,
-        )
-        tp_budget_total = plan.budget_total_btc
-        tp_cap_init = plan.limit_price_btc
-        tp_target_capture_ratio = plan.target_capture_ratio
-        tp_substate = plan.substate
-        if plan.alert:
-            alerts.append(plan.alert)
+        if not config.tp_enabled:
+            tp_substate = "TP_DISABLED"
+            tp_target_capture_ratio = None
+        else:
+            plan = compute_tp_plan(
+                matched_net_credit_btc=matched_net_credit,
+                short_qty_btc=matched_qty,
+                short_spec=short_spec,
+                tp_spent_btc=ZERO,
+                profit_capture_ratio=config.tp_profit_capture_ratio,
+            )
+            tp_budget_total = plan.budget_total_btc
+            tp_cap_init = plan.limit_price_btc
+            tp_target_capture_ratio = plan.target_capture_ratio
+            tp_substate = plan.substate
+            if plan.alert:
+                alerts.append(plan.alert)
 
     return {
         "entry_closed": True,
@@ -968,13 +979,16 @@ def evaluate_step(
     # 4. Alerts, Irreversible Exit Latch & Entry Halt triggers (P5 AI hold review retired in V2.3.1)
     if require_p5_facts and (p5_contract is None or not p5_contract.facts_readable):
         alerts.append("P5_FACTS_UNREADABLE")
-    # Clear any stale V2.2/V2.3.0 hold-review alerts carried across upgrade.
+    # Clear any stale V2.2/V2.3.0 hold-review alerts (and stale TP_UNATTAINABLE_ALERT when TP is disabled).
     alerts = [
         a for a in alerts
         if a not in {"HOLD_REVIEW_LLM_UNAVAILABLE", "HOLD_REVIEW_EVIDENCE_UNAVAILABLE"}
+        and (config.tp_enabled or a != "TP_UNATTAINABLE_ALERT")
     ]
 
-    m1_active = mechanical_condition_active(episode, p5_contract, now_ms)
+    m1_active = mechanical_condition_active(
+        episode, p5_contract, now_ms, m1_expiry_silence_ms=config.m1_expiry_silence_ms
+    )
     if p5_contract and p5_contract.revoked and not m1_active:
         notes.append("AI_REVOKE_RETIRED_IGNORED")
 
@@ -1331,94 +1345,108 @@ def evaluate_step(
                                     else:
                                         notes.append("RX_STAGE1_GUARD_WAIT")
 
-        # Branch 2: Sole Resting 85% GTC TP (kept into 08:00Z expiry; dynamic fee solver + != short_qty resync)
+        # Branch 2: Sole Resting 85% GTC TP (disabled by default; when off, cancel any legacy resting TP)
         elif entry_closed and short_qty > ZERO and short_spec is not None:
-            tp_spent = fills["tp_gross"] + fills["tp_fee"]
-            plan = compute_tp_plan(
-                matched_net_credit_btc=matched_net_credit,
-                short_qty_btc=short_qty,
-                short_spec=short_spec,
-                tp_spent_btc=tp_spent,
-                tp_budget_total_btc=tp_budget_total,
-                tp_cap_init_btc=tp_cap_init if tp_cap_init > ZERO else None,
-                profit_capture_ratio=config.tp_profit_capture_ratio,
-            )
-            tp_target_capture_ratio = plan.target_capture_ratio
-            open_by_label = {o.label for o in facts.open_orders if o.label}
-            active_tp = [c for c in tp_cmds if c.is_open_or_unknown]
-            if active_tp:
-                for idx, c in enumerate(active_tp):
-                    stale_cancel_retry = (
-                        c.status == CommandStatus.CANCEL_UNKNOWN
-                        and c.label in open_by_label
-                        and (c.cancel_requested_at_ms is None or (now_ms - c.cancel_requested_at_ms) >= 2_000)
-                    )
-                    if idx > 0 or (c.status == CommandStatus.OPEN and c.reserved_remaining != short_qty) or stale_cancel_retry:
+            if not config.tp_enabled:
+                tp_substate = "TP_DISABLED"
+                tp_target_capture_ratio = None
+                for c in tp_cmds:
+                    if c.is_open_or_unknown and _cancel_retry_ready(c):
                         actions.append(
                             PolicyAction(
                                 action_type=ActionType.CANCEL_BY_LABEL,
                                 target_cmd_id=c.cmd_id,
                                 target_label=c.label,
-                                reason="TP_QTY_MISMATCH_RESYNC",
+                                reason="TP_DISABLED",
                             )
                         )
-            elif not has_unknown_tp:
-                if plan.limit_price_btc < short_spec.tick_size:
-                    tp_substate = plan.substate
-                    if plan.alert:
-                        alerts.append(plan.alert)
-                else:
-                    p_cap = plan.limit_price_btc
-                    sb = facts.short_book
-                    if sb is not None and sb.min_price is not None and p_cap < sb.min_price:
-                        tp_substate = "TP_DEFERRED_EXCHANGE_BAND"
-                    elif venue_now_ms < (episode.expiry_ms - config.tp_submit_cutoff_ms):
-                        if sb is not None and sb.max_price is not None and sb.max_price > ZERO:
-                            p_cap = min(p_cap, round_tick_down(sb.max_price, short_spec))
-                        p_cap = round_tick_down(p_cap, short_spec)
-                        if p_cap >= short_spec.tick_size:
-                            tp_substate = (
-                                "TP_CLAMPED_TO_MIN_TICK"
-                                if plan.substate == "TP_CLAMPED_TO_MIN_TICK"
-                                else "TP_ACTIVE"
-                            )
-                            consec_tp_rej = 0
-                            last_tp_rej_ms = 0
-                            for c in reversed(tp_cmds):
-                                if (
-                                    c.status == CommandStatus.REJECTED
-                                    and c.amount == short_qty
-                                    and c.limit_price == p_cap
-                                ):
-                                    consec_tp_rej += 1
-                                    if last_tp_rej_ms == 0:
-                                        last_tp_rej_ms = int(c.updated_at_ms or c.created_at_ms)
-                                else:
-                                    break
-                            tp_backoff_wait = False
-                            if consec_tp_rej > 0 and config.tp_reject_backoff_schedule_ms:
-                                sched = config.tp_reject_backoff_schedule_ms
-                                wait_ms = sched[min(consec_tp_rej - 1, len(sched) - 1)]
-                                if last_tp_rej_ms > 0 and (now_ms - last_tp_rej_ms) < wait_ms:
-                                    tp_backoff_wait = True
-                            if tp_backoff_wait:
-                                notes.append("TP_REJECT_BACKOFF_WAIT")
-                            else:
-                                actions.append(
-                                    PolicyAction(
-                                        action_type=ActionType.SUBMIT,
-                                        purpose="TP",
-                                        instrument_name=episode.short_instrument,
-                                        direction="buy",
-                                        amount=short_qty,
-                                        limit_price=p_cap,
-                                        time_in_force="GTC",
-                                        reduce_only=True,
-                                        post_only=False,
-                                        reject_post_only=False,
-                                        reason=tp_substate,
-                                    )
+            else:
+                tp_spent = fills["tp_gross"] + fills["tp_fee"]
+                plan = compute_tp_plan(
+                    matched_net_credit_btc=matched_net_credit,
+                    short_qty_btc=short_qty,
+                    short_spec=short_spec,
+                    tp_spent_btc=tp_spent,
+                    tp_budget_total_btc=tp_budget_total,
+                    tp_cap_init_btc=tp_cap_init if tp_cap_init > ZERO else None,
+                    profit_capture_ratio=config.tp_profit_capture_ratio,
+                )
+                tp_target_capture_ratio = plan.target_capture_ratio
+                open_by_label = {o.label for o in facts.open_orders if o.label}
+                active_tp = [c for c in tp_cmds if c.is_open_or_unknown]
+                if active_tp:
+                    for idx, c in enumerate(active_tp):
+                        stale_cancel_retry = (
+                            c.status == CommandStatus.CANCEL_UNKNOWN
+                            and c.label in open_by_label
+                            and (c.cancel_requested_at_ms is None or (now_ms - c.cancel_requested_at_ms) >= 2_000)
+                        )
+                        if idx > 0 or (c.status == CommandStatus.OPEN and c.reserved_remaining != short_qty) or stale_cancel_retry:
+                            actions.append(
+                                PolicyAction(
+                                    action_type=ActionType.CANCEL_BY_LABEL,
+                                    target_cmd_id=c.cmd_id,
+                                    target_label=c.label,
+                                    reason="TP_QTY_MISMATCH_RESYNC",
                                 )
+                            )
+                elif not has_unknown_tp:
+                    if plan.limit_price_btc < short_spec.tick_size:
+                        tp_substate = plan.substate
+                        if plan.alert:
+                            alerts.append(plan.alert)
+                    else:
+                        p_cap = plan.limit_price_btc
+                        sb = facts.short_book
+                        if sb is not None and sb.min_price is not None and p_cap < sb.min_price:
+                            tp_substate = "TP_DEFERRED_EXCHANGE_BAND"
+                        elif venue_now_ms < (episode.expiry_ms - config.tp_submit_cutoff_ms):
+                            if sb is not None and sb.max_price is not None and sb.max_price > ZERO:
+                                p_cap = min(p_cap, round_tick_down(sb.max_price, short_spec))
+                            p_cap = round_tick_down(p_cap, short_spec)
+                            if p_cap >= short_spec.tick_size:
+                                tp_substate = (
+                                    "TP_CLAMPED_TO_MIN_TICK"
+                                    if plan.substate == "TP_CLAMPED_TO_MIN_TICK"
+                                    else "TP_ACTIVE"
+                                )
+                                consec_tp_rej = 0
+                                last_tp_rej_ms = 0
+                                for c in reversed(tp_cmds):
+                                    if (
+                                        c.status == CommandStatus.REJECTED
+                                        and c.amount == short_qty
+                                        and c.limit_price == p_cap
+                                    ):
+                                        consec_tp_rej += 1
+                                        if last_tp_rej_ms == 0:
+                                            last_tp_rej_ms = int(c.updated_at_ms or c.created_at_ms)
+                                    else:
+                                        break
+                                tp_backoff_wait = False
+                                if consec_tp_rej > 0 and config.tp_reject_backoff_schedule_ms:
+                                    sched = config.tp_reject_backoff_schedule_ms
+                                    wait_ms = sched[min(consec_tp_rej - 1, len(sched) - 1)]
+                                    if last_tp_rej_ms > 0 and (now_ms - last_tp_rej_ms) < wait_ms:
+                                        tp_backoff_wait = True
+                                if tp_backoff_wait:
+                                    notes.append("TP_REJECT_BACKOFF_WAIT")
+                                else:
+                                    actions.append(
+                                        PolicyAction(
+                                            action_type=ActionType.SUBMIT,
+                                            purpose="TP",
+                                            instrument_name=episode.short_instrument,
+                                            direction="buy",
+                                            amount=short_qty,
+                                            limit_price=p_cap,
+                                            time_in_force="GTC",
+                                            reduce_only=True,
+                                            post_only=False,
+                                            reject_post_only=False,
+                                            reason=tp_substate,
+                                        )
+                                    )
 
         # Branch 3: Unified Protection Residual Disposal (Spec 1.2.4 & 3.2: floor_px >= 0.0002, DTE > 15s)
         can_consider_lx = (

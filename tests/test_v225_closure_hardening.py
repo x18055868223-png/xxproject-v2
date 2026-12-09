@@ -546,6 +546,11 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
             }
         )
         non_tp_cmds = [c for c in st.get_commands(ep.episode_id) if c.purpose != "TP"]
+        tp_on_cfg = contracts.ExecConfig(
+            initial_qty_btc=coord.config.initial_qty_btc,
+            max_entry_slice_btc=coord.config.max_entry_slice_btc,
+            tp_enabled=True,
+        )
         step1 = policy.evaluate_step(
             ep_nom1,
             st.get_capital_auth(),
@@ -553,7 +558,7 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
             st.get_venue_events(ep.episode_id),
             facts_no_tp,
             now_ms=facts_now.server_time_ms,
-            config=coord.config,
+            config=tp_on_cfg,
             p5_contract=p5_ok,
         )
         assert step1.episode_patch.m1_entry_at_ms == step1.episode_patch.entry_started_at_ms
@@ -583,7 +588,7 @@ def test_v225_coordinator_policy_and_store_invariants(tmp_path: Path) -> None:
             st.get_venue_events(ep.episode_id),
             facts_no_tp,
             now_ms=facts_now.server_time_ms,
-            config=coord.config,
+            config=tp_on_cfg,
             p5_contract=p5_ok,
         )
         assert "TP_REJECT_BACKOFF_WAIT" in step2.notes and not step2.actions and step2.episode_patch.tp_substate in {"TP_ACTIVE", "TP_CLAMPED_TO_MIN_TICK"}

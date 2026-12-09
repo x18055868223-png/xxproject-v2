@@ -573,6 +573,86 @@ def _load_expiry_jsonl(
     return out
 
 
+VOL_REGIME_RATIO_THRESHOLD = market_snap.DEFAULT_VOL_REGIME_RATIO_THRESHOLD
+
+
+def _vol_regime_latch_path(root_path: Path, dossier_id: str, hand_id: str) -> Path:
+    return root_path / "vol_regime_skips" / f"{dossier_id}_{hand_id}.json"
+
+
+def _read_vol_regime_latch(root_path: Path, dossier_id: str, hand_id: str, slot_ms: int) -> dict[str, Any] | None:
+    p = _vol_regime_latch_path(root_path, dossier_id, hand_id)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if (
+        isinstance(doc, dict)
+        and doc.get("status") == "HAND_NOT_DEALT_VOL_REGIME"
+        and doc.get("dossier_id") == dossier_id
+        and doc.get("hand_id") == hand_id
+        and int(doc.get("slot_ms") or -1) == int(slot_ms)
+    ):
+        return doc
+    return None
+
+
+def _write_vol_regime_latch(
+    root_path: Path,
+    dossier_id: str,
+    hand_id: str,
+    slot_ms: int,
+    gate: Mapping[str, Any],
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    p = _vol_regime_latch_path(root_path, dossier_id, hand_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "schema": "vol_regime_skip_receipt@1.0.0",
+        "status": "HAND_NOT_DEALT_VOL_REGIME",
+        "dossier_id": dossier_id,
+        "hand_id": hand_id,
+        "slot_ms": int(slot_ms),
+        "recorded_at_ms": int(now_ms),
+        "threshold": gate.get("threshold", VOL_REGIME_RATIO_THRESHOLD),
+        "rv_4h_pct": gate.get("rv_4h_pct"),
+        "dvol_pct": gate.get("dvol_pct"),
+        "rv_4h_dvol_ratio": gate.get("rv_4h_dvol_ratio"),
+        "rv_4h_window": gate.get("rv_4h_window"),
+        "dvol_ts_ms": gate.get("dvol_ts_ms"),
+        "dvol_source": gate.get("dvol_source"),
+    }
+    seal.atomic_write_bytes(p, (json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return receipt
+
+
+def _fallback_dvol_from_snapshots(snapshots_jsonl: Path | str | None, slot_ms: int) -> tuple[float | None, int | None]:
+    if not snapshots_jsonl:
+        return None, None
+    sp = Path(snapshots_jsonl)
+    if not sp.is_file():
+        return None, None
+    try:
+        from tools import astra_underwriting_fact_context_v20 as _fc
+    except ImportError:
+        import astra_underwriting_fact_context_v20 as _fc  # type: ignore
+    try:
+        fact = _fc.latest_from_jsonl(sp, int(slot_ms))
+        if not isinstance(fact, Mapping):
+            return None, None
+        gex = ((fact.get("space_context") or {}).get("gex_info") or {}) if isinstance(fact.get("space_context"), Mapping) else {}
+        dv = gex.get("dvol")
+        ts = fact.get("asof_ms") or fact.get("ts_ms")
+        if dv is not None and not isinstance(dv, bool) and ts is not None:
+            return float(dv), int(ts)
+    except Exception:
+        return None, None
+    return None, None
+
+
 def _collect_scheduled_market_cases(
     *,
     slot_ms: int,
@@ -1696,6 +1776,65 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"status": "ERROR", "hand_id": hid, "error": f"{type(exc).__name__}:{exc}"})
     for slot_ms, expiry_ms, did, hid, hdir in scheduled_new:
         try:
+            latched = _read_vol_regime_latch(root_path, did, hid, slot_ms)
+            if latched is not None:
+                results.append(
+                    {
+                        "status": "HAND_NOT_DEALT_VOL_REGIME",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "latched": True,
+                        "vol_regime_gate": latched,
+                    }
+                )
+                continue
+
+            gate_client = (
+                _get_deribit_public_client()
+                if (args.deribit_base_url is None and args.cooldown_file is None)
+                else _get_deribit_public_client(
+                    deribit_base_url=args.deribit_base_url,
+                    cooldown_path=args.cooldown_file,
+                )
+            )
+            fb_dvol, fb_dvol_ts = _fallback_dvol_from_snapshots(args.snapshots_jsonl, slot_ms)
+            vol_gate = market_snap.capture_vol_regime_gate(
+                gate_client,
+                slot_ms=slot_ms,
+                now_ms=now_ms,
+                threshold=VOL_REGIME_RATIO_THRESHOLD,
+                fallback_dvol_pct=fb_dvol,
+                fallback_dvol_ts_ms=fb_dvol_ts,
+            )
+            if vol_gate.get("status") == "blocked_vol_regime":
+                receipt = _write_vol_regime_latch(
+                    root_path, did, hid, slot_ms, vol_gate, now_ms=now_ms
+                )
+                results.append(
+                    {
+                        "status": "HAND_NOT_DEALT_VOL_REGIME",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "latched": False,
+                        "vol_regime_gate": receipt,
+                    }
+                )
+                continue
+            if vol_gate.get("status") != "ok":
+                results.append(
+                    {
+                        "status": "DATA_BLOCKED",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "reason": vol_gate.get("reason") or "vol_regime_evidence_unavailable",
+                        "vol_regime_gate": vol_gate,
+                    }
+                )
+                continue
+
             mkt_diag: dict[str, Any] = {}
             src_doc = _collect_scheduled_market_cases(
                 slot_ms=slot_ms,
@@ -1705,6 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan_doc=plan_doc,
                 clock=lambda: int(time.time() * 1000),
                 diagnostics=mkt_diag,
+                public_client=gate_client,
                 snapshots_jsonl=args.snapshots_jsonl,
                 current_map_path=args.current_map_path,
                 deribit_base_url=args.deribit_base_url,
@@ -1717,6 +1857,7 @@ def main(argv: list[str] | None = None) -> int:
                     entry["diagnostics"] = mkt_diag
                 results.append(entry)
                 continue
+            src_doc["vol_regime_gate"] = vol_gate
             results.append(
                 freeze_and_advance_hand(
                     root_path,

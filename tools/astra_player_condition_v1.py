@@ -157,7 +157,10 @@ def compare_ard_basis(frozen_path, current_facts, check_at_ms):
         note='以入场Pin作固定参照；新增指入场后才可得，观测早于入场的不冒充新迁移。不同窗/半宽/口径不比较停留率或离返；复核事实不自动触发Revoke，破坏仍由原冻结规则判断。')
 
 
-def check_condition_record(record, index_path, check_at_ms):
+DEFAULT_M1_EXPIRY_SILENCE_MS = 3_600_000
+
+
+def check_condition_record(record, index_path, check_at_ms, *, expiry_silence_ms=None):
     """Evaluate one validated condition record in-memory against a UTC minute index path."""
     def result(status, reason, **facts):
         return dict(status=status, check_at_ms=check_at_ms, reason=reason, **facts)
@@ -169,6 +172,19 @@ def check_condition_record(record, index_path, check_at_ms):
     c, clock = record['contract'], record['check_clock']
     if type(check_at_ms) is not int or check_at_ms >= c['expiry_ms']:
         return result('uncheckable', '仅检查有效期限内的约定UTC时刻。')
+    raw_silence = (
+        record.get('m1_expiry_silence_ms', DEFAULT_M1_EXPIRY_SILENCE_MS)
+        if expiry_silence_ms is None
+        else expiry_silence_ms
+    )
+    silence_ms = max(0, int(raw_silence or 0))
+    if silence_ms > 0 and check_at_ms >= (c['expiry_ms'] - silence_ms):
+        return result(
+            'not_triggered',
+            '交割前静默窗口内不触发M1机械止损。',
+            silenced=True,
+            stopped_reason='m1_expiry_silence',
+        )
     if check_at_ms < clock['first_at_ms'] or (check_at_ms - clock['first_at_ms']) % clock['interval_ms']:
         return result('not_due', '不是入场时冻结的检查点，不作触发判断。')
     if not isinstance(index_path, dict) or not isinstance(index_path.get('points'), list):
@@ -221,7 +237,7 @@ def check_condition_record(record, index_path, check_at_ms):
                   return_after_latest_entry_ms=new[-1]['returned_ms'] if new else None)
 
 
-def check_condition(frozen_path, index_path, check_at_ms):
+def check_condition(frozen_path, index_path, check_at_ms, *, expiry_silence_ms=None):
     """Read the frozen rule; return its factual status, never a trading action.
 
     Missing/off-grid samples are uncheckable. Old pre-entry paths and future data
@@ -232,7 +248,7 @@ def check_condition(frozen_path, index_path, check_at_ms):
     except (OSError, ValueError, KeyError, TypeError):
         return dict(status='uncheckable', check_at_ms=check_at_ms,
                     reason='原冻结条件或检查/确认口径缺失，不能判触发或未触发。')
-    return check_condition_record(record, index_path, check_at_ms)
+    return check_condition_record(record, index_path, check_at_ms, expiry_silence_ms=expiry_silence_ms)
 
 
 def _contract_legs(contract):

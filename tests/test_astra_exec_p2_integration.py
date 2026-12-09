@@ -672,6 +672,7 @@ def _new_coord(
         max_entry_slice_btc=D(max_entry_slice_btc),
         entry_window_ms=entry_window_ms,
         min_net_credit_per_btc=D(min_net_credit_per_btc),
+        tp_enabled=True,
     )
     coord = coord_mod.ExecutionCoordinator(
         mode=mode,
@@ -899,7 +900,7 @@ def test_e2e_6_crash_restart_backoff_m1_and_stale_status(tmp_path: Path):
             adapter=adp2,
             status_path=st_path,
             dossier_root=dos_root,
-            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1")),
+            config=contracts.ExecConfig(initial_qty_btc=D("0.1"), max_entry_slice_btc=D("0.1"), tp_enabled=True),
         )
         coord2.startup_init(now_ms=venue.server_time_ms)
 
@@ -1639,6 +1640,7 @@ def _run_sim_exec_scenario(
         max_entry_slice_btc=D("0.1"),
         entry_window_ms=60_000,
         min_net_credit_per_btc=D("0.0008"),
+        tp_enabled=True,
     )
     st = store.ExecutionStore(db_path)
     coord = coord_mod.ExecutionCoordinator(
@@ -3583,6 +3585,7 @@ def test_live_mainnet_write_paths_recovery_and_takeover(tmp_path: Path, monkeypa
         c1 = coord_mod.ExecutionCoordinator(
             mode="LIVE", env_tag="live", subaccount_id="900001", store=st1, adapter=adp1,
             status_path=tmp_path / "st1.json", dossier_root=dos1,
+            config=contracts.ExecConfig(tp_enabled=True),
         )
         c1.startup_init(now_ms=v1.server_time_ms)
         c1.handle_capital_policy({"entry_armed": True, "budget_cap_btc": "0.20", "max_qty_btc": "0.1", "operator": "op"}, now_ms=v1.server_time_ms, run_tick_after=False)
@@ -3968,6 +3971,7 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
             adapter=adp_ok,
             status_path=tmp_path / "ok_st.json",
             dossier_root=dos_ok,
+            config=contracts.ExecConfig(tp_enabled=True),
         )
         c_ok.startup_init(now_ms=v_ok.server_time_ms)
         st_idle = c_ok.run_tick(now_ms=v_ok.server_time_ms)
@@ -4338,6 +4342,7 @@ def test_contract_b_status_slot_occupancy_and_settled_ledger_generation(tmp_path
     coord = coord_mod.ExecutionCoordinator(
         mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1", store=st, adapter=adp,
         status_path=status_path, dossier_root=dos_root,
+        config=contracts.ExecConfig(tp_enabled=True),
     )
     try:
         coord.startup_init(now_ms=venue.server_time_ms)

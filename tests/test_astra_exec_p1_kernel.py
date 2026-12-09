@@ -398,6 +398,7 @@ def _setup_put_spread(
         initial_qty_btc=target_qty,
         max_entry_slice_btc=max_entry_slice,
         min_net_credit_per_btc=min_net_credit,
+        tp_enabled=True,
     )
     return venue, ep, auth, cfg
 
@@ -1093,7 +1094,7 @@ def test_mandatory_multi_fault_combined_trajectory(tmp_path: Path):
     venue, ep, _, _ = _setup_put_spread(
         settlement_period="week", target_qty=D("1.0"), max_entry_slice=D("0.5"), budget_cap_btc=D("0.50")
     )
-    cfg = contracts.ExecConfig(initial_qty_btc=D("1.0"), max_entry_slice_btc=D("0.5"), entry_window_ms=15_000)
+    cfg = contracts.ExecConfig(initial_qty_btc=D("1.0"), max_entry_slice_btc=D("0.5"), entry_window_ms=15_000, tp_enabled=True)
     db_path = tmp_path / "multifault.sqlite3"
     st1 = store.ExecutionStore(db_path)
 

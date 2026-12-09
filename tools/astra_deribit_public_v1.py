@@ -218,6 +218,25 @@ class DeribitPublicClient:
         )
         return dict(res) if isinstance(res, Mapping) else {}
 
+    def get_volatility_index_data(
+        self,
+        *,
+        currency: str = "BTC",
+        start_timestamp: int,
+        end_timestamp: int,
+        resolution: str = "60",
+    ) -> dict[str, Any]:
+        res = self._raw_get(
+            "public/get_volatility_index_data",
+            {
+                "currency": currency,
+                "start_timestamp": int(start_timestamp),
+                "end_timestamp": int(end_timestamp),
+                "resolution": str(resolution),
+            },
+        )
+        return dict(res) if isinstance(res, Mapping) else {}
+
     def get_delivery_prices(
         self,
         index_name: str = "btc_usd",

@@ -112,7 +112,7 @@ def _new_armed_coord(
         adapter=adp,
         status_path=base_dir / "public_status.json",
         dossier_root=dossier_root,
-        config=contracts.ExecConfig(initial_qty_btc=D(qty_btc), max_entry_slice_btc=D(slice_btc)),
+        config=contracts.ExecConfig(initial_qty_btc=D(qty_btc), max_entry_slice_btc=D(slice_btc), tp_enabled=True),
     )
     coord.startup_init(now_ms=venue.server_time_ms)
     if armed:
@@ -1159,7 +1159,7 @@ def _new_live_armed_coord(
         adapter=adp,
         status_path=base_dir / "public_status.json",
         dossier_root=dossier_root,
-        config=contracts.ExecConfig(initial_qty_btc=D(qty_btc), max_entry_slice_btc=D(slice_btc)),
+        config=contracts.ExecConfig(initial_qty_btc=D(qty_btc), max_entry_slice_btc=D(slice_btc), tp_enabled=True),
     )
     coord.startup_init(now_ms=venue.server_time_ms)
     coord.handle_capital_policy(

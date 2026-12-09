@@ -342,7 +342,10 @@ function stageOf(ep, nowMs, takeover, cmds = []) {
   }
   if (ep.phase === "ENTRY" && !ep.entry_closed) return { key: "entry", text: "建仓中", tone: "live" };
   if (ep.entry_closed || ep.phase === "TP_MANAGED" || ep.phase === "ENTRY_CLOSED") {
-    return { key: "hold", text: "持仓 · 止盈托管", short: "止盈托管", tone: "live" };
+    const tpOff = String(ep.tp?.substate || "") === "TP_DISABLED";
+    return tpOff
+      ? { key: "hold", text: "持仓 · 到期持有", short: "到期持有", tone: "live" }
+      : { key: "hold", text: "持仓 · 止盈托管", short: "止盈托管", tone: "live" };
   }
   return { key: "unknown", text: "状态未知", tone: "none" };
 }
@@ -359,6 +362,7 @@ function tpLine(tp) {
     return { text: ["止盈单已成交（空头义务已解除）", spent, capTxt].filter(Boolean).join(" · "), tone: "ok" };
   }
   if (ordSt && UNKNOWN_CMD.has(ordSt)) return { text: "止盈单结果未知，核验中", tone: "bad" };
+  if (st === "TP_DISABLED") return { text: "默认不挂止盈单（到期自然交割）", tone: "" };
   if (st === "TP_ACTIVE" || st === "TP_CLAMPED_TO_MIN_TICK") {
     if (ordSt && ordSt !== "OPEN") return { text: "止盈单未在挂（等待重挂或核验）", tone: "warn" };
     if (st === "TP_ACTIVE") return { text: ["止盈单挂单中", px, rem].filter(Boolean).join(" · "), tone: "" };
@@ -727,7 +731,9 @@ function renderEpisode(m) {
     ? `实盘实际结束方式：${actualExitCn(ep.actual_exit_reason, ep.actual_exit_reason)}（REVOKE 未买回短腿）`
     : ep.exit_latched && ep.exit_latch_reason && ep.exit_latch_reason !== "AI_REVOKE"
       ? `退出原因：${EXIT_CN[ep.exit_latch_reason] || "其他"}（机械规则）`
-      : "建仓后不再调用 LLM 复核；止损由 M1 机械接管，止盈由 TP85 托管";
+      : String(ep.tp?.substate || "") === "TP_DISABLED"
+        ? "建仓后不再调用 LLM 复核；默认不挂 TP85，持仓由 M1（交割前60分钟静默）与到期交割管理"
+        : "建仓后不再调用 LLM 复核；止损由 M1 机械接管，止盈由 TP85 托管";
 
   // Real position & USDT primary cumulative PnL from authoritative BTC ledger.
   const shortQ = decNum(ep.short_pos_btc), protQ = decNum(ep.prot_pos_btc);
@@ -841,8 +847,10 @@ function renderEpisode(m) {
     const unck = m1.uncheckable && typeof m1.uncheckable === "object" ? m1.uncheckable : null;
     const dueArrLen = Array.isArray(unck?.due_checkpoints) ? unck.due_checkpoints.length : 0;
     const isCleared = Boolean(ep.short_liability_cleared || ep.cashflow_settled);
+    const isSilenced = String(gs?.stopped_reason || "") === "m1_expiry_silence";
     const m1Health = isCleared ? "INACTIVE" : String(m1.health || "OK").toUpperCase();
     const m1Chip = m1Health === "TRIGGERED" ? h("span", { class: "chip bad", text: "M1 已触发" })
+      : isSilenced && !isCleared ? h("span", { class: "chip", text: "交割前60m静默" })
       : m1Health === "INACTIVE" ? h("span", { class: "chip ok", text: "空头已清 · 已停止监测" })
       : m1Health.startsWith("UNCHECKABLE") ? h("span", { class: "chip bad", text: "M1 暂不可核验" })
       : m1Health === "AWAITING_FINALIZATION" ? h("span", { class: "chip warn", text: "等待分钟终结" })
@@ -872,6 +880,8 @@ function renderEpisode(m) {
        ep.cashflow_settled === true ? "以交易所流水为准" : "流水落齐前不计为结清"].filter(Boolean).join(" · ")
     : ep.short_liability_cleared ? "TP85 已成交，空头义务解除；保留残余保护腿至到期自然结算"
     : m.stage.key === "exit" ? "短腿买回后回收保护腿，再核对流水结清"
+    : String(ep.tp?.substate || "") === "TP_DISABLED"
+      ? "正常结束：到期自然交割；止损由 M1（交割前60分钟静默）/ 裸空保护机械执行（AI 盘中复核已退役）"
     : "正常结束：TP85 止盈成交或到期交割；止损由 M1 / 裸空保护机械执行（AI 盘中复核已退役）";
   rows.push(row("一局结束", renderTrack(m.track), endSub));
 

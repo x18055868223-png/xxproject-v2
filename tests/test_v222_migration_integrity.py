@@ -1114,6 +1114,21 @@ def _mock_deribit_http_server(
                 body = json.dumps({"result": {"data": chart_points}}).encode("utf-8")
             elif self.path.startswith("/api/v2/public/get_instruments") and instruments is not None:
                 body = json.dumps({"result": instruments}).encode("utf-8")
+            elif self.path.startswith("/api/v2/public/get_tradingview_chart_data"):
+                from urllib.parse import parse_qs, urlparse
+                qs = parse_qs(urlparse(self.path).query)
+                end_ts = int((qs.get("end_timestamp") or [int(time.time() * 1000)])[0])
+                anchor = (end_ts // 60_000) * 60_000
+                ticks = [anchor - i * 60_000 for i in range(250, 0, -1)]
+                closes = [spot_price * (1.0 + (0.0002 if i % 2 == 0 else -0.0002)) for i in range(len(ticks))]
+                body = json.dumps({"result": {"status": "ok", "ticks": ticks, "close": closes}}).encode("utf-8")
+            elif self.path.startswith("/api/v2/public/get_volatility_index_data"):
+                from urllib.parse import parse_qs, urlparse
+                qs = parse_qs(urlparse(self.path).query)
+                end_ts = int((qs.get("end_timestamp") or [int(time.time() * 1000)])[0])
+                anchor = (end_ts // 60_000) * 60_000
+                rows = [[anchor - i * 60_000, 55.0, 55.1, 54.9, 55.0] for i in range(15, 0, -1)]
+                body = json.dumps({"result": {"data": rows, "continuation": None}}).encode("utf-8")
             else:
                 self.send_response(404)
                 self.end_headers()
