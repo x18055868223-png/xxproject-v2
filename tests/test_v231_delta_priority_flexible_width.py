@@ -882,10 +882,30 @@ def test_qualification_branches_credit_fee_skew_index_mismatch_capture_gaps_and_
     assert sel_c["outcome"] == "qualified" and sel_c["discovery"]["candidate"]["long_instrument"] == "BTC-9DEC26-49000-C"
     assert seen_c == [("BTC-9DEC26-47500-C", "BTC-9DEC26-50000-C"), ("BTC-9DEC26-47500-C", "BTC-9DEC26-49000-C")]
 
-    # 2. fee_unknown on 50000-C -> falls back to 49000-C
-    sel_f, _ = _run_case(lambda *a: None, override_fee=lambda s, l, pl: pl.update(fee={"basis": "unknown"}) if l == "BTC-9DEC26-50000-C" else None)
-    assert sel_f["outcome"] == "qualified" and sel_f["discovery"]["candidate"]["long_instrument"] == "BTC-9DEC26-49000-C"
-    assert "fee_unknown" in sel_f["rejected_candidates"][0]["reasons"]
+    # 2. fee_unknown / missing fee evidence on 50000-C -> MUST be transient (NO silent downgrade to 49000-C,
+    #    NO all_ranked_disqualified, NEVER proves market absence!)
+    sel_f, seen_f = _run_case(lambda *a: None, override_fee=lambda s, l, pl: pl.update(fee={"basis": "unknown"}) if l == "BTC-9DEC26-50000-C" else None)
+    assert sel_f["outcome"] == "transient"
+    assert seen_f == [("BTC-9DEC26-47500-C", "BTC-9DEC26-50000-C")]
+    assert "fee_unknown" in sel_f["reasons"]
+    assert sel_f["discovery"]["candidate"]["long_instrument"] == "BTC-9DEC26-50000-C"
+    assert sel_f["discovery"]["width_policy"].get("all_ranked_disqualified") is not True
+    assert sel_f["discovery"]["width_policy"]["fallback_applied"] is False
+
+    # 2b. Missing/invalid quote credit or invalid fee components -> transient (NOT economic disqualifier)
+    verdict_missing_credit, rsn_mc, _ = discovery.classify_snapshot_qualification(
+        {"market": {"quote": {"gap_reasons": [], "credit_btc": None}}, "fee": {"amount_btc": 0.0001}, "economics": {}},
+    )
+    assert verdict_missing_credit == "transient" and rsn_mc == ["visible_credit_missing_or_invalid"]
+
+    verdict_bad_fee, rsn_bf, _ = discovery.classify_snapshot_qualification(
+        {
+            "market": {"quote": {"gap_reasons": [], "credit_btc": 0.003}},
+            "fee": {"amount_btc": None, "gap_reasons": ["fee_components_invalid"]},
+            "economics": {},
+        },
+    )
+    assert verdict_bad_fee == "transient" and rsn_bf == ["fee_components_invalid"]
 
     # 3. leg_book_time_skew -> transient, zero fallback!
     sel_sk, seen_sk = _run_case(lambda nm, s, l, b: b.update(timestamp=NOW_MS - 3_500) if nm == "BTC-9DEC26-50000-C" else None)
@@ -912,3 +932,97 @@ def test_qualification_branches_credit_fee_skew_index_mismatch_capture_gaps_and_
     assert sel_closed_all["discovery"]["width_policy"]["all_ranked_disqualified"] is True
     assert sel_closed_all["discovery"]["width_policy"]["fallback_applied"] is False
     assert len(sel_closed_all["discovery"]["width_policy"]["rejected_candidates"]) == 2
+
+
+def test_fee_unknown_across_all_candidates_never_proves_market_absence_in_workbench_or_deal_runner(tmp_path: Path) -> None:
+    """When every ranked candidate on a side has fee_unknown (missing fee evidence), neither Workbench
+    nor formal Deal Runner may mark all_ranked_disqualified=True, silently downgrade width, or prove market absence."""
+    chain = [
+        _opt(45000, "put", delta=-0.24),
+        _opt(43000, "put", delta=-0.08),
+        _opt(47500, "call", delta=0.25),
+        _opt(49000, "call", delta=0.06),
+        _opt(50000, "call", delta=0.03),
+    ]
+    metas = {r["instrument_name"]: r for r in chain}
+    probed_calls: list[tuple[str, str]] = []
+
+    def quote_call_fee_unknown(short_inst: str, long_inst: str, qty: float, *, now_ms: int) -> dict[str, Any]:
+        if short_inst.endswith("-C"):
+            probed_calls.append((short_inst, long_inst))
+
+        def tr(path: str, params: dict[str, Any]) -> dict[str, Any]:
+            nm = params["instrument_name"]
+            if path == "public/get_instrument":
+                m = dict(metas[nm])
+                if nm.endswith("-C"):
+                    # Remove taker_commission so configured_fee cannot compute -> fee_unknown
+                    m.pop("taker_commission", None)
+                return m
+            return _book(
+                nm,
+                bid=0.0045 if nm == short_inst else 0.0005,
+                ask=0.0049 if nm == short_inst else 0.0006,
+                delta=-0.24 if nm.endswith("-P") else 0.25,
+            )
+
+        return public_quote.capture_candidate(short_inst, long_inst, qty, transport=tr, clock_ms=lambda: now_ms)
+
+    # 1. Workbench: stops on #1 (47500/50000), zero silent downgrade to 49000, no all_ranked_disqualified, no proven absence
+    wb, snaps = make_workbench(tmp_path / "wb_fee_unk", clock=lambda: NOW_MS)
+    wb.discovery_capture = lambda *, now_ms: discovery.discover(chain, SPOT_USD, now_ms)
+    wb.quote_capture = quote_call_fee_unknown
+    write_fmz(snaps, native_gate(ts=NOW_MS - 1_000), now=NOW_MS)
+
+    view = wb.refresh(now_ms=NOW_MS, record_daily=False)
+    call_item = next(c for c in view["candidates"] if c["side"] == "call")
+    assert probed_calls == [("BTC-9DEC26-47500-C", "BTC-9DEC26-50000-C")]
+    assert call_item["discovery"]["candidate"]["long_instrument"] == "BTC-9DEC26-50000-C"
+    assert call_item["discovery"]["width_policy"].get("all_ranked_disqualified") is not True
+    assert call_item["discovery"]["width_policy"]["fallback_applied"] is False
+    proven_wb = market_snap.extract_proven_absent_sides_from_view(
+        view, target_expiry_ms=EXPIRY_MS, slot_ms=NOW_MS - 60_000, now_ms=NOW_MS, expected_short_delta_target_abs=0.24,
+    )
+    assert "call" not in proven_wb
+
+    # 2. Formal Deal Runner: capture_foreground_deal_cases stops on #1 (47500/50000) and emits empty absent_sides
+    deal_probes: list[str] = []
+
+    class _FeeUnknownClient:
+        def _raw_get(self, path: str, params: dict[str, Any] | None = None, **_kw: Any) -> Any:
+            p = path.lstrip("/")
+            if p == "public/get_index_price":
+                return {"index_price": SPOT_USD}
+            if p == "public/get_instruments":
+                return [{**r, "greeks": None} for r in chain]
+            if p == "public/get_instrument":
+                nm = params["instrument_name"]
+                m = dict(metas[nm])
+                if nm.endswith("-C"):
+                    deal_probes.append(nm)
+                    m.pop("taker_commission", None)
+                return m
+            if p == "public/get_order_book":
+                nm = params["instrument_name"]
+                row = metas[nm]
+                d = (row.get("greeks") or {}).get("delta", 0.05)
+                is_short = nm in {"BTC-9DEC26-45000-P", "BTC-9DEC26-47500-C"}
+                return _book(nm, bid=0.0045 if is_short else 0.0005, ask=0.0049 if is_short else 0.0006, delta=d)
+            if p == "public/get_book_summary_by_currency":
+                return []
+            if p == "public/get_tradingview_chart_data":
+                return {"ticks": [], "close": []}
+            raise AssertionError(p)
+
+    fg = market_snap.capture_foreground_deal_cases(
+        target_expiry_ms=EXPIRY_MS,
+        slot_ms=NOW_MS - 60_000,
+        now_ms=NOW_MS,
+        public_client=_FeeUnknownClient(),
+        clock=lambda: NOW_MS,
+    )
+    assert deal_probes == ["BTC-9DEC26-47500-C", "BTC-9DEC26-50000-C"]  # never probed 49000-C!
+    assert fg["absent_sides"] == {}
+    assert fg["discovered"]["candidates"]["call"]["width_policy"].get("all_ranked_disqualified") is not True
+    assert fg["discovered"]["candidates"]["call"]["candidate"]["long_instrument"] == "BTC-9DEC26-50000-C"
+

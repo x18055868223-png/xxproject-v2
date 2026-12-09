@@ -618,8 +618,10 @@ def classify_snapshot_qualification(
 
     Returns ``(verdict, reasons, short_leg_failed)`` where verdict is:
     - ``"qualified"``: valid synchronized quote, sufficient depth, positive net credit, valid fee.
-    - ``"transient"``: stale/skewed quote, index mismatch, or capture gap (NEVER silently fall back).
-    - ``"disqualified"``: genuine liquidity/spec/credit/fee disqualifier (safe to fall back).
+    - ``"transient"``: stale/skewed quote, index mismatch, capture gap, or missing/invalid quote/fee
+      evidence (NEVER silently fall back or prove market absence).
+    - ``"disqualified"``: explicit liquidity, contract-spec, or non-positive credit/net-credit
+      economic disqualifier (safe to fall back).
     """
     gaps = [str(g) for g in (capture_gaps or ()) if g]
     if gaps:
@@ -643,28 +645,47 @@ def classify_snapshot_qualification(
     if disq:
         return "disqualified", sorted(set(disq)), short_failed
     credit = quote.get("credit_btc")
-    if not isinstance(credit, (int, float)) or isinstance(credit, bool) or not math.isfinite(float(credit)) or float(credit) <= 0:
+    if not isinstance(credit, (int, float)) or isinstance(credit, bool) or not math.isfinite(float(credit)):
+        return "transient", ["visible_credit_missing_or_invalid"], False
+    if float(credit) <= 0:
         return "disqualified", ["non_positive_visible_credit"], False
     fee = snapshot.get("fee") if isinstance(snapshot.get("fee"), Mapping) else {}
     econ = snapshot.get("economics") if isinstance(snapshot.get("economics"), Mapping) else {}
+    fee_gaps = [str(g) for g in (fee.get("gap_reasons") or ()) if g]
+    if fee_gaps:
+        # Missing or invalid fee evidence is an evidence gap, never an economic disqualifier.
+        return "transient", sorted(set(fee_gaps)), False
     fee_btc: float | None = None
     net_btc: float | None = None
-    if fee.get("amount_btc") is not None:
+    raw_fee = fee.get("amount_btc")
+    raw_entry_fee = fee.get("entry_fee_btc")
+    if raw_fee is not None and not isinstance(raw_fee, bool):
         try:
-            fee_btc = float(fee["amount_btc"])
-            net_btc = float(econ["net_credit_after_fee_btc"]) if econ.get("net_credit_after_fee_btc") is not None else float(credit) - fee_btc
+            fee_btc = float(raw_fee)
+            raw_net = econ.get("net_credit_after_fee_btc")
+            net_btc = (
+                float(raw_net)
+                if raw_net is not None and not isinstance(raw_net, bool)
+                else float(credit) - fee_btc
+            )
         except (TypeError, ValueError):
             fee_btc = net_btc = None
-    elif fee.get("delivery_fee_status") == "conditional_itm" and fee.get("entry_fee_btc") is not None:
+    elif fee.get("delivery_fee_status") == "conditional_itm" and raw_entry_fee is not None and not isinstance(raw_entry_fee, bool):
         try:
-            fee_btc = float(fee["entry_fee_btc"])
-            net_btc = float(econ["net_credit_after_entry_fee_btc"]) if econ.get("net_credit_after_entry_fee_btc") is not None else float(credit) - fee_btc
+            fee_btc = float(raw_entry_fee)
+            raw_net = econ.get("net_credit_after_entry_fee_btc")
+            net_btc = (
+                float(raw_net)
+                if raw_net is not None and not isinstance(raw_net, bool)
+                else float(credit) - fee_btc
+            )
         except (TypeError, ValueError):
             fee_btc = net_btc = None
-    if fee_btc is None or not math.isfinite(fee_btc):
-        fee_gaps = [str(g) for g in (fee.get("gap_reasons") or ()) if g]
-        return "disqualified", sorted(set(fee_gaps or ["fee_unknown"])), False
-    if net_btc is None or not math.isfinite(net_btc) or net_btc <= 0:
+    if fee_btc is None or not math.isfinite(fee_btc) or fee_btc < 0:
+        return "transient", ["fee_unknown"], False
+    if net_btc is None or not math.isfinite(net_btc):
+        return "transient", ["net_credit_missing_or_invalid"], False
+    if net_btc <= 0:
         return "disqualified", ["non_positive_net_credit"], False
     return "qualified", [], False
 
@@ -746,9 +767,10 @@ def select_qualified_candidate(
 
     - Probes the top-ranked candidate first (0 extra API calls when #1 passes).
     - Propagates any exception from ``evaluate_entry`` immediately (429 / timeout / API error never triggers fallback).
-    - Stops immediately on transient quote issues (stale / skew / capture_gaps) without downgrading width/short.
-    - Advances only on genuine liquidity/spec/credit/fee disqualifiers; skips remaining widths of a short leg
-      when the short leg itself fails depth/book checks.
+    - Stops immediately on transient quote issues or missing/invalid quote/fee evidence (stale / skew /
+      capture_gaps / fee_unknown) without downgrading width/short or proving market absence.
+    - Advances only on explicit liquidity/spec or non-positive credit/net-credit economic disqualifiers;
+      skips remaining widths of a short leg when the short leg itself fails depth/book checks.
     """
     raw_ranked = candidate_info.get("ranked_candidates")
     if allow_fallback and isinstance(raw_ranked, Sequence) and not isinstance(raw_ranked, (str, bytes)) and len(raw_ranked) > 0:
