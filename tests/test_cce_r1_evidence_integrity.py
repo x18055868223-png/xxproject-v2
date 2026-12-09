@@ -982,7 +982,7 @@ def test_baseline_identity_retry_recovery_and_historical_immutability(
     h_new = dos / "dossiers" / "Deribit_BTC_NEW" / "hands" / "hand_new_001"
     id_new = json.loads((h_new / "evidence" / "identity.json").read_text(encoding="utf-8"))
     att_new = json.loads(next((h_new / "responses").glob("*/attempt.json")).read_text(encoding="utf-8"))
-    assert id_new["render_version"] == "player_input_p0_strict@1.3"
+    assert id_new["render_version"] == "player_input_p0_strict@1.4"
     assert isinstance(id_new.get("rules_sha256"), str) and len(id_new["rules_sha256"]) == 64
     assert isinstance(id_new.get("generator"), dict) and "astra_player_input_v1.py" in id_new["generator"]
     assert id_new["source_bundle_available_at_ms"] == max_read + 100

@@ -36,7 +36,7 @@ _SPOT_END_CLOCK_KEYS = ('end_ts_ms', 'complete_ts_ms', 'window_end_ms', 'end_ms'
 INPUT_PROFILE_LEGACY = 'legacy_v1'
 INPUT_PROFILE_P0_STRICT = 'p0_strict@1'
 SUPPORTED_INPUT_PROFILES = (INPUT_PROFILE_LEGACY, INPUT_PROFILE_P0_STRICT)
-RENDER_VERSION = 'player_input_p0_strict@1.3'
+RENDER_VERSION = 'player_input_p0_strict@1.4'
 ARD_READING_STRICT = (
     '\n\nARD责任判读：责任边界→入区前路径→短腿穿越与回收→ARD→量价反证→两侧择优→条件冻结。'
     '读取可得的贴近、离返、迁移事实，结合Pin相对两侧短腿的位置、当前余量与剩余期限，'
@@ -1389,16 +1389,30 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
             f'若缺少关键资料实质阻塞判断，才输出 Unknown。'
         )
     else:
-        decision_policy = (
-            '至少一侧责任路径条件可接受时，必须Accept并选侧。只有Put和Call分别有足以排除其承担条件的具体不利事实，才Reject。'
-            '关键反证必须审查，但不自动排除该侧。没有可接受侧且关键资料实质阻塞判断时，才Unknown。'
-            if include_ard else '至少一侧可接受就必须Accept并选侧；两侧都有具体不利事实才Reject；没有可接受侧且关键资料实质阻塞判断才Unknown。'
+        if strict_profile:
+            decision_policy = (
+                '存在责任路径条件清晰可接受的一侧时，输出Accept并择优选侧；若Put和Call分别存在足以排除承担条件的具体不利事实，'
+                '或双侧均缺乏可证实净优势且面临活跃反向压力时，输出Reject。关键反证必须审查，但不自动排除该侧。'
+                '没有可接受侧且关键资料实质阻塞判断时，才Unknown。'
+                if include_ard else '存在清晰可接受一侧时输出Accept并选侧；若两侧均存在具体不利事实或均缺乏可证实净优势则输出Reject；没有可接受侧且关键资料实质阻塞判断才Unknown。'
+            )
+        else:
+            decision_policy = (
+                '至少一侧责任路径条件可接受时，必须Accept并选侧。只有Put和Call分别有足以排除其承担条件的具体不利事实，才Reject。'
+                '关键反证必须审查，但不自动排除该侧。没有可接受侧且关键资料实质阻塞判断时，才Unknown。'
+                if include_ard else '至少一侧可接受就必须Accept并选侧；两侧都有具体不利事实才Reject；没有可接受侧且关键资料实质阻塞判断才Unknown。'
+            )
+    if include_ard:
+        protection_review = (
+            '\n历史窗内曾达到或越过短腿或保护腿，即使现已回到责任外，也须按时间演进客观审查：'
+            '严格区分价格顺势位移脱离旧成交区所留下的历史越界痕迹，与当前仍朝该侧短腿推进的活跃压力。'
+            '最近较浅进入不能替代完整历史；已远离现价的顺势旧越界记录不单独构成Reject，亦不构成逆势转向另一侧的反证。'
+            if strict_profile else
+            '\n历史窗内曾达到或越过保护腿，即使现已回到责任外，也须纳入该侧最强反证审查。区分窗首已越界、'
+            '窗内确认的进入、最近进入与回收、当前所在侧。最近较浅进入不能替代完整历史，旧越界不单独构成Reject。'
         )
-    protection_review = (
-        '\n历史窗内曾达到或越过保护腿，即使现已回到责任外，也须纳入该侧最强反证审查。区分窗首已越界、'
-        '窗内确认的进入、最近进入与回收、当前所在侧。最近较浅进入不能替代完整历史，旧越界不单独构成Reject。'
-        if include_ard else ''
-    )
+    else:
+        protection_review = ''
     if is_single_side:
         rejection_output = f'Reject写明排除 {avail_title} 侧承担条件的具体依据'
     else:
@@ -1431,8 +1445,13 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
     else:
         read_line = f"Put读取于{stamp(raw_cards['put']['read_at_ms'])}，Call读取于{stamp(raw_cards['call']['read_at_ms'])}；这是冻结截面，不冒称当前行情。"
         rules_intro = f'现象≠结论。两侧须按同一标准审完，展示顺序不代表优先级，不能在先读一侧勉强可接受后停止。{decision_policy}'
+        compare_tail = (
+            '在本期预期波动尺度下的短腿余量是一阶基础边界，须与入区前结构及活跃量价反证联合审视（OI与历史穿越次数不单独决定选侧）；若双侧综合权衡后确无任一侧具备可承担条件，如实说明并输出Reject，严禁为维持发牌而编造优势或强行Accept。'
+            if strict_profile else
+            '距离、OI、穿越次数不单独决定选侧；确无可证实优势时如实说明，仍作有条件的Accept选择，不编造优势或因平局弃权。'
+        )
         compare_rule = (
-            '双方都可建立时必须择优：围绕本次交割前的责任路径，比较入区前结构、测试与回收、当前所在侧，以及在剩余期限和本期尺度下哪侧更少依赖尚未出现的阻断或回收。指出具体相对优势及最强反证；不能用“这侧也能接受”代替比较，也不能给两侧设置不同的宽严标准。距离、OI、穿越次数不单独决定选侧；确无可证实优势时如实说明，仍作有条件的Accept选择，不编造优势或因平局弃权。接受只表示路径条件可接受，不表示已授权交易。'
+            f'双方都可建立时必须择优：围绕本次交割前的责任路径，比较入区前结构、测试与回收、当前所在侧，以及在剩余期限和本期尺度下哪侧更少依赖尚未出现的阻断或回收。指出具体相对优势及最强反证；不能用“这侧也能接受”代替比较，也不能给两侧设置不同的宽严标准。{compare_tail}接受只表示路径条件可接受，不表示已授权交易。'
             f'{protection_review}'
         )
         put_section = section_by_side['put']

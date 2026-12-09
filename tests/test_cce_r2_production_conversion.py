@@ -599,8 +599,8 @@ def test_a0_plus_isolated_and_excluded_from_server_tarball() -> None:
     assert prompt_doc["prompt_version"] == "player_initial_system@1.7-underwriting"
     assert cand_doc["production_activated"] is False
     assert isinstance(cand_doc["based_on_sha256"], str) and len(cand_doc["based_on_sha256"]) == 64
-    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.3"
-    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.3"
+    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.4"
+    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.4"
 
     # Server tarball entries must NOT include docs/research/cce artifacts
     entries, _, _ = build_release._collect_entries(ROOT)

@@ -574,10 +574,227 @@ def _load_expiry_jsonl(
 
 
 VOL_REGIME_RATIO_THRESHOLD = market_snap.DEFAULT_VOL_REGIME_RATIO_THRESHOLD
+DEFAULT_TABLE_EFFECTIVE_BARRIER_MIN = 0.76
+BARRIER_GATE_DVOL_MIN_PCT = 5.0
+BARRIER_GATE_DVOL_MAX_PCT = 350.0
+_BARRIER_GATE_TOL = 1e-12
 
 
 def _vol_regime_latch_path(root_path: Path, dossier_id: str, hand_id: str) -> Path:
     return root_path / "vol_regime_skips" / f"{dossier_id}_{hand_id}.json"
+
+
+def _barrier_skip_latch_path(root_path: Path, dossier_id: str, hand_id: str) -> Path:
+    return root_path / "barrier_skips" / f"{dossier_id}_{hand_id}.json"
+
+
+def _read_barrier_skip_latch(root_path: Path, dossier_id: str, hand_id: str, slot_ms: int) -> dict[str, Any] | None:
+    p = _barrier_skip_latch_path(root_path, dossier_id, hand_id)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if (
+        isinstance(doc, dict)
+        and doc.get("status") == "HAND_NOT_DEALT_BARRIER_COLLAPSE"
+        and doc.get("dossier_id") == dossier_id
+        and doc.get("hand_id") == hand_id
+        and type(doc.get("slot_ms")) is int
+        and doc.get("slot_ms") == int(slot_ms)
+    ):
+        return doc
+    return None
+
+
+def _write_barrier_skip_latch(
+    root_path: Path,
+    dossier_id: str,
+    hand_id: str,
+    slot_ms: int,
+    barrier_gate: Mapping[str, Any],
+    *,
+    now_ms: int,
+) -> dict[str, Any]:
+    p = _barrier_skip_latch_path(root_path, dossier_id, hand_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        "schema": "barrier_skip_receipt@1.0.0",
+        "status": "HAND_NOT_DEALT_BARRIER_COLLAPSE",
+        "dossier_id": dossier_id,
+        "hand_id": hand_id,
+        "slot_ms": int(slot_ms),
+        "recorded_at_ms": int(now_ms),
+        "threshold": barrier_gate.get("threshold", DEFAULT_TABLE_EFFECTIVE_BARRIER_MIN),
+        "d_eff_table": barrier_gate.get("d_eff_table"),
+        "eff_vol_denom": barrier_gate.get("eff_vol_denom"),
+        "dvol_pct": barrier_gate.get("dvol_pct"),
+        "rv_4h_dvol_ratio": barrier_gate.get("rv_4h_dvol_ratio"),
+        "sides": barrier_gate.get("sides"),
+    }
+    seal.atomic_write_bytes(p, (json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return receipt
+
+
+def evaluate_table_effective_barrier_gate(
+    src_doc: Mapping[str, Any] | None,
+    vol_gate: Mapping[str, Any] | None,
+    *,
+    threshold: float = DEFAULT_TABLE_EFFECTIVE_BARRIER_MIN,
+) -> dict[str, Any]:
+    """Evaluate whole-table zero-momentum effective predictive barrier d_eff_table >= threshold.
+
+    Never drops an individual side from src_doc; returns one of:
+    - status="ok" (d_eff_table >= threshold)
+    - status="blocked_barrier_collapse" (d_eff_table + 1e-12 < threshold)
+    - status="data_blocked" (missing/invalid vol inputs or non-OTM/malformed geometry)
+    """
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(float(threshold))
+        or float(threshold) <= 0.0
+    ):
+        return {
+            "schema": "table_barrier_gate@1.0.0",
+            "threshold": None,
+            "d_eff_table": None,
+            "eff_vol_denom": None,
+            "dvol_pct": None,
+            "rv_4h_dvol_ratio": None,
+            "sides": {},
+            "status": "data_blocked",
+            "reason": "barrier_gate_invalid_threshold",
+        }
+    threshold_f = float(threshold)
+    base: dict[str, Any] = {
+        "schema": "table_barrier_gate@1.0.0",
+        "threshold": threshold_f,
+        "d_eff_table": None,
+        "eff_vol_denom": None,
+        "dvol_pct": None,
+        "rv_4h_dvol_ratio": None,
+        "sides": {},
+    }
+    if not isinstance(vol_gate, Mapping) or vol_gate.get("status") != "ok":
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_vol_gate_not_ok"}
+    raw_dvol = vol_gate.get("dvol_pct")
+    raw_ratio = vol_gate.get("rv_4h_dvol_ratio")
+    if isinstance(raw_dvol, bool) or isinstance(raw_ratio, bool) or raw_dvol is None or raw_ratio is None:
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_vol_inputs"}
+    try:
+        dvol_pct = float(raw_dvol)
+        rv_ratio = float(raw_ratio)
+    except (TypeError, ValueError):
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_vol_inputs"}
+    if not (math.isfinite(dvol_pct) and BARRIER_GATE_DVOL_MIN_PCT <= dvol_pct <= BARRIER_GATE_DVOL_MAX_PCT):
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_dvol_pct"}
+    if not (math.isfinite(rv_ratio) and rv_ratio >= 0.0):
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_rv_ratio"}
+    eff_vol_denom = 0.5 + 0.5 * rv_ratio
+
+    if not isinstance(src_doc, Mapping):
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+    cases = src_doc.get("cases")
+    cards = src_doc.get("cards")
+    if not isinstance(cases, (list, tuple)) or not isinstance(cards, (list, tuple)) or not cases or not cards:
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+
+    cards_by_side: dict[str, Mapping[str, Any]] = {}
+    for card in cards:
+        if not isinstance(card, Mapping):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        s_name = str(card.get("side") or "").strip().lower()
+        if s_name not in {"put", "call"} or s_name in cards_by_side:
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        cards_by_side[s_name] = card
+
+    avail_sides: list[str] = []
+    for case in cases:
+        if not isinstance(case, Mapping):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        c_side: str | None = None
+        try:
+            ref = (case.get("refs") or {}).get("L1.contract")
+            if isinstance(ref, Mapping):
+                c_vals = ((case.get("layers") or {}).get(ref["layer"]) or [])[int(ref["index"])]["values"]
+                c_side = str(c_vals.get("side") or "").strip().lower()
+        except Exception:
+            c_side = None
+        if c_side not in {"put", "call"} or c_side in avail_sides:
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        avail_sides.append(c_side)
+
+    sides_diag: dict[str, dict[str, float]] = {}
+    raw_d_effs: list[float] = []
+    for side in ("put", "call"):
+        if side not in avail_sides:
+            continue
+        card = cards_by_side.get(side)
+        if card is None:
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        try:
+            contract, _ = seal.extract_source_contract(src_doc, side)
+            raw_ks = contract.get("short_strike_usd")
+            raw_exp = contract.get("expiry_ms")
+            raw_s0 = card.get("index_usd")
+            raw_read = card.get("read_at_ms")
+            if (
+                isinstance(raw_ks, bool)
+                or isinstance(raw_exp, bool)
+                or isinstance(raw_s0, bool)
+                or isinstance(raw_read, bool)
+                or not isinstance(raw_exp, int)
+                or not isinstance(raw_read, int)
+            ):
+                return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+            ks = float(raw_ks)
+            s0 = float(raw_s0)
+            exp_ms = int(raw_exp)
+            read_ms = int(raw_read)
+        except Exception:
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        if not (math.isfinite(ks) and ks > 0.0 and math.isfinite(s0) and s0 > 0.0 and 0 < read_ms < exp_ms):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        # Strict OTM guard: Put requires S_0 > K_s, Call requires K_s > S_0.
+        if (side == "put" and not (s0 > ks)) or (side == "call" and not (ks > s0)):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+
+        tau_ms = exp_ms - read_ms
+        tau_years = tau_ms / (365.0 * 86_400_000.0)
+        em_dvol_usd = s0 * (dvol_pct / 100.0) * math.sqrt(tau_years)
+        if not (math.isfinite(em_dvol_usd) and em_dvol_usd > 0.0):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        d_nominal = abs(s0 - ks) / em_dvol_usd
+        d_eff = d_nominal / eff_vol_denom
+        if not (math.isfinite(d_nominal) and math.isfinite(d_eff)):
+            return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+        raw_d_effs.append(d_eff)
+        sides_diag[side] = {
+            "index_usd": round(s0, 4),
+            "short_strike_usd": round(ks, 4),
+            "tau_hours": round(tau_ms / 3_600_000.0, 4),
+            "em_dvol_usd": round(em_dvol_usd, 4),
+            "d_nominal": round(d_nominal, 6),
+            "d_eff": round(d_eff, 6),
+        }
+
+    if not raw_d_effs:
+        return {**base, "status": "data_blocked", "reason": "barrier_gate_invalid_candidate_geometry"}
+    d_eff_table = max(raw_d_effs)
+    out = {
+        "schema": "table_barrier_gate@1.0.0",
+        "threshold": float(threshold),
+        "d_eff_table": round(d_eff_table, 6),
+        "eff_vol_denom": round(eff_vol_denom, 6),
+        "dvol_pct": round(dvol_pct, 4),
+        "rv_4h_dvol_ratio": round(rv_ratio, 6),
+        "sides": sides_diag,
+    }
+    if d_eff_table + _BARRIER_GATE_TOL < float(threshold):
+        return {**out, "status": "blocked_barrier_collapse", "reason": "HAND_NOT_DEALT_BARRIER_COLLAPSE"}
+    return {**out, "status": "ok", "reason": None}
 
 
 def _read_vol_regime_latch(root_path: Path, dossier_id: str, hand_id: str, slot_ms: int) -> dict[str, Any] | None:
@@ -1790,6 +2007,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 continue
 
+            latched_barrier = _read_barrier_skip_latch(root_path, did, hid, slot_ms)
+            if latched_barrier is not None:
+                results.append(
+                    {
+                        "status": "HAND_NOT_DEALT_BARRIER_COLLAPSE",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "latched": True,
+                        "barrier_gate": latched_barrier,
+                    }
+                )
+                continue
+
             gate_client = (
                 _get_deribit_public_client()
                 if (args.deribit_base_url is None and args.cooldown_file is None)
@@ -1857,7 +2088,41 @@ def main(argv: list[str] | None = None) -> int:
                     entry["diagnostics"] = mkt_diag
                 results.append(entry)
                 continue
+            barrier_gate = evaluate_table_effective_barrier_gate(
+                src_doc,
+                vol_gate,
+                threshold=DEFAULT_TABLE_EFFECTIVE_BARRIER_MIN,
+            )
+            if barrier_gate.get("status") == "blocked_barrier_collapse":
+                b_receipt = _write_barrier_skip_latch(
+                    root_path, did, hid, slot_ms, barrier_gate, now_ms=now_ms
+                )
+                results.append(
+                    {
+                        "status": "HAND_NOT_DEALT_BARRIER_COLLAPSE",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "latched": False,
+                        "barrier_gate": b_receipt,
+                    }
+                )
+                continue
+            if barrier_gate.get("status") != "ok":
+                results.append(
+                    {
+                        "status": "DATA_BLOCKED",
+                        "hand_id": hid,
+                        "dossier_id": did,
+                        "slot_ms": slot_ms,
+                        "reason": barrier_gate.get("reason") or "barrier_gate_data_blocked",
+                        "barrier_gate": barrier_gate,
+                    }
+                )
+                continue
+
             src_doc["vol_regime_gate"] = vol_gate
+            src_doc["barrier_gate"] = barrier_gate
             results.append(
                 freeze_and_advance_hand(
                     root_path,
