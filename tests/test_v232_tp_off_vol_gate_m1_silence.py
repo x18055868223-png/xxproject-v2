@@ -170,23 +170,28 @@ def test_vol_regime_gate_formula_boundaries_scale_guard_and_missing_evidence() -
     slot_ms = int(dt.datetime(2026, 12, 11, 16, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
     now_ms = slot_ms + 60_000
 
-    # Exact formula check + 1.399 pass vs 1.400 block
-    chart_pass = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=50.0 * 1.399)
+    # Exact formula check + default 1.149 pass vs 1.150 block (plus explicit threshold=1.40 compat)
+    chart_pass = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=50.0 * 1.149)
     rv_pass, win_pass, err_pass = market_snap.compute_rv_4h_from_1m_chart(chart_pass, slot_ms=slot_ms, now_ms=now_ms)
     assert err_pass is None and rv_pass is not None and win_pass is not None
-    assert abs(rv_pass - 69.95) < 0.01
+    assert abs(rv_pass - 57.45) < 0.01
     assert win_pass["returns_count"] == 240 and win_pass["closes_count"] == 241
     assert win_pass["missing_bars"] == 0 and win_pass["annualization_factor"] == 2190.0
     assert win_pass["start_ms"] == slot_ms - 4 * HOUR and win_pass["end_ms"] == slot_ms
     g_pass = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=rv_pass, dvol_pct=50.0, rv_4h_window=win_pass, slot_ms=slot_ms)
-    assert g_pass["status"] == "ok" and g_pass["rv_4h_dvol_ratio"] < 1.40
+    assert g_pass["status"] == "ok" and g_pass["rv_4h_dvol_ratio"] < 1.15
 
-    chart_blk = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=50.0 * 1.400)
+    chart_blk = _make_1m_chart_for_target_rv(slot_ms, target_rv_pct=50.0 * 1.150)
     rv_blk, win_blk, err_blk = market_snap.compute_rv_4h_from_1m_chart(chart_blk, slot_ms=slot_ms, now_ms=now_ms)
     assert err_blk is None and rv_blk is not None
-    assert abs(rv_blk - 70.0) < 0.01
+    assert abs(rv_blk - 57.5) < 0.01
     g_blk = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=rv_blk, dvol_pct=50.0, rv_4h_window=win_blk, slot_ms=slot_ms)
     assert g_blk["status"] == "blocked_vol_regime" and g_blk["reason"] == "HAND_NOT_DEALT_VOL_REGIME"
+    # Explicit threshold override (1.40) stays backward-compatible
+    g_override_ok = market_snap.evaluate_vol_regime_ratio(
+        rv_4h_pct=rv_blk, dvol_pct=50.0, rv_4h_window=win_blk, slot_ms=slot_ms, threshold=1.40
+    )
+    assert g_override_ok["status"] == "ok" and g_override_ok["threshold"] == 1.40
 
     # 100x dimension / unit anti-mismatch guards (never pass, never mislabel as VOL_REGIME)
     g_dec_dvol = market_snap.evaluate_vol_regime_ratio(rv_4h_pct=75.0, dvol_pct=0.523)

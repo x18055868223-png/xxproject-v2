@@ -36,7 +36,7 @@ _SPOT_END_CLOCK_KEYS = ('end_ts_ms', 'complete_ts_ms', 'window_end_ms', 'end_ms'
 INPUT_PROFILE_LEGACY = 'legacy_v1'
 INPUT_PROFILE_P0_STRICT = 'p0_strict@1'
 SUPPORTED_INPUT_PROFILES = (INPUT_PROFILE_LEGACY, INPUT_PROFILE_P0_STRICT)
-RENDER_VERSION = 'player_input_p0_strict@1.4'
+RENDER_VERSION = 'player_input_p0_strict@1.5'
 ARD_READING_STRICT = (
     '\n\nARD责任判读：责任边界→入区前路径→短腿穿越与回收→ARD→量价反证→两侧择优→条件冻结。'
     '读取可得的贴近、离返、迁移事实，结合Pin相对两侧短腿的位置、当前余量与剩余期限，'
@@ -1391,10 +1391,10 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
     else:
         if strict_profile:
             decision_policy = (
-                '存在责任路径条件清晰可接受的一侧时，输出Accept并择优选侧；若Put和Call分别存在足以排除承担条件的具体不利事实，'
-                '或双侧均缺乏可证实净优势且面临活跃反向压力时，输出Reject。关键反证必须审查，但不自动排除该侧。'
+                '存在责任路径条件清晰可接受的一侧时，输出Accept并择优选侧；仅当Put和Call各自均存在足以排除其承担条件的具体不利事实'
+                '（含双侧各自均面临朝短腿推进的活跃反向压力）时，输出Reject。关键反证必须审查，但不自动排除该侧。'
                 '没有可接受侧且关键资料实质阻塞判断时，才Unknown。'
-                if include_ard else '存在清晰可接受一侧时输出Accept并选侧；若两侧均存在具体不利事实或均缺乏可证实净优势则输出Reject；没有可接受侧且关键资料实质阻塞判断才Unknown。'
+                if include_ard else '存在清晰可接受一侧时输出Accept并选侧；仅当两侧各自均存在足以排除承担条件的具体不利事实时才输出Reject；没有可接受侧且关键资料实质阻塞判断才Unknown。'
             )
         else:
             decision_policy = (
@@ -1446,7 +1446,7 @@ def build_input(put_case, call_case, put_card, call_card, *, events=None, index_
         read_line = f"Put读取于{stamp(raw_cards['put']['read_at_ms'])}，Call读取于{stamp(raw_cards['call']['read_at_ms'])}；这是冻结截面，不冒称当前行情。"
         rules_intro = f'现象≠结论。两侧须按同一标准审完，展示顺序不代表优先级，不能在先读一侧勉强可接受后停止。{decision_policy}'
         compare_tail = (
-            '在本期预期波动尺度下的短腿余量是一阶基础边界，须与入区前结构及活跃量价反证联合审视（OI与历史穿越次数不单独决定选侧）；若双侧综合权衡后确无任一侧具备可承担条件，如实说明并输出Reject，严禁为维持发牌而编造优势或强行Accept。'
+            '在本期预期波动尺度下的短腿余量是一阶基础边界，须与入区前结构及活跃量价反证联合审视（OI与历史穿越次数不单独决定选侧）；若双侧各自均满足可承担条件且优劣接近，如实说明双侧条件相近并择短腿余量或路径结构略优一侧输出Accept（双侧均可承担不构成Reject理由）；若双侧综合权衡后确无任一侧具备可承担条件，如实说明并输出Reject，严禁为维持发牌而编造优势或强行Accept。'
             if strict_profile else
             '距离、OI、穿越次数不单独决定选侧；确无可证实优势时如实说明，仍作有条件的Accept选择，不编造优势或因平局弃权。'
         )

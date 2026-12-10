@@ -43,6 +43,7 @@ if __package__:
         compute_margin_and_cash_requirements,
         compute_tp_plan,
         conservative_split_buy_outlay_btc,
+        conservative_split_sell_proceeds_btc,
         dec_str,
         explain_ep_max_price,
         facts_clock_skew_ms,
@@ -52,6 +53,8 @@ if __package__:
         round_tick_down,
         round_tick_up,
         short_mark_from_book,
+        spread_stress_loss_btc,
+        step_tick_down,
         sweep_ask_price,
         sweep_bid_price,
         trade_purpose_for_episode,
@@ -93,6 +96,7 @@ else:
         compute_margin_and_cash_requirements,
         compute_tp_plan,
         conservative_split_buy_outlay_btc,
+        conservative_split_sell_proceeds_btc,
         dec_str,
         explain_ep_max_price,
         facts_clock_skew_ms,
@@ -102,6 +106,8 @@ else:
         round_tick_down,
         round_tick_up,
         short_mark_from_book,
+        spread_stress_loss_btc,
+        step_tick_down,
         sweep_ask_price,
         sweep_bid_price,
         trade_purpose_for_episode,
@@ -1311,6 +1317,54 @@ def evaluate_step(
                                 p_cap = sb.max_price
                                 if sb.mark_price is None or sb.mark_price <= ZERO:
                                     alerts.append("MARK_MISSING_AT_REVOKE")
+                                if (
+                                    not operator_exit_all
+                                    and prot_pos >= buy_qty
+                                    and episode.short_strike_usd > ZERO
+                                    and episode.long_strike_usd > ZERO
+                                    and facts.spot_usd > ZERO
+                                ):
+                                    stress_loss_total = spread_stress_loss_btc(
+                                        side=episode.side,
+                                        short_strike_usd=episode.short_strike_usd,
+                                        long_strike_usd=episode.long_strike_usd,
+                                        spot_usd=facts.spot_usd,
+                                        qty_btc=buy_qty,
+                                        put_stress_spot_factor=config.put_stress_spot_factor,
+                                    )
+                                    lb_rx = facts.long_book
+                                    long_rec_total = ZERO
+                                    if (
+                                        _book_fresh_ok(lb_rx, now_ms, config.max_book_fetch_age_ms)
+                                        and long_spec is not None
+                                        and lb_rx is not None
+                                        and lb_rx.bid_price is not None
+                                        and lb_rx.bid_price.is_finite()
+                                        and lb_rx.bid_price > ZERO
+                                        and lb_rx.bid_amount.is_finite()
+                                        and lb_rx.bid_amount > ZERO
+                                    ):
+                                        lb_bid_sweep = sweep_bid_price(lb_rx, buy_qty)
+                                        if lb_bid_sweep is not None and lb_bid_sweep.is_finite() and lb_bid_sweep > ZERO:
+                                            lb_unit_bid = min(lb_rx.bid_price, lb_bid_sweep)
+                                            long_rec_total = max(
+                                                ZERO,
+                                                conservative_split_sell_proceeds_btc(lb_unit_bid, buy_qty, long_spec),
+                                            )
+                                    outlay_ceil_btc = stress_loss_total + long_rec_total
+                                    u_gross = outlay_ceil_btc / buy_qty
+                                    u_fee = min(short_spec.taker_commission, short_spec.fee_cap_ratio * u_gross)
+                                    p_dom = max(ZERO, u_gross - u_fee)
+                                    p_dom_tick = round_tick_down(p_dom, short_spec)
+                                    if (
+                                        p_dom_tick > ZERO
+                                        and conservative_split_buy_outlay_btc(p_dom_tick, buy_qty, short_spec)
+                                        > outlay_ceil_btc
+                                    ):
+                                        p_dom = step_tick_down(p_dom_tick, short_spec)
+                                    else:
+                                        p_dom = p_dom_tick
+                                    p_cap = min(sb.max_price, p_dom)
                             else:
                                 # Exact boolean complement: Stage 1 requires valid mark_price > 0
                                 if sb.mark_price is None or sb.mark_price <= ZERO:
@@ -1351,7 +1405,9 @@ def evaluate_step(
                                                 )
                                             )
                                     else:
-                                        notes.append("RX_STAGE1_GUARD_WAIT")
+                                        notes.append(
+                                            "RX_STAGE2_SPREAD_DOMINANCE_WAIT" if is_stage2 else "RX_STAGE1_GUARD_WAIT"
+                                        )
 
         # Branch 2: Sole Resting 85% GTC TP (disabled by default; when off, cancel any legacy resting TP)
         elif entry_closed and short_qty > ZERO and short_spec is not None:

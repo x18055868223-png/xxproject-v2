@@ -435,9 +435,9 @@ def test_deal_runner_asymmetric_table_retains_both_sides_and_hides_barrier_gate_
 
 
 def test_player_input_depoisoning_strict_profile_and_legacy_parity() -> None:
-    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.4"
-    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.4"
-    assert default_v1.DefaultCognitivePlugin.version == "player_initial_system@1.7-underwriting+render-1.4"
+    assert player_input.RENDER_VERSION == "player_input_p0_strict@1.5"
+    assert default_v1.DefaultCognitivePlugin.render_version == "player_input_p0_strict@1.5"
+    assert default_v1.DefaultCognitivePlugin.version == "player_initial_system@1.7-underwriting+render-1.5"
 
     from tests import test_cce_r1_evidence_integrity as cce1
     now_ms = int(dt.datetime(2026, 12, 11, 16, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)

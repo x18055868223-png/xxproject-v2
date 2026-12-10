@@ -112,8 +112,8 @@ def _validate_band_snapshot(source: Mapping[str, Any], *, min_read_ms: int) -> M
 
 class DefaultCognitivePlugin:
     name = "default_v1"
-    version = "player_initial_system@1.7-underwriting+render-1.4"
-    render_version = "player_input_p0_strict@1.4"
+    version = "player_initial_system@1.7-underwriting+render-1.5"
+    render_version = "player_input_p0_strict@1.5"
     include_cognitive_notes = True
 
     def __init__(self, prompt_path: Path | None = None) -> None:
