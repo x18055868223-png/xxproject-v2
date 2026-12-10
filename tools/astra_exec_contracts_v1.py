@@ -748,6 +748,7 @@ class ExecConfig:
     max_authorized_qty_btc: Decimal = Decimal("5.0")
     max_entry_slice_btc: Decimal = Decimal("0.1")
     entry_max_slippage_ticks: int = 1
+    reentry_mark_band_ticks: int = 2
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
     max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0100")
     tp_enabled: bool = False

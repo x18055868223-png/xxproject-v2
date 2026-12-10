@@ -5638,7 +5638,7 @@ class ExecutionCoordinator:
                         and not ep.exit_latched
                         and not any(c.is_blocking_unknown for c in cmds_pre)
                     )
-                    else (1_200 if pass_idx > 0 else 0)
+                    else (0 if ep.phase == LifecyclePhase.ENTRY else (1_200 if pass_idx > 0 else 0))
                 )
                 facts = self._fetch_facts_safe(
                     ep.short_instrument,

@@ -952,3 +952,153 @@ def test_exec_config_defaults_and_cli_main_resolution(
         coord_mod.main([*base_argv, "--max-qty-btc", "0.2", "--max-entry-slice-btc", "0.5"])
     with pytest.raises(ValueError):
         coord_mod.main([*base_argv, "--max-qty-btc", "0.2", "--entry-max-slippage-ticks", "9"])
+
+
+# ---------------------------------------------------------------------------
+# 7. Staircase-Eating Guard: Zero-Dust L1 Wipeout Blocks Deep L2 Sweep Until Replenishment
+# ---------------------------------------------------------------------------
+
+
+def test_staircase_eating_guard_blocks_exposed_l2_after_l1_wipeout_and_resumes_on_replenish(
+    tmp_path: Path,
+) -> None:
+    # Long: mark=0.0012, L1=(0.0013, 0.2), L2=(0.0018, 1.0) (+6 ticks above mark)
+    # Short: mark=0.0045, L1=(0.0044, 0.2), L2=(0.0039, 1.0) (-6 ticks below mark)
+    # Note: 0.0039 - 0.0018 = 0.0021 > 0.0008 net credit floor, so without the staircase guard
+    # followup passes would immediately sweep 0.0018 / 0.0039 right after L1 is wiped to 0!
+    venue = p2._setup_venue(initial_balance=D("0.50"))
+    venue.set_book(
+        LONG_INST,
+        bids=((D("0.0011"), D("1.0")),),
+        asks=((D("0.0013"), D("0.2")), (D("0.0018"), D("1.0"))),
+        mark_price=D("0.0012"),
+        min_price=D("0.0001"),
+        max_price=D("0.5000"),
+    )
+    venue.set_book(
+        SHORT_INST,
+        bids=((D("0.0044"), D("0.2")), (D("0.0039"), D("1.0"))),
+        asks=((D("0.0046"), D("1.0")),),
+        mark_price=D("0.0045"),
+        min_price=D("0.0001"),
+        max_price=D("0.5000"),
+    )
+    st, _adp, coord, dos_root = _setup_v234_coord(
+        tmp_path / "staircase", venue, max_qty_btc="0.4", max_entry_slice_btc="0.2"
+    )
+    try:
+        assert coord.config.reentry_mark_band_ticks == 2
+        p2._build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 2_000)
+
+        # Tick 1 (with full default max_followups=3): wipes L1 0.2 (EP 0.2 -> ES 0.2), exposing 0.0018 / 0.0039.
+        # Followup passes MUST NOT sweep 0.0018 / 0.0039!
+        _step(coord, venue, n=1, dt_ms=100)
+        ep = st.get_latest_episode()
+        assert ep is not None
+        assert ep.entry_closed is False
+        cmds_t1 = _all_cmds(st, ep.episode_id)
+        assert [(c.purpose, c.amount) for c in cmds_t1] == [("EP", D("0.2")), ("ES", D("0.2"))]
+        assert coord._last_entry_wait_diag is not None
+        assert coord._last_entry_wait_diag["reason"] == "EP_WAIT_LIQUIDITY_WITHIN_SLIPPAGE"
+        assert coord._last_entry_wait_diag["binding_constraint"] == "reentry_l1_replenishment_band"
+
+        # Tick 2 (still unreplenished, exposed 0.0018 / 0.0039): still waits, zero new orders!
+        _step(coord, venue, n=1, dt_ms=100)
+        assert len(_all_cmds(st, ep.episode_id)) == 2
+        assert coord._last_entry_wait_diag is not None
+        assert coord._last_entry_wait_diag["reason"] == "EP_WAIT_LIQUIDITY_WITHIN_SLIPPAGE"
+        assert coord._last_entry_wait_diag["binding_constraint"] == "reentry_l1_replenishment_band"
+
+        # Case A: MM replenishes L1 near mark (0.0013 / 0.0044) -> immediately finishes remaining 0.2 BTC!
+        venue.set_book(
+            LONG_INST,
+            bids=((D("0.0011"), D("1.0")),),
+            asks=((D("0.0013"), D("0.2")), (D("0.0018"), D("1.0"))),
+            mark_price=D("0.0012"),
+            min_price=D("0.0001"),
+            max_price=D("0.5000"),
+        )
+        venue.set_book(
+            SHORT_INST,
+            bids=((D("0.0044"), D("0.2")), (D("0.0039"), D("1.0"))),
+            asks=((D("0.0046"), D("1.0")),),
+            mark_price=D("0.0045"),
+            min_price=D("0.0001"),
+            max_price=D("0.5000"),
+        )
+        _step(coord, venue, n=2, dt_ms=100)
+        ep_done = st.get_episode(ep.episode_id)
+        assert ep_done is not None
+        assert ep_done.entry_closed is True
+        assert ep_done.entry_closure_reason == "FULL_TARGET_FILLED"
+        cmds_final = _all_cmds(st, ep.episode_id)
+        assert [(c.purpose, c.amount) for c in cmds_final] == [
+            ("EP", D("0.2")),
+            ("ES", D("0.2")),
+            ("EP", D("0.2")),
+            ("ES", D("0.2")),
+        ]
+        assert len(venue._trades) == 4
+        for tr in venue._trades:
+            if tr.instrument_name == LONG_INST:
+                assert tr.price == D("0.0013")
+            if tr.instrument_name == SHORT_INST:
+                assert tr.price == D("0.0044")
+    finally:
+        coord.close_evidence()
+        st.close()
+
+    # Case B: Mark prices naturally migrate within 2 ticks of exposed L2 (0.0018 / 0.0039) -> resumes cleanly!
+    venue_m = p2._setup_venue(initial_balance=D("0.50"))
+    venue_m.set_book(
+        LONG_INST,
+        bids=((D("0.0011"), D("1.0")),),
+        asks=((D("0.0013"), D("0.2")), (D("0.0018"), D("1.0"))),
+        mark_price=D("0.0012"),
+        min_price=D("0.0001"),
+        max_price=D("0.5000"),
+    )
+    venue_m.set_book(
+        SHORT_INST,
+        bids=((D("0.0044"), D("0.2")), (D("0.0039"), D("1.0"))),
+        asks=((D("0.0046"), D("1.0")),),
+        mark_price=D("0.0045"),
+        min_price=D("0.0001"),
+        max_price=D("0.5000"),
+    )
+    st_m, _adp_m, coord_m, dos_m = _setup_v234_coord(
+        tmp_path / "staircase_mark_shift", venue_m, max_qty_btc="0.4", max_entry_slice_btc="0.2"
+    )
+    try:
+        p2._build_p5_dossier(dos_m, decided_at_ms=venue_m.server_time_ms - 2_000)
+        _step(coord_m, venue_m, n=1, dt_ms=100)
+        ep_m = st_m.get_latest_episode()
+        assert ep_m is not None and ep_m.entry_closed is False
+        assert len(_all_cmds(st_m, ep_m.episode_id)) == 2
+
+        # Market reprices: mark moves to 0.0017 (cap=0.0019 >= 0.0018) and 0.0040 (floor=0.0038 <= 0.0039)
+        venue_m.set_book(
+            LONG_INST,
+            bids=((D("0.0016"), D("1.0")),),
+            asks=((D("0.0018"), D("1.0")),),
+            mark_price=D("0.0017"),
+            min_price=D("0.0001"),
+            max_price=D("0.5000"),
+        )
+        venue_m.set_book(
+            SHORT_INST,
+            bids=((D("0.0039"), D("1.0")),),
+            asks=((D("0.0041"), D("1.0")),),
+            mark_price=D("0.0040"),
+            min_price=D("0.0001"),
+            max_price=D("0.5000"),
+        )
+        _step(coord_m, venue_m, n=2, dt_ms=100)
+        ep_m_done = st_m.get_episode(ep_m.episode_id)
+        assert ep_m_done is not None
+        assert ep_m_done.entry_closed is True
+        assert ep_m_done.entry_closure_reason == "FULL_TARGET_FILLED"
+        assert len(_all_cmds(st_m, ep_m.episode_id)) == 4
+    finally:
+        coord_m.close_evidence()
+        st_m.close()
