@@ -5333,6 +5333,8 @@ class ExecutionCoordinator:
                 return None, facts
 
             ask_est = sweep_ask_price(facts.long_book, qty) or ZERO
+            if ask_est > ZERO:
+                ask_est = min(ask_est, self.config.max_zero_rec_ep_unit_btc)
             unpaid_prot_est = (
                 conservative_split_buy_outlay_btc(ask_est, qty, facts.long_spec)
                 if ask_est > ZERO
@@ -7394,6 +7396,61 @@ def verify_and_resolve_stale_unknown_command(
     )
 
 
+def _resolve_cli_entry_exec_config(
+    configured_qty: Decimal,
+    *,
+    raw_max_entry_slice_btc: Any = None,
+    raw_entry_max_slippage_ticks: Any = None,
+) -> ExecConfig:
+    """Resolve CLI/env-configured entry slicing and slippage config without altering ExecConfig() defaults."""
+    if isinstance(raw_max_entry_slice_btc, bool):
+        raise ValueError(f"INVALID_MAX_ENTRY_SLICE_BTC:value={raw_max_entry_slice_btc!r}")
+    if raw_max_entry_slice_btc is not None and not (
+        isinstance(raw_max_entry_slice_btc, str) and not raw_max_entry_slice_btc.strip()
+    ):
+        eff_max_slice = resolve_configured_qty_btc(raw_max_entry_slice_btc, max_qty=configured_qty)
+    else:
+        eff_max_slice = min(configured_qty, Decimal("1.0"))
+
+    if isinstance(raw_entry_max_slippage_ticks, bool):
+        raise ValueError(f"INVALID_ENTRY_MAX_SLIPPAGE_TICKS:value={raw_entry_max_slippage_ticks!r}")
+    if raw_entry_max_slippage_ticks is not None and not (
+        isinstance(raw_entry_max_slippage_ticks, str) and not raw_entry_max_slippage_ticks.strip()
+    ):
+        if isinstance(raw_entry_max_slippage_ticks, int):
+            eff_slippage_ticks = raw_entry_max_slippage_ticks
+        elif isinstance(raw_entry_max_slippage_ticks, str):
+            try:
+                eff_slippage_ticks = int(raw_entry_max_slippage_ticks.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"INVALID_ENTRY_MAX_SLIPPAGE_TICKS:value={raw_entry_max_slippage_ticks!r}"
+                ) from exc
+        else:
+            raise ValueError(f"INVALID_ENTRY_MAX_SLIPPAGE_TICKS:value={raw_entry_max_slippage_ticks!r}")
+        if eff_slippage_ticks < 0 or eff_slippage_ticks > 5:
+            raise ValueError(
+                f"INVALID_ENTRY_MAX_SLIPPAGE_TICKS:value={raw_entry_max_slippage_ticks!r}:allowed=[0,5]"
+            )
+    else:
+        eff_slippage_ticks = 1
+
+    if configured_qty > Decimal("0.2"):
+        eff_entry_window_ms = 180_000
+        eff_max_decision_age_ms = max(180_000, eff_entry_window_ms + 30_000)
+    else:
+        eff_entry_window_ms = 60_000
+        eff_max_decision_age_ms = 180_000
+
+    return ExecConfig(
+        initial_qty_btc=configured_qty,
+        max_entry_slice_btc=eff_max_slice,
+        entry_max_slippage_ticks=eff_slippage_ticks,
+        entry_window_ms=eff_entry_window_ms,
+        max_decision_age_ms=eff_max_decision_age_ms,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="xxproject Single-Writer Execution Coordinator (v1.2.0)")
     parser.add_argument("--mode", choices=ALLOWED_MODES, default=None)
@@ -7420,6 +7477,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--entry-armed", choices=("0", "1"), default=default_entry_armed)
     parser.add_argument("--budget-cap-btc", default=None, help="Deprecated legacy flag (ignored in V2.2.8+)")
     parser.add_argument("--max-qty-btc", default=os.environ.get("ASTRA_EXEC_MAX_QTY_BTC"))
+    parser.add_argument("--max-entry-slice-btc", default=os.environ.get("ASTRA_EXEC_MAX_ENTRY_SLICE_BTC"))
+    parser.add_argument(
+        "--entry-max-slippage-ticks", default=os.environ.get("ASTRA_EXEC_ENTRY_MAX_SLIPPAGE_TICKS")
+    )
     parser.add_argument("--reset-grant-baseline", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--admin-resolve-unknown-cmd", default=None)
@@ -7540,7 +7601,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     configured_qty = resolve_configured_qty_btc(args.max_qty_btc)
     explicit_qty_given = args.max_qty_btc is not None and bool(str(args.max_qty_btc).strip())
-    coord_config = ExecConfig(initial_qty_btc=configured_qty)
+    coord_config = _resolve_cli_entry_exec_config(
+        configured_qty,
+        raw_max_entry_slice_btc=args.max_entry_slice_btc,
+        raw_entry_max_slippage_ticks=args.entry_max_slippage_ticks,
+    )
     store = ExecutionStore(args.db)
     try:
         coord = ExecutionCoordinator(

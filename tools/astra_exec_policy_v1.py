@@ -29,6 +29,10 @@ if __package__:
         P5DecisionContract,
         PolicyAction,
         StepResult,
+        ask_slippage_cap_price,
+        available_ask_within_ticks,
+        available_bid_within_ticks,
+        bid_slippage_floor_price,
         ceil_1e8,
         collect_episode_venue_ledgers,
         compute_contract_hash,
@@ -75,6 +79,10 @@ else:
         P5DecisionContract,
         PolicyAction,
         StepResult,
+        ask_slippage_cap_price,
+        available_ask_within_ticks,
+        available_bid_within_ticks,
+        bid_slippage_floor_price,
         ceil_1e8,
         collect_episode_venue_ledgers,
         compute_contract_hash,
@@ -1544,75 +1552,113 @@ def evaluate_step(
                             "observed_at_ms": now_ms,
                         }
                     else:
-                        slice_qty = min(uncovered_prot, need_short, config.max_entry_slice_btc)
-                        margin_ok, margin_reason = _entry_capital_and_margin_ok(
-                            episode=episode,
-                            facts=facts,
-                            target_qty_btc=reserved_short + slice_qty,
-                            paid_ep_outlay_btc=paid_ep_outlay,
-                            paid_unmatched_ep_outlay_btc=paid_unmatched_outlay,
-                            unpaid_prot_cost_btc=ZERO,
-                            effective_budget_btc=b_eff,
-                            config=config,
-                            apply_fixed_candidate_min_cash=apply_fixed_candidate_min_cash,
-                        )
-                        if not margin_ok:
-                            alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
-                            notes.append(f"ES_WAIT_{margin_reason}")
+                        avail_s_1t = available_bid_within_ticks(sb, short_spec, config.entry_max_slippage_ticks)
+                        raw_es_qty = min(uncovered_prot, need_short, config.max_entry_slice_btc, avail_s_1t)
+                        slice_qty = quant_qty(raw_es_qty, min_s)
+                        if slice_qty < min_s:
+                            notes.append("ES_WAIT_LIQUIDITY_WITHIN_SLIPPAGE")
                             entry_wait_diag = {
-                                "reason": f"ES_WAIT_{margin_reason}",
-                                "binding_constraint": str(margin_reason or "margin_gate").lower(),
-                                "market_metric": "available_funds_btc",
-                                "market_value_btc": dec_str(facts.available_funds_btc),
+                                "reason": "ES_WAIT_LIQUIDITY_WITHIN_SLIPPAGE",
+                                "binding_constraint": "short_liquidity_within_slippage",
+                                "market_metric": "short_bid_depth_1tick_btc",
+                                "market_value_btc": dec_str(avail_s_1t),
+                                "allowed_metric": "min_trade_amount_btc",
+                                "allowed_value_btc": dec_str(min_s),
                                 "observed_at_ms": now_ms,
                             }
                         else:
-                            p_es_floor = compute_es_floor_price(
-                                slice_qty=slice_qty,
-                                ep_qty=ep_filled,
-                                ep_gross=fills["ep_gross"],
-                                ep_fee=fills["ep_fee"],
-                                es_qty=es_filled,
-                                es_gross=fills["es_gross"],
-                                es_fee=fills["es_fee"],
-                                min_net_credit_per_btc=episode.min_net_credit_per_btc,
-                                short_spec=short_spec,
+                            margin_ok, margin_reason = _entry_capital_and_margin_ok(
+                                episode=episode,
+                                facts=facts,
+                                target_qty_btc=reserved_short + slice_qty,
+                                paid_ep_outlay_btc=paid_ep_outlay,
+                                paid_unmatched_ep_outlay_btc=paid_unmatched_outlay,
+                                unpaid_prot_cost_btc=ZERO,
+                                effective_budget_btc=b_eff,
+                                config=config,
+                                apply_fixed_candidate_min_cash=apply_fixed_candidate_min_cash,
                             )
-                            limit_es = max(p_es_floor, round_tick_up(sb.min_price or ZERO, short_spec))
-                            bid_tick = round_tick_down(sb.bid_price, short_spec)
-                            max_band_ok = sb.max_price is None or limit_es <= sb.max_price
-                            if (
-                                bid_tick >= limit_es
-                                and max_band_ok
-                                and (reserved_short + slice_qty) <= available_prot
-                            ):
-                                actions.append(
-                                    PolicyAction(
-                                        action_type=ActionType.SUBMIT,
-                                        purpose="ES",
-                                        instrument_name=episode.short_instrument,
-                                        direction="sell",
-                                        amount=slice_qty,
-                                        limit_price=limit_es,
-                                        time_in_force="IOC",
-                                        reduce_only=False,
-                                        post_only=False,
-                                        reject_post_only=False,
-                                        reason="SELL_SHORT_AGAINST_CONFIRMED_PROTECTION",
-                                    )
-                                )
-                            else:
-                                notes.append("ES_WAIT_BID_ABOVE_FLOOR")
+                            if not margin_ok:
+                                alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
+                                notes.append(f"ES_WAIT_{margin_reason}")
                                 entry_wait_diag = {
-                                    "reason": "ES_WAIT_BID_ABOVE_FLOOR",
-                                    "binding_constraint": "min_net_credit_floor",
-                                    "market_metric": "short_bid_btc",
-                                    "market_value_btc": dec_str(bid_tick),
-                                    "allowed_metric": "es_min_sell_price_btc",
-                                    "allowed_value_btc": dec_str(limit_es),
-                                    "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                    "reason": f"ES_WAIT_{margin_reason}",
+                                    "binding_constraint": str(margin_reason or "margin_gate").lower(),
+                                    "market_metric": "available_funds_btc",
+                                    "market_value_btc": dec_str(facts.available_funds_btc),
                                     "observed_at_ms": now_ms,
                                 }
+                            else:
+                                p_es_floor = compute_es_floor_price(
+                                    slice_qty=slice_qty,
+                                    ep_qty=ep_filled,
+                                    ep_gross=fills["ep_gross"],
+                                    ep_fee=fills["ep_fee"],
+                                    es_qty=es_filled,
+                                    es_gross=fills["es_gross"],
+                                    es_fee=fills["es_fee"],
+                                    min_net_credit_per_btc=episode.min_net_credit_per_btc,
+                                    short_spec=short_spec,
+                                )
+                                best_bid_s = next(
+                                    (
+                                        px
+                                        for px, sz in sb.bids
+                                        if px is not None
+                                        and px.is_finite()
+                                        and px > ZERO
+                                        and sz is not None
+                                        and sz.is_finite()
+                                        and sz > ZERO
+                                    ),
+                                    sb.bid_price,
+                                )
+                                p_bid_band = bid_slippage_floor_price(
+                                    best_bid_s, short_spec, config.entry_max_slippage_ticks
+                                )
+                                limit_es = max(
+                                    p_es_floor, p_bid_band, round_tick_up(sb.min_price or ZERO, short_spec)
+                                )
+                                p_s_sweep = sweep_bid_price(sb, slice_qty)
+                                bid_tick = (
+                                    round_tick_down(p_s_sweep, short_spec)
+                                    if (p_s_sweep is not None and p_s_sweep > ZERO)
+                                    else ZERO
+                                )
+                                max_band_ok = sb.max_price is None or limit_es <= sb.max_price
+                                if (
+                                    p_s_sweep is not None
+                                    and bid_tick >= limit_es
+                                    and max_band_ok
+                                    and (reserved_short + slice_qty) <= available_prot
+                                ):
+                                    actions.append(
+                                        PolicyAction(
+                                            action_type=ActionType.SUBMIT,
+                                            purpose="ES",
+                                            instrument_name=episode.short_instrument,
+                                            direction="sell",
+                                            amount=slice_qty,
+                                            limit_price=limit_es,
+                                            time_in_force="IOC",
+                                            reduce_only=False,
+                                            post_only=False,
+                                            reject_post_only=False,
+                                            reason="SELL_SHORT_AGAINST_CONFIRMED_PROTECTION",
+                                        )
+                                    )
+                                else:
+                                    notes.append("ES_WAIT_BID_ABOVE_FLOOR")
+                                    entry_wait_diag = {
+                                        "reason": "ES_WAIT_BID_ABOVE_FLOOR",
+                                        "binding_constraint": "min_net_credit_floor",
+                                        "market_metric": "short_bid_btc",
+                                        "market_value_btc": dec_str(bid_tick),
+                                        "allowed_metric": "es_min_sell_price_btc",
+                                        "allowed_value_btc": dec_str(limit_es),
+                                        "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                        "observed_at_ms": now_ms,
+                                    }
             elif need_prot >= min_l and venue_now_ms < (episode.expiry_ms - config.min_entry_dte_ms):
                 # Priority 2: EP buy protection leg first (dual budget: C_min=0.0008 + U_ep_max=0.0100)
                 skew_ok = (
@@ -1628,10 +1674,9 @@ def evaluate_step(
                         "observed_at_ms": now_ms,
                     }
                 else:
-                    slice_qty = min(need_prot, config.max_entry_slice_btc)
-                    p_ask_sweep = sweep_ask_price(lb, slice_qty)
-                    p_s_bid_sweep = sweep_bid_price(sb, slice_qty)
-                    if p_ask_sweep is None or p_ask_sweep <= ZERO or p_s_bid_sweep is None or p_s_bid_sweep <= ZERO:
+                    min_ask_sweep = sweep_ask_price(lb, min_l)
+                    min_bid_sweep = sweep_bid_price(sb, min_s)
+                    if min_ask_sweep is None or min_ask_sweep <= ZERO or min_bid_sweep is None or min_bid_sweep <= ZERO:
                         notes.append("EP_WAIT_TWO_SIDED_BOOK")
                         entry_wait_diag = {
                             "reason": "EP_WAIT_TWO_SIDED_BOOK",
@@ -1639,120 +1684,185 @@ def evaluate_step(
                             "observed_at_ms": now_ms,
                         }
                     else:
-                        rem_prot_qty = max(ZERO, target_qty - ep_filled)
-                        unpaid_prot_est = conservative_split_buy_outlay_btc(p_ask_sweep, rem_prot_qty, long_spec)
-                        margin_ok, margin_reason = _entry_capital_and_margin_ok(
-                            episode=episode,
-                            facts=facts,
-                            target_qty_btc=target_qty,
-                            paid_ep_outlay_btc=paid_ep_outlay,
-                            paid_unmatched_ep_outlay_btc=paid_unmatched_outlay,
-                            unpaid_prot_cost_btc=unpaid_prot_est,
-                            effective_budget_btc=b_eff,
-                            config=config,
-                            apply_fixed_candidate_min_cash=apply_fixed_candidate_min_cash,
-                        )
-                        if not margin_ok:
-                            alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
-                            notes.append(f"EP_WAIT_{margin_reason}")
+                        avail_l_1t = available_ask_within_ticks(lb, long_spec, config.entry_max_slippage_ticks)
+                        avail_s_1t = available_bid_within_ticks(sb, short_spec, config.entry_max_slippage_ticks)
+                        raw_ep_qty = min(need_prot, config.max_entry_slice_btc, avail_l_1t, avail_s_1t)
+                        slice_qty = quant_qty(raw_ep_qty, min_l)
+                        if slice_qty < min_l:
+                            notes.append("EP_WAIT_LIQUIDITY_WITHIN_SLIPPAGE")
                             entry_wait_diag = {
-                                "reason": f"EP_WAIT_{margin_reason}",
-                                "binding_constraint": str(margin_reason or "margin_gate").lower(),
-                                "market_metric": "available_funds_btc",
-                                "market_value_btc": dec_str(facts.available_funds_btc),
+                                "reason": "EP_WAIT_LIQUIDITY_WITHIN_SLIPPAGE",
+                                "binding_constraint": "liquidity_within_slippage",
+                                "market_metric": "paired_1tick_depth_btc",
+                                "market_value_btc": dec_str(min(avail_l_1t, avail_s_1t)),
+                                "allowed_metric": "min_trade_amount_btc",
+                                "allowed_value_btc": dec_str(min_l),
                                 "observed_at_ms": now_ms,
                             }
                         else:
-                            ep_zero_rec_unit = (
-                                (episode.max_zero_rec_ep_outlay_btc / target_qty).quantize(SAT, rounding=ROUND_DOWN)
-                                if (target_qty > ZERO and episode.max_zero_rec_ep_outlay_btc > ZERO)
-                                else config.max_zero_rec_ep_unit_btc
-                            )
-                            exp = explain_ep_max_price(
-                                slice_qty=slice_qty,
-                                short_bid_sweep=p_s_bid_sweep,
-                                ep_qty=ep_filled,
-                                ep_gross=fills["ep_gross"],
-                                ep_fee=fills["ep_fee"],
-                                es_qty=es_filled,
-                                es_gross=fills["es_gross"],
-                                es_fee=fills["es_fee"],
-                                min_net_credit_per_btc=episode.min_net_credit_per_btc,
-                                max_zero_rec_ep_unit_btc=ep_zero_rec_unit,
-                                effective_budget_btc=b_eff,
-                                long_spec=long_spec,
-                                short_spec=short_spec,
-                            )
-                            p_ep_cap = exp["max_buy_price_btc"]
-                            ask_ref = lb.ask_price if (lb.ask_price is not None and lb.ask_price > ZERO and lb.ask_amount > ZERO) else p_ask_sweep
-                            ask_tick = round_tick_down(ask_ref, long_spec)
-                            if p_ep_cap >= long_spec.tick_size and ask_tick <= p_ep_cap:
-                                raw_lim = min(p_ask_sweep, p_ep_cap)
-                                if lb.max_price is not None and lb.max_price > ZERO:
-                                    raw_lim = min(raw_lim, lb.max_price)
-                                limit_ep = round_tick_down(raw_lim, long_spec)
-                                min_ep = max(long_spec.tick_size, lb.min_price or ZERO)
-                                if limit_ep >= min_ep:
-                                    # Compute non-blocking abort-loss observation (Spec 1.1 & 4.3)
-                                    ep_slice_outlay = conservative_split_buy_outlay_btc(limit_ep, slice_qty, long_spec)
-                                    unm_after = prior_unmatched_qty + slice_qty
-                                    unm_cost_after = paid_unmatched_outlay + ep_slice_outlay
-                                    liq_qty = min(unm_after, max(ZERO, lb.bid_amount))
-                                    bid_liq_val = (
-                                        (lb.bid_price * liq_qty) - option_trade_fee_btc(lb.bid_price, liq_qty, long_spec)
-                                        if (lb.bid_price is not None and lb.bid_price > ZERO and liq_qty > ZERO)
-                                        else ZERO
-                                    )
-                                    est_abort_obs = max(ZERO, unm_cost_after - max(ZERO, bid_liq_val)).quantize(SAT)
-                                    if estimated_abort_loss_at_ep is None:
-                                        estimated_abort_loss_at_ep = est_abort_obs
-                                    actions.append(
-                                        PolicyAction(
-                                            action_type=ActionType.SUBMIT,
-                                            purpose="EP",
-                                            instrument_name=episode.long_instrument,
-                                            direction="buy",
-                                            amount=slice_qty,
-                                            limit_price=limit_ep,
-                                            time_in_force="IOC",
-                                            reduce_only=False,
-                                            post_only=False,
-                                            reject_post_only=False,
-                                            reason="BUY_PROTECTION_LEG_FIRST",
-                                            estimated_abort_loss_btc=est_abort_obs,
-                                        )
-                                    )
-                                else:
-                                    notes.append("EP_WAIT_EXCHANGE_MIN_BAND")
-                                    entry_wait_diag = {
-                                        "reason": "EP_WAIT_EXCHANGE_MIN_BAND",
-                                        "binding_constraint": "exchange_min_price_band",
-                                        "market_metric": "limit_ep_btc",
-                                        "market_value_btc": dec_str(limit_ep),
-                                        "allowed_metric": "exchange_min_price_btc",
-                                        "allowed_value_btc": dec_str(min_ep),
-                                        "observed_at_ms": now_ms,
-                                    }
-                            else:
-                                notes.append("EP_WAIT_PRICE_WITHIN_CAP")
+                            p_ask_sweep = sweep_ask_price(lb, slice_qty)
+                            p_s_bid_sweep = sweep_bid_price(sb, slice_qty)
+                            if (
+                                p_ask_sweep is None
+                                or p_ask_sweep <= ZERO
+                                or p_s_bid_sweep is None
+                                or p_s_bid_sweep <= ZERO
+                            ):
+                                notes.append("EP_WAIT_TWO_SIDED_BOOK")
                                 entry_wait_diag = {
-                                    "reason": "EP_WAIT_PRICE_WITHIN_CAP",
-                                    "binding_constraint": exp["binding_constraint"],
-                                    "market_metric": "long_ask_btc",
-                                    "market_value_btc": dec_str(ask_tick),
-                                    "allowed_metric": "ep_max_buy_price_btc",
-                                    "allowed_value_btc": dec_str(p_ep_cap),
-                                    "short_bid_btc": dec_str(p_s_bid_sweep),
-                                    "slice_qty_btc": dec_str(slice_qty),
-                                    "est_outlay_incl_fee_btc": dec_str(
-                                        conservative_split_buy_outlay_btc(ask_tick, slice_qty, long_spec)
-                                    ),
-                                    "b_zero_rec_btc": dec_str(exp["b_zero_rec_btc"]),
-                                    "b_credit_btc": dec_str(exp["b_credit_btc"]),
-                                    "max_zero_rec_ep_unit_btc": dec_str(ep_zero_rec_unit),
-                                    "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                    "reason": "EP_WAIT_TWO_SIDED_BOOK",
+                                    "binding_constraint": "two_sided_book",
                                     "observed_at_ms": now_ms,
                                 }
+                            else:
+                                rem_prot_qty = max(ZERO, target_qty - ep_filled)
+                                unpaid_prot_est = conservative_split_buy_outlay_btc(
+                                    p_ask_sweep, rem_prot_qty, long_spec
+                                )
+                                margin_ok, margin_reason = _entry_capital_and_margin_ok(
+                                    episode=episode,
+                                    facts=facts,
+                                    target_qty_btc=target_qty,
+                                    paid_ep_outlay_btc=paid_ep_outlay,
+                                    paid_unmatched_ep_outlay_btc=paid_unmatched_outlay,
+                                    unpaid_prot_cost_btc=unpaid_prot_est,
+                                    effective_budget_btc=b_eff,
+                                    config=config,
+                                    apply_fixed_candidate_min_cash=apply_fixed_candidate_min_cash,
+                                )
+                                if not margin_ok:
+                                    alerts.append(f"ENTRY_GATE_WAIT:{margin_reason}")
+                                    notes.append(f"EP_WAIT_{margin_reason}")
+                                    entry_wait_diag = {
+                                        "reason": f"EP_WAIT_{margin_reason}",
+                                        "binding_constraint": str(margin_reason or "margin_gate").lower(),
+                                        "market_metric": "available_funds_btc",
+                                        "market_value_btc": dec_str(facts.available_funds_btc),
+                                        "observed_at_ms": now_ms,
+                                    }
+                                else:
+                                    ep_zero_rec_unit = (
+                                        (episode.max_zero_rec_ep_outlay_btc / target_qty).quantize(
+                                            SAT, rounding=ROUND_DOWN
+                                        )
+                                        if (target_qty > ZERO and episode.max_zero_rec_ep_outlay_btc > ZERO)
+                                        else config.max_zero_rec_ep_unit_btc
+                                    )
+                                    exp = explain_ep_max_price(
+                                        slice_qty=slice_qty,
+                                        short_bid_sweep=p_s_bid_sweep,
+                                        ep_qty=ep_filled,
+                                        ep_gross=fills["ep_gross"],
+                                        ep_fee=fills["ep_fee"],
+                                        es_qty=es_filled,
+                                        es_gross=fills["es_gross"],
+                                        es_fee=fills["es_fee"],
+                                        min_net_credit_per_btc=episode.min_net_credit_per_btc,
+                                        max_zero_rec_ep_unit_btc=ep_zero_rec_unit,
+                                        effective_budget_btc=b_eff,
+                                        long_spec=long_spec,
+                                        short_spec=short_spec,
+                                    )
+                                    p_ep_cap = exp["max_buy_price_btc"]
+                                    best_ask_l = next(
+                                        (
+                                            px
+                                            for px, sz in lb.asks
+                                            if px is not None
+                                            and px.is_finite()
+                                            and px > ZERO
+                                            and sz is not None
+                                            and sz.is_finite()
+                                            and sz > ZERO
+                                        ),
+                                        lb.ask_price
+                                        if (lb.ask_price is not None and lb.ask_price > ZERO)
+                                        else p_ask_sweep,
+                                    )
+                                    p_ask_band = ask_slippage_cap_price(
+                                        best_ask_l, long_spec, config.entry_max_slippage_ticks
+                                    )
+                                    ask_tick = round_tick_down(p_ask_sweep, long_spec)
+                                    if (
+                                        p_ep_cap >= long_spec.tick_size
+                                        and p_ask_sweep <= p_ep_cap
+                                        and p_ask_sweep <= p_ask_band
+                                    ):
+                                        raw_lim = min(p_ask_sweep, p_ask_band, p_ep_cap)
+                                        if lb.max_price is not None and lb.max_price > ZERO:
+                                            raw_lim = min(raw_lim, lb.max_price)
+                                        limit_ep = round_tick_down(raw_lim, long_spec)
+                                        min_ep = max(long_spec.tick_size, lb.min_price or ZERO)
+                                        if limit_ep >= min_ep:
+                                            # Compute non-blocking abort-loss observation (Spec 1.1 & 4.3)
+                                            ep_slice_outlay = conservative_split_buy_outlay_btc(
+                                                limit_ep, slice_qty, long_spec
+                                            )
+                                            unm_after = prior_unmatched_qty + slice_qty
+                                            unm_cost_after = paid_unmatched_outlay + ep_slice_outlay
+                                            liq_qty = min(unm_after, max(ZERO, lb.bid_amount))
+                                            bid_liq_val = (
+                                                (lb.bid_price * liq_qty)
+                                                - option_trade_fee_btc(lb.bid_price, liq_qty, long_spec)
+                                                if (
+                                                    lb.bid_price is not None
+                                                    and lb.bid_price > ZERO
+                                                    and liq_qty > ZERO
+                                                )
+                                                else ZERO
+                                            )
+                                            est_abort_obs = max(ZERO, unm_cost_after - max(ZERO, bid_liq_val)).quantize(
+                                                SAT
+                                            )
+                                            if estimated_abort_loss_at_ep is None:
+                                                estimated_abort_loss_at_ep = est_abort_obs
+                                            actions.append(
+                                                PolicyAction(
+                                                    action_type=ActionType.SUBMIT,
+                                                    purpose="EP",
+                                                    instrument_name=episode.long_instrument,
+                                                    direction="buy",
+                                                    amount=slice_qty,
+                                                    limit_price=limit_ep,
+                                                    time_in_force="IOC",
+                                                    reduce_only=False,
+                                                    post_only=False,
+                                                    reject_post_only=False,
+                                                    reason="BUY_PROTECTION_LEG_FIRST",
+                                                    estimated_abort_loss_btc=est_abort_obs,
+                                                )
+                                            )
+                                        else:
+                                            notes.append("EP_WAIT_EXCHANGE_MIN_BAND")
+                                            entry_wait_diag = {
+                                                "reason": "EP_WAIT_EXCHANGE_MIN_BAND",
+                                                "binding_constraint": "exchange_min_price_band",
+                                                "market_metric": "limit_ep_btc",
+                                                "market_value_btc": dec_str(limit_ep),
+                                                "allowed_metric": "exchange_min_price_btc",
+                                                "allowed_value_btc": dec_str(min_ep),
+                                                "observed_at_ms": now_ms,
+                                            }
+                                    else:
+                                        notes.append("EP_WAIT_PRICE_WITHIN_CAP")
+                                        entry_wait_diag = {
+                                            "reason": "EP_WAIT_PRICE_WITHIN_CAP",
+                                            "binding_constraint": exp["binding_constraint"],
+                                            "market_metric": "long_ask_btc",
+                                            "market_value_btc": dec_str(ask_tick),
+                                            "allowed_metric": "ep_max_buy_price_btc",
+                                            "allowed_value_btc": dec_str(p_ep_cap),
+                                            "short_bid_btc": dec_str(p_s_bid_sweep),
+                                            "slice_qty_btc": dec_str(slice_qty),
+                                            "est_outlay_incl_fee_btc": dec_str(
+                                                conservative_split_buy_outlay_btc(ask_tick, slice_qty, long_spec)
+                                            ),
+                                            "b_zero_rec_btc": dec_str(exp["b_zero_rec_btc"]),
+                                            "b_credit_btc": dec_str(exp["b_credit_btc"]),
+                                            "max_zero_rec_ep_unit_btc": dec_str(ep_zero_rec_unit),
+                                            "min_net_credit_per_btc": dec_str(episode.min_net_credit_per_btc),
+                                            "observed_at_ms": now_ms,
+                                        }
 
     # 7. Independent Milestones & 6 Lifecycle Phases (Spec 2.1; short_liability_cleared shared above)
     inventory_cleared = (

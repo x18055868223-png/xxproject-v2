@@ -242,6 +242,32 @@ def is_valid_tick(price: Decimal, spec: InstrumentSpec) -> bool:
     return price > ZERO and round_tick_down(price, spec) == price.quantize(SAT)
 
 
+def ask_slippage_cap_price(best_ask: Decimal, spec: InstrumentSpec, max_ticks: int = 1) -> Decimal:
+    """Return max acceptable buy price within `max_ticks` upward tick steps above `best_ask`."""
+    if isinstance(max_ticks, bool) or not isinstance(max_ticks, int) or max_ticks < 0:
+        raise ValueError(f"INVALID_MAX_SLIPPAGE_TICKS:value={max_ticks!r}")
+    if not isinstance(best_ask, Decimal) or not best_ask.is_finite() or best_ask <= ZERO:
+        raise ValueError(f"INVALID_BEST_ASK:value={best_ask!r}")
+    p = round_tick_up(best_ask, spec)
+    for _ in range(int(max_ticks)):
+        p = round_tick_up(p + SAT, spec)
+    return p
+
+
+def bid_slippage_floor_price(best_bid: Decimal, spec: InstrumentSpec, max_ticks: int = 1) -> Decimal:
+    """Return min acceptable sell price within `max_ticks` downward tick steps below `best_bid`."""
+    if isinstance(max_ticks, bool) or not isinstance(max_ticks, int) or max_ticks < 0:
+        raise ValueError(f"INVALID_MAX_SLIPPAGE_TICKS:value={max_ticks!r}")
+    if not isinstance(best_bid, Decimal) or not best_bid.is_finite() or best_bid <= ZERO:
+        raise ValueError(f"INVALID_BEST_BID:value={best_bid!r}")
+    p = round_tick_down(best_bid, spec)
+    if p < spec.tick_size:
+        p = spec.tick_size
+    for _ in range(int(max_ticks)):
+        p = max(spec.tick_size, round_tick_down(max(ZERO, p - SAT), spec))
+    return p
+
+
 def option_trade_fee_btc(
     price_btc: Decimal,
     qty_btc: Decimal,
@@ -721,6 +747,7 @@ class ExecConfig:
     initial_qty_btc: Decimal = Decimal("0.1")
     max_authorized_qty_btc: Decimal = Decimal("5.0")
     max_entry_slice_btc: Decimal = Decimal("0.1")
+    entry_max_slippage_ticks: int = 1
     min_net_credit_per_btc: Decimal = Decimal("0.0008")
     max_zero_rec_ep_unit_btc: Decimal = Decimal("0.0100")
     tp_enabled: bool = False
@@ -831,6 +858,90 @@ def sweep_bid_price(book: BookQuote | None, qty_btc: Decimal) -> Decimal | None:
     if book.bid_price is not None and book.bid_price > ZERO and book.bid_amount > ZERO:
         return book.bid_price
     return None
+
+
+def available_ask_within_ticks(book: BookQuote | None, spec: InstrumentSpec, max_ticks: int = 1) -> Decimal:
+    """Aggregate visible ask size within `max_ticks` upward tick steps from best ask."""
+    if (
+        book is None
+        or book.status == BookStatus.DATA_GAP
+        or isinstance(max_ticks, bool)
+        or not isinstance(max_ticks, int)
+        or max_ticks < 0
+    ):
+        return ZERO
+    if book.asks:
+        best_ask: Decimal | None = None
+        for px, sz in book.asks:
+            if px is not None and px.is_finite() and px > ZERO and sz is not None and sz.is_finite() and sz > ZERO:
+                best_ask = px
+                break
+        if best_ask is None:
+            return ZERO
+        cap_px = ask_slippage_cap_price(best_ask, spec, max_ticks)
+        total = ZERO
+        for px, sz in book.asks:
+            if (
+                px is not None
+                and px.is_finite()
+                and ZERO < px <= cap_px
+                and sz is not None
+                and sz.is_finite()
+                and sz > ZERO
+            ):
+                total += sz
+        return total
+    if (
+        book.ask_price is not None
+        and book.ask_price.is_finite()
+        and book.ask_price > ZERO
+        and book.ask_amount.is_finite()
+        and book.ask_amount > ZERO
+    ):
+        return book.ask_amount
+    return ZERO
+
+
+def available_bid_within_ticks(book: BookQuote | None, spec: InstrumentSpec, max_ticks: int = 1) -> Decimal:
+    """Aggregate visible bid size within `max_ticks` downward tick steps from best bid."""
+    if (
+        book is None
+        or book.status == BookStatus.DATA_GAP
+        or isinstance(max_ticks, bool)
+        or not isinstance(max_ticks, int)
+        or max_ticks < 0
+    ):
+        return ZERO
+    if book.bids:
+        best_bid: Decimal | None = None
+        for px, sz in book.bids:
+            if px is not None and px.is_finite() and px > ZERO and sz is not None and sz.is_finite() and sz > ZERO:
+                best_bid = px
+                break
+        if best_bid is None:
+            return ZERO
+        floor_px = bid_slippage_floor_price(best_bid, spec, max_ticks)
+        total = ZERO
+        for px, sz in book.bids:
+            if (
+                px is not None
+                and px.is_finite()
+                and px >= floor_px
+                and sz is not None
+                and sz.is_finite()
+                and sz > ZERO
+            ):
+                total += sz
+        return total
+    if (
+        book.bid_price is not None
+        and book.bid_price.is_finite()
+        and book.bid_price > ZERO
+        and book.bid_amount.is_finite()
+        and book.bid_amount > ZERO
+    ):
+        return book.bid_amount
+    return ZERO
 
 
 @dataclass(frozen=True)
